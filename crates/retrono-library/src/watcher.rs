@@ -51,6 +51,7 @@ impl LibraryWatcher {
 
                     let mut changed = false;
                     let mut upserts = Vec::new();
+                    let mut deletes = Vec::new();
                     for path in touched {
                         if !is_audio_file(&path) {
                             continue;
@@ -66,9 +67,12 @@ impl LibraryWatcher {
                                 }
                             }
                         } else {
-                            let _ = db.delete_path(path);
+                            deletes.push(path);
                             changed = true;
                         }
+                    }
+                    if !deletes.is_empty() {
+                        let _ = db.delete_paths(deletes);
                     }
                     if !upserts.is_empty() {
                         let _ = db.upsert_batch(upserts);

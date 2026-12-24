@@ -14,10 +14,34 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use writer::{WriteOp, apply_op};
 
+const READ_POOL_SIZE: usize = 4;
+
+#[derive(Clone)]
+enum ReaderPool {
+    Pool {
+        tx: flume::Sender<Connection>,
+        rx: flume::Receiver<Connection>,
+    },
+    Shared(Arc<Mutex<Connection>>),
+}
+
+struct PooledConn {
+    conn: Option<Connection>,
+    tx: flume::Sender<Connection>,
+}
+
+impl Drop for PooledConn {
+    fn drop(&mut self) {
+        if let Some(c) = self.conn.take() {
+            let _ = self.tx.send(c);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct SqliteStore {
     writer_tx: flume::Sender<WriteOp>,
-    reader: Arc<Mutex<Connection>>,
+    reader: ReaderPool,
 }
 
 impl Default for SqliteStore {
@@ -38,8 +62,12 @@ impl SqliteStore {
         configure_connection(&writer_conn)?;
         migrate(&writer_conn)?;
 
-        let reader_conn = Connection::open(&path).map_err(db_err)?;
-        configure_connection(&reader_conn)?;
+        let (pool_tx, pool_rx) = flume::bounded(READ_POOL_SIZE);
+        for _ in 0..READ_POOL_SIZE {
+            let conn = Connection::open(&path).map_err(db_err)?;
+            configure_connection(&conn)?;
+            let _ = pool_tx.send(conn);
+        }
 
         let (writer_tx, writer_rx) = flume::unbounded::<WriteOp>();
         std::thread::Builder::new()
@@ -53,7 +81,10 @@ impl SqliteStore {
 
         Ok(Self {
             writer_tx,
-            reader: Arc::new(Mutex::new(reader_conn)),
+            reader: ReaderPool::Pool {
+                tx: pool_tx,
+                rx: pool_rx,
+            },
         })
     }
 
@@ -78,13 +109,25 @@ impl SqliteStore {
 
         Ok(Self {
             writer_tx,
-            reader: shared,
+            reader: ReaderPool::Shared(shared),
         })
     }
 
     fn with_reader<T>(&self, f: impl FnOnce(&Connection) -> CoreResult<T>) -> CoreResult<T> {
-        let guard = self.reader.lock().unwrap();
-        f(&guard)
+        match &self.reader {
+            ReaderPool::Pool { tx, rx } => {
+                let conn = rx.recv().map_err(|e| CoreError::Backend(e.to_string()))?;
+                let guard = PooledConn {
+                    conn: Some(conn),
+                    tx: tx.clone(),
+                };
+                f(guard.conn.as_ref().unwrap())
+            }
+            ReaderPool::Shared(shared) => {
+                let guard = shared.lock().unwrap();
+                f(&guard)
+            }
+        }
     }
 
     pub fn vec_version(&self) -> CoreResult<String> {
@@ -122,6 +165,17 @@ impl SqliteStore {
         let (tx, rx) = flume::bounded(1);
         self.writer_tx
             .send(WriteOp::DeletePath(path, tx))
+            .map_err(|e| CoreError::Backend(e.to_string()))?;
+        rx.recv().map_err(|e| CoreError::Backend(e.to_string()))?
+    }
+
+    pub fn delete_paths(&self, paths: Vec<PathBuf>) -> CoreResult<()> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let (tx, rx) = flume::bounded(1);
+        self.writer_tx
+            .send(WriteOp::DeletePaths(paths, tx))
             .map_err(|e| CoreError::Backend(e.to_string()))?;
         rx.recv().map_err(|e| CoreError::Backend(e.to_string()))?
     }

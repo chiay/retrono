@@ -109,11 +109,28 @@ impl OutputBackend for AlsaBackend {
             self.staging.resize(samples.len(), 0);
         }
         self.staging[..samples.len()].copy_from_slice(samples);
-        let written = io
-            .writei(&self.staging[..samples.len()])
-            .map_err(|e| CoreError::Backend(format!("ALSA writei: {e}")))?;
-        let _ = channels;
-        Ok(written)
+        match io.writei(&self.staging[..samples.len()]) {
+            Ok(written) => Ok(written),
+            Err(err) if err.errno() == 32 => {
+                // Recover from ALSA buffer underrun (EPIPE).
+                let _ = pcm.prepare();
+                io.writei(&self.staging[..samples.len()])
+                    .map_err(|e| CoreError::Backend(format!("ALSA writei retry: {e}")))
+            }
+            Err(e) => Err(CoreError::Backend(format!("ALSA writei: {e}"))),
+        }
+    }
+
+    fn pause(&mut self) {
+        if let Some(pcm) = self.pcm.as_ref() {
+            let _ = pcm.pause(true);
+        }
+    }
+
+    fn resume(&mut self) {
+        if let Some(pcm) = self.pcm.as_ref() {
+            let _ = pcm.pause(false);
+        }
     }
 
     fn drain(&mut self) {

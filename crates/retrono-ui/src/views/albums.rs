@@ -7,7 +7,7 @@ use std::sync::Arc;
 const COLS: usize = 5;
 
 pub fn render_albums(
-    albums: &[AlbumSummary],
+    albums: Arc<[AlbumSummary]>,
     palette: Palette,
     on_open_album: impl Fn(i64, &mut Window, &mut App) + Send + Sync + Clone + 'static,
 ) -> impl IntoElement {
@@ -20,8 +20,8 @@ pub fn render_albums(
         .into_any_element();
     }
 
-    let data: Arc<[AlbumSummary]> = Arc::from(albums);
-    let rows = data.len().div_ceil(COLS);
+    let count = albums.len();
+    let rows = count.div_ceil(COLS);
 
     div()
         .flex()
@@ -46,7 +46,7 @@ pub fn render_albums(
                     div()
                         .text_sm()
                         .text_color(palette.text_secondary)
-                        .child(format!("{}", albums.len())),
+                        .child(format!("{count}")),
                 ),
         )
         .child(
@@ -54,12 +54,12 @@ pub fn render_albums(
                 range
                     .map(|row_idx| {
                         let start = row_idx * COLS;
-                        let end = (start + COLS).min(data.len());
+                        let end = (start + COLS).min(albums.len());
                         let mut row = div().flex().w_full().gap_3().pb_3();
                         for i in start..end {
                             row = row.child(album_card(
                                 ("album", i).into(),
-                                &data[i],
+                                &albums[i],
                                 182.0,
                                 palette,
                                 on_open_album.clone(),

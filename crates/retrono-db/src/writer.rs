@@ -10,6 +10,7 @@ pub enum WriteOp {
     RemoveRoot(i64, flume::Sender<CoreResult<()>>),
     UpsertBatch(Vec<ScannedFile>, flume::Sender<CoreResult<()>>),
     DeletePath(PathBuf, flume::Sender<CoreResult<()>>),
+    DeletePaths(Vec<PathBuf>, flume::Sender<CoreResult<()>>),
     PruneMissing {
         root_id: i64,
         keep_paths: HashSet<String>,
@@ -92,6 +93,9 @@ pub fn apply_op(conn: &mut Connection, op: WriteOp) {
         }
         WriteOp::DeletePath(path, ack) => {
             let _ = ack.send(delete_path(conn, &path));
+        }
+        WriteOp::DeletePaths(paths, ack) => {
+            let _ = ack.send(delete_paths(conn, &paths));
         }
         WriteOp::PruneMissing {
             root_id,
@@ -590,6 +594,22 @@ fn delete_path(conn: &mut Connection, path: &PathBuf) -> CoreResult<()> {
     tx.commit().map_err(db_err)
 }
 
+fn delete_paths(conn: &mut Connection, paths: &[PathBuf]) -> CoreResult<()> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let tx = conn.transaction().map_err(db_err)?;
+    for path in paths {
+        let path_str = path.to_string_lossy().to_string();
+        tx.prepare_cached("DELETE FROM files WHERE path = ?1")
+            .map_err(db_err)?
+            .execute(params![path_str])
+            .map_err(db_err)?;
+    }
+    cleanup_orphans(&tx)?;
+    tx.commit().map_err(db_err)
+}
+
 fn prune_missing(
     conn: &mut Connection,
     root_id: i64,
@@ -650,39 +670,45 @@ fn set_primary_version(conn: &mut Connection, album_id: i64, version_id: i64) ->
 
 fn cleanup_orphans(tx: &Connection) -> CoreResult<()> {
     tx.execute(
-        "DELETE FROM album_versions WHERE id NOT IN (SELECT DISTINCT version_id FROM tracks)",
+        "DELETE FROM album_versions
+         WHERE NOT EXISTS (SELECT 1 FROM tracks t WHERE t.version_id = album_versions.id)",
         [],
     )
     .map_err(db_err)?;
     tx.execute(
-        "DELETE FROM albums WHERE id NOT IN (SELECT DISTINCT album_id FROM album_versions)",
+        "DELETE FROM albums
+         WHERE NOT EXISTS (SELECT 1 FROM album_versions v WHERE v.album_id = albums.id)",
         [],
     )
     .map_err(db_err)?;
     tx.execute(
         "DELETE FROM people
-         WHERE id NOT IN (SELECT DISTINCT artist_id FROM tracks WHERE artist_id IS NOT NULL)
-           AND id NOT IN (SELECT DISTINCT artist_id FROM albums WHERE artist_id IS NOT NULL)",
+         WHERE NOT EXISTS (SELECT 1 FROM tracks t WHERE t.artist_id = people.id)
+           AND NOT EXISTS (SELECT 1 FROM albums a WHERE a.artist_id = people.id)",
         [],
     )
     .map_err(db_err)?;
     tx.execute(
-        "DELETE FROM fts_tracks WHERE rowid NOT IN (SELECT id FROM tracks)",
+        "DELETE FROM fts_tracks
+         WHERE NOT EXISTS (SELECT 1 FROM tracks t WHERE t.id = fts_tracks.rowid)",
         [],
     )
     .map_err(db_err)?;
     tx.execute(
-        "DELETE FROM fts_albums WHERE rowid NOT IN (SELECT id FROM albums)",
+        "DELETE FROM fts_albums
+         WHERE NOT EXISTS (SELECT 1 FROM albums a WHERE a.id = fts_albums.rowid)",
         [],
     )
     .map_err(db_err)?;
     tx.execute(
-        "DELETE FROM fts_artists WHERE rowid NOT IN (SELECT id FROM people)",
+        "DELETE FROM fts_artists
+         WHERE NOT EXISTS (SELECT 1 FROM people p WHERE p.id = fts_artists.rowid)",
         [],
     )
     .map_err(db_err)?;
     tx.execute(
-        "DELETE FROM genres WHERE id NOT IN (SELECT DISTINCT genre_id FROM entity_genres)",
+        "DELETE FROM genres
+         WHERE NOT EXISTS (SELECT 1 FROM entity_genres eg WHERE eg.genre_id = genres.id)",
         [],
     )
     .map_err(db_err)?;

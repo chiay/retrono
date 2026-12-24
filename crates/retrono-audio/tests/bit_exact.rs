@@ -432,3 +432,140 @@ fn partial_write_backend_preserves_every_sample_bit_exact() {
         assert_eq!(sha256_i32(&got), sha256_i32(&expected), "SHA-256 mismatch for {bit_depth}-bit");
     }
 }
+
+#[test]
+fn dop_stream_ignores_software_volume_and_mutes_with_valid_markers() {
+    let block_size = 32usize;
+    let left_raw: Vec<u8> = (0..block_size).map(|i| (i * 7 + 3) as u8).collect();
+    let right_raw: Vec<u8> = (0..block_size).map(|i| (i * 11 + 5) as u8).collect();
+    let data_bytes = (block_size * 2) as u32;
+    let mut dsf = Vec::new();
+    dsf.extend_from_slice(b"DSD ");
+    dsf.extend_from_slice(&28u64.to_le_bytes());
+    dsf.extend_from_slice(&(28u64 + 52 + 12 + data_bytes as u64).to_le_bytes());
+    dsf.extend_from_slice(&0u64.to_le_bytes());
+    dsf.extend_from_slice(b"fmt ");
+    dsf.extend_from_slice(&52u64.to_le_bytes());
+    dsf.extend_from_slice(&1u32.to_le_bytes());
+    dsf.extend_from_slice(&0u32.to_le_bytes());
+    dsf.extend_from_slice(&2u32.to_le_bytes());
+    dsf.extend_from_slice(&2u32.to_le_bytes());
+    dsf.extend_from_slice(&2_822_400u32.to_le_bytes());
+    dsf.extend_from_slice(&1u32.to_le_bytes());
+    dsf.extend_from_slice(&((block_size * 8) as u64).to_le_bytes());
+    dsf.extend_from_slice(&(block_size as u32).to_le_bytes());
+    dsf.extend_from_slice(&0u32.to_le_bytes());
+    dsf.extend_from_slice(b"data");
+    dsf.extend_from_slice(&(12 + data_bytes as u64).to_le_bytes());
+    dsf.extend_from_slice(&left_raw);
+    dsf.extend_from_slice(&right_raw);
+
+    let path = temp_path("dop_vol_guard.dsf");
+    fs::write(&path, dsf).unwrap();
+
+    // Volume = 0.25 must NOT scale DoP markers or payload.
+    let (sink1, cap1) = LoopbackSink::new();
+    let done1 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let d1 = done1.clone();
+    let p1 = ActivePipeline::spawn(
+        path.clone(),
+        VecDeque::new(),
+        OutputConfig {
+            dsd_strategy: retrono_core::DsdStrategy::DoP,
+            ..Default::default()
+        },
+        Box::new(sink1),
+        0.25,
+        false,
+        0.0,
+        0.0,
+        false,
+        Arc::new(move |st| {
+            if !st.playing && st.current_track.is_some() {
+                d1.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }),
+    );
+    while !done1.load(std::sync::atomic::Ordering::Acquire) {
+        std::thread::yield_now();
+    }
+    p1.stop();
+    let s1 = cap1.samples();
+    assert!(!s1.is_empty());
+    for (f, pair) in s1.chunks_exact(2).enumerate() {
+        let exp = if f % 2 == 0 { 0x05u32 } else { 0xFAu32 };
+        assert_eq!((pair[0] as u32) >> 24, exp, "DoP marker corrupted by volume");
+        assert_eq!((pair[1] as u32) >> 24, exp, "DoP marker corrupted by volume");
+    }
+
+    // Muted DoP must emit valid 0x05/0xFA markers with 0x6969 payload.
+    let (sink2, cap2) = LoopbackSink::new();
+    let done2 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let d2 = done2.clone();
+    let p2 = ActivePipeline::spawn(
+        path.clone(),
+        VecDeque::new(),
+        OutputConfig {
+            dsd_strategy: retrono_core::DsdStrategy::DoP,
+            ..Default::default()
+        },
+        Box::new(sink2),
+        0.5,
+        true,
+        0.0,
+        0.0,
+        false,
+        Arc::new(move |st| {
+            if !st.playing && st.current_track.is_some() {
+                d2.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }),
+    );
+    while !done2.load(std::sync::atomic::Ordering::Acquire) {
+        std::thread::yield_now();
+    }
+    p2.stop();
+    let _ = fs::remove_file(&path);
+    let s2 = cap2.samples();
+    assert!(!s2.is_empty());
+    for (f, pair) in s2.chunks_exact(2).enumerate() {
+        let exp_word = (((if f % 2 == 0 { 0x05u32 } else { 0xFAu32 }) << 16) | 0x6969) << 8;
+        assert_eq!(pair[0] as u32, exp_word);
+        assert_eq!(pair[1] as u32, exp_word);
+    }
+}
+
+#[test]
+fn drain_respects_muted_state() {
+    let samples: Vec<i32> = (0..4096).map(|i| (i * 500_000) & !0xFFFF).collect();
+    let path = temp_path("drain_mute.wav");
+    write_wav_pcm(&path, 48_000, 2, 16, &samples);
+
+    let (sink, cap) = LoopbackSink::new();
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let d = done.clone();
+    let p = ActivePipeline::spawn(
+        path.clone(),
+        VecDeque::new(),
+        OutputConfig::default(),
+        Box::new(sink),
+        1.0,
+        true,
+        0.0,
+        0.0,
+        false,
+        Arc::new(move |st| {
+            if !st.playing && st.current_track.is_some() {
+                d.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }),
+    );
+    while !done.load(std::sync::atomic::Ordering::Acquire) {
+        std::thread::yield_now();
+    }
+    p.stop();
+    let _ = fs::remove_file(&path);
+    let out = cap.samples();
+    assert_eq!(out.len(), samples.len());
+    assert!(out.iter().all(|&s| s == 0), "muted drain leaked non-zero audio");
+}

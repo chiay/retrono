@@ -35,12 +35,14 @@ use gpui_kit::{
     *,
 };
 use retrono_core::{
-    AlbumDetail, ArtistDetail, CoreCommand, CoreEvent, DeviceInfo, FolderEntry, LibrarySnapshot,
-    PlayActionPrefs, PlaybackState, QueueSnapshot, Route, SearchResults, ThemeMode,
-    UserStateSnapshot, VolumeLevelingConfig,
+    AlbumDetail, AlbumSummary, ArtistDetail, ArtistSummary, CoreCommand, CoreEvent, DeviceInfo,
+    FolderEntry, LibrarySnapshot, PlayActionPrefs, PlaybackState, QueueSnapshot, Route,
+    SearchResults, ThemeMode, TrackRow, UserStateSnapshot, VolumeLevelingConfig,
 };
 use retrono_server::CoreHandle;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActivePopover {
@@ -52,6 +54,133 @@ enum ActivePopover {
 
 const SLEEP_CYCLE_MINS: &[Option<u64>] = &[None, Some(15), Some(30), Some(60)];
 
+struct PlaybarEntity {
+    shell: WeakEntity<ShellView>,
+    cmd_tx: flume::Sender<CoreCommand>,
+    playback: PlaybackState,
+    hover_ratio: Option<f32>,
+    queue_open: bool,
+    theme_mode: ThemeMode,
+}
+
+impl Render for PlaybarEntity {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::for_mode(self.theme_mode, window.appearance());
+        let cmd_play = self.cmd_tx.clone();
+        let cmd_prev = self.cmd_tx.clone();
+        let cmd_next = self.cmd_tx.clone();
+        let cmd_seek = self.cmd_tx.clone();
+        let cmd_mute = self.cmd_tx.clone();
+        let self_hov = cx.entity().downgrade();
+        let sh_np = self.shell.clone();
+        let sh_dm = self.shell.clone();
+        let sh_q = self.shell.clone();
+        let sh_sp = self.shell.clone();
+        let sh_dev = self.shell.clone();
+
+        render_playbar(
+            &self.playback,
+            palette,
+            self.hover_ratio,
+            self.queue_open,
+            move |_, _| {
+                let _ = cmd_play.send(CoreCommand::TogglePlayPause);
+            },
+            move |_, _| {
+                let _ = cmd_prev.send(CoreCommand::PrevTrack);
+            },
+            move |_, _| {
+                let _ = cmd_next.send(CoreCommand::NextTrack);
+            },
+            move |secs, _, _| {
+                let _ = cmd_seek.send(CoreCommand::Seek(secs));
+            },
+            move |ratio, _, cx| {
+                let _ = self_hov.update(cx, |this, cx| {
+                    if this.hover_ratio != ratio {
+                        this.hover_ratio = ratio;
+                        cx.notify();
+                    }
+                });
+            },
+            move |_, cx| {
+                let _ = sh_np.update(cx, |this, cx| this.navigate(Route::NowPlaying, cx));
+            },
+            move |_, cx| {
+                let _ = sh_dm.update(cx, |this, cx| this.navigate(Route::DisplayMode, cx));
+            },
+            move |_, cx| {
+                let _ = sh_q.update(cx, |this, cx| this.toggle_popover(ActivePopover::Queue, cx));
+            },
+            move |_, _| {
+                let _ = cmd_mute.send(CoreCommand::ToggleMute);
+            },
+            move |_, cx| {
+                let _ = sh_sp.update(cx, |this, cx| this.toggle_popover(ActivePopover::SignalPath, cx));
+            },
+            move |_, cx| {
+                let _ = sh_dev.update(cx, |this, cx| {
+                    this.toggle_popover(ActivePopover::Devices, cx);
+                    this.send_cmd(CoreCommand::RefreshDevices);
+                });
+            },
+        )
+    }
+}
+
+struct StatusBadgeEntity {
+    scanning: bool,
+    scanned_files: u64,
+    scan_total: u64,
+    analyzing: bool,
+    analyzed_files: u64,
+    analysis_total: u64,
+    theme_mode: ThemeMode,
+}
+
+impl Render for StatusBadgeEntity {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::for_mode(self.theme_mode, window.appearance());
+        if self.scanning {
+            let label = if self.scan_total > 0 {
+                format!("Scanning {} / {}", self.scanned_files, self.scan_total)
+            } else {
+                "Scanning...".into()
+            };
+            return div()
+                .px_2()
+                .h(px(22.0))
+                .flex()
+                .items_center()
+                .rounded_sm()
+                .bg(palette.bg_surface)
+                .text_xs()
+                .text_color(palette.accent_primary)
+                .child(label)
+                .into_any_element();
+        }
+        if self.analyzing {
+            let label = if self.analysis_total > 0 {
+                format!("Analyzing {} / {}", self.analyzed_files, self.analysis_total)
+            } else {
+                "Analyzing...".into()
+            };
+            return div()
+                .px_2()
+                .h(px(22.0))
+                .flex()
+                .items_center()
+                .rounded_sm()
+                .bg(palette.bg_surface)
+                .text_xs()
+                .text_color(palette.text_secondary)
+                .child(label)
+                .into_any_element();
+        }
+        div().into_any_element()
+    }
+}
+
 pub struct ShellView {
     core: CoreHandle,
     route: Route,
@@ -62,6 +191,10 @@ pub struct ShellView {
     playback: PlaybackState,
     devices: Vec<DeviceInfo>,
     library: LibrarySnapshot,
+    tracks_arc: Arc<[TrackRow]>,
+    track_paths_arc: Arc<[PathBuf]>,
+    albums_arc: Arc<[AlbumSummary]>,
+    artists_arc: Arc<[ArtistSummary]>,
     queue: QueueSnapshot,
     user_state: UserStateSnapshot,
     album_detail: Option<AlbumDetail>,
@@ -81,9 +214,12 @@ pub struct ShellView {
     sleep_idx: usize,
     popover: ActivePopover,
     last_error: Option<String>,
+    playbar_entity: Entity<PlaybarEntity>,
+    status_entity: Entity<StatusBadgeEntity>,
     media_controls: OsMediaControls,
     _event_task: Task<()>,
     _search_sub: Subscription,
+    _search_debounce: Option<Task<()>>,
 }
 
 impl ShellView {
@@ -91,15 +227,43 @@ impl ShellView {
         let theme_mode = ThemeMode::Dark;
         apply_kit_theme(theme_mode, window, cx);
 
+        let shell_weak = cx.entity().downgrade();
+        let playbar_entity = cx.new(|_| PlaybarEntity {
+            shell: shell_weak,
+            cmd_tx: core.cmd_tx.clone(),
+            playback: PlaybackState::default(),
+            hover_ratio: None,
+            queue_open: false,
+            theme_mode,
+        });
+        let status_entity = cx.new(|_| StatusBadgeEntity {
+            scanning: false,
+            scanned_files: 0,
+            scan_total: 0,
+            analyzing: false,
+            analyzed_files: 0,
+            analysis_total: 0,
+            theme_mode,
+        });
+
         let media_controls = OsMediaControls::new(window, core.cmd_tx.clone());
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search library..."));
         let cmd_search = core.cmd_tx.clone();
         let search_sub = cx.subscribe(&search_input, move |this, state, event: &InputEvent, cx| {
             match event {
-                InputEvent::Change | InputEvent::PressEnter { .. } => {
+                InputEvent::Change => {
+                    let q = state.read(cx).value().to_string();
+                    let tx = cmd_search.clone();
+                    this._search_debounce = Some(cx.spawn(async move |_, cx| {
+                        cx.background_executor().timer(Duration::from_millis(120)).await;
+                        let _ = tx.send(CoreCommand::SearchLibrary(q));
+                    }));
+                }
+                InputEvent::PressEnter { .. } => {
+                    this._search_debounce = None;
                     let q = state.read(cx).value().to_string();
                     let _ = cmd_search.send(CoreCommand::SearchLibrary(q.clone()));
-                    if matches!(event, InputEvent::PressEnter { .. }) && !q.trim().is_empty() {
+                    if !q.trim().is_empty() {
                         this.navigate(Route::Search, cx);
                     }
                 }
@@ -112,13 +276,31 @@ impl ShellView {
             while let Ok(event) = evt_rx.recv_async().await {
                 let alive = this
                     .update(cx, |view, cx| {
+                        let mut notify_shell = true;
                         match event {
                             CoreEvent::PlaybackUpdated(state) => {
                                 view.media_controls.sync(&state);
+                                view.playbar_entity.update(cx, |pb, cx| {
+                                    pb.playback = state.clone();
+                                    cx.notify();
+                                });
                                 view.playback = state;
+                                // Avoid re-rendering the entire library view on every 250 ms tick.
+                                notify_shell = matches!(
+                                    view.route,
+                                    Route::NowPlaying | Route::DisplayMode
+                                ) || view.popover == ActivePopover::SignalPath;
                             }
                             CoreEvent::DevicesUpdated(devices) => view.devices = devices,
-                            CoreEvent::LibraryUpdated(snapshot) => view.library = snapshot,
+                            CoreEvent::LibraryUpdated(snapshot) => {
+                                view.tracks_arc = Arc::from(snapshot.tracks.as_slice());
+                                view.track_paths_arc = Arc::from(
+                                    snapshot.tracks.iter().map(|t| t.path.clone()).collect::<Vec<_>>(),
+                                );
+                                view.albums_arc = Arc::from(snapshot.albums.as_slice());
+                                view.artists_arc = Arc::from(snapshot.artists.as_slice());
+                                view.library = snapshot;
+                            }
                             CoreEvent::QueueUpdated(queue) => view.queue = queue,
                             CoreEvent::UserStateUpdated(us) => view.user_state = us,
                             CoreEvent::AlbumDetailLoaded(detail) => {
@@ -142,6 +324,13 @@ impl ShellView {
                                 view.scanning = scanning;
                                 view.scanned_files = scanned_files;
                                 view.scan_total = total_files;
+                                view.status_entity.update(cx, |st, cx| {
+                                    st.scanning = scanning;
+                                    st.scanned_files = scanned_files;
+                                    st.scan_total = total_files;
+                                    cx.notify();
+                                });
+                                notify_shell = view.route == Route::Settings;
                             }
                             CoreEvent::AnalysisProgress {
                                 analyzing,
@@ -151,10 +340,19 @@ impl ShellView {
                                 view.analyzing = analyzing;
                                 view.analyzed_files = analyzed;
                                 view.analysis_total = total;
+                                view.status_entity.update(cx, |st, cx| {
+                                    st.analyzing = analyzing;
+                                    st.analyzed_files = analyzed;
+                                    st.analysis_total = total;
+                                    cx.notify();
+                                });
+                                notify_shell = view.route == Route::Settings;
                             }
                             CoreEvent::Error(err) => view.last_error = Some(err),
                         }
-                        cx.notify();
+                        if notify_shell {
+                            cx.notify();
+                        }
                     })
                     .is_ok();
                 if !alive {
@@ -173,6 +371,10 @@ impl ShellView {
             playback: PlaybackState::default(),
             devices: Vec::new(),
             library: LibrarySnapshot::default(),
+            tracks_arc: Arc::from([]),
+            track_paths_arc: Arc::from([]),
+            albums_arc: Arc::from([]),
+            artists_arc: Arc::from([]),
             queue: QueueSnapshot::default(),
             user_state: UserStateSnapshot::default(),
             album_detail: None,
@@ -192,10 +394,27 @@ impl ShellView {
             sleep_idx: 0,
             popover: ActivePopover::None,
             last_error: None,
+            playbar_entity,
+            status_entity,
             media_controls,
             _event_task: event_task,
             _search_sub: search_sub,
+            _search_debounce: None,
         }
+    }
+
+    fn toggle_popover(&mut self, target: ActivePopover, cx: &mut Context<Self>) {
+        self.popover = if self.popover == target {
+            ActivePopover::None
+        } else {
+            target
+        };
+        let q_open = self.popover == ActivePopover::Queue;
+        self.playbar_entity.update(cx, |pb, cx| {
+            pb.queue_open = q_open;
+            cx.notify();
+        });
+        cx.notify();
     }
 
     fn navigate(&mut self, next: Route, cx: &mut Context<Self>) {
@@ -240,6 +459,15 @@ impl ShellView {
             ThemeMode::Dark
         };
         apply_kit_theme(self.theme_mode, window, cx);
+        let mode = self.theme_mode;
+        self.playbar_entity.update(cx, |pb, cx| {
+            pb.theme_mode = mode;
+            cx.notify();
+        });
+        self.status_entity.update(cx, |st, cx| {
+            st.theme_mode = mode;
+            cx.notify();
+        });
         cx.notify();
     }
 
@@ -305,26 +533,31 @@ impl ShellView {
             }
             Route::Albums => {
                 let v_alb = view;
-                render_albums(&self.library.albums, palette, move |album_id, _, cx| {
+                render_albums(self.albums_arc.clone(), palette, move |album_id, _, cx| {
                     let _ = v_alb.update(cx, |this, cx| this.navigate(Route::AlbumDetail(album_id), cx));
                 })
                 .into_any_element()
             }
             Route::Tracks => {
                 let v_play = view;
-                render_tracks(&self.library.tracks, palette, move |paths, idx, _, cx| {
-                    let _ = v_play.update(cx, |this, _| {
-                        this.send_cmd(CoreCommand::PlayTracks {
-                            paths,
-                            start_index: idx,
+                render_tracks(
+                    self.tracks_arc.clone(),
+                    self.track_paths_arc.clone(),
+                    palette,
+                    move |paths, idx, _, cx| {
+                        let _ = v_play.update(cx, |this, _| {
+                            this.send_cmd(CoreCommand::PlayTracks {
+                                paths,
+                                start_index: idx,
+                            });
                         });
-                    });
-                })
+                    },
+                )
                 .into_any_element()
             }
             Route::Artists => {
                 let v_art = view;
-                render_artists(&self.library.artists, palette, move |artist_id, _, cx| {
+                render_artists(self.artists_arc.clone(), palette, move |artist_id, _, cx| {
                     let _ = v_art.update(cx, |this, cx| this.navigate(Route::ArtistDetail(artist_id), cx));
                 })
                 .into_any_element()
@@ -643,17 +876,6 @@ impl Render for ShellView {
         let view_collapse = view.clone();
         let view_theme = view.clone();
         let view_open = view.clone();
-        let view_play = view.clone();
-        let view_prev = view.clone();
-        let view_next = view.clone();
-        let view_seek = view.clone();
-        let view_hov = view.clone();
-        let view_np = view.clone();
-        let view_dm = view.clone();
-        let view_q = view.clone();
-        let view_mute = view.clone();
-        let view_sp = view.clone();
-        let view_dev = view.clone();
         let view_sp_close = view.clone();
         let view_dev_close = view.clone();
         let view_backdrop_close = view.clone();
@@ -685,8 +907,7 @@ impl Render for ShellView {
             ActivePopover::SignalPath => Some(
                 render_signal_path_popover(&self.playback.signal_path, palette, move |_, cx| {
                     let _ = view_sp_close.update(cx, |this, cx| {
-                        this.popover = ActivePopover::None;
-                        cx.notify();
+                        this.toggle_popover(ActivePopover::None, cx);
                     });
                 })
                 .into_any_element(),
@@ -703,8 +924,7 @@ impl Render for ShellView {
                     },
                     move |_, cx| {
                         let _ = view_dev_close.update(cx, |this, cx| {
-                            this.popover = ActivePopover::None;
-                            cx.notify();
+                            this.toggle_popover(ActivePopover::None, cx);
                         });
                     },
                 )
@@ -760,8 +980,7 @@ impl Render for ShellView {
                     },
                     move |_, cx| {
                         let _ = view_q_close.update(cx, |this, cx| {
-                            this.popover = ActivePopover::None;
-                            cx.notify();
+                            this.toggle_popover(ActivePopover::None, cx);
                         });
                     },
                 )
@@ -778,8 +997,7 @@ impl Render for ShellView {
                     .on_any_mouse_down(move |_, _, cx| {
                         cx.stop_propagation();
                         let _ = view_backdrop_close.update(cx, |this, cx| {
-                            this.popover = ActivePopover::None;
-                            cx.notify();
+                            this.toggle_popover(ActivePopover::None, cx);
                         });
                     })
                     .on_scroll(|_, _, cx| cx.stop_propagation())
@@ -857,44 +1075,7 @@ impl Render for ShellView {
                                     .flex()
                                     .items_center()
                                     .gap_1p5()
-                                    .when(self.scanning, |el| {
-                                        let label = if self.scan_total > 0 {
-                                            format!("Scanning {} / {}", self.scanned_files, self.scan_total)
-                                        } else {
-                                            "Scanning...".into()
-                                        };
-                                        el.child(
-                                            div()
-                                                .px_2()
-                                                .h(px(22.0))
-                                                .flex()
-                                                .items_center()
-                                                .rounded_sm()
-                                                .bg(palette.bg_surface)
-                                                .text_xs()
-                                                .text_color(palette.accent_primary)
-                                                .child(label),
-                                        )
-                                    })
-                                    .when(!self.scanning && self.analyzing, |el| {
-                                        let label = if self.analysis_total > 0 {
-                                            format!("Analyzing {} / {}", self.analyzed_files, self.analysis_total)
-                                        } else {
-                                            "Analyzing...".into()
-                                        };
-                                        el.child(
-                                            div()
-                                                .px_2()
-                                                .h(px(22.0))
-                                                .flex()
-                                                .items_center()
-                                                .rounded_sm()
-                                                .bg(palette.bg_surface)
-                                                .text_xs()
-                                                .text_color(palette.text_secondary)
-                                                .child(label),
-                                        )
-                                    })
+                                    .child(self.status_entity.clone())
                                     .child(
                                         div()
                                             .flex()
@@ -973,82 +1154,7 @@ impl Render for ShellView {
                             }),
                     ),
             )
-            .child(render_playbar(
-                &self.playback,
-                palette,
-                self.waveform_hover_ratio,
-                self.popover == ActivePopover::Queue,
-                move |_, cx| {
-                    let _ = view_play.update(cx, |this, _| {
-                        this.send_cmd(CoreCommand::TogglePlayPause);
-                    });
-                },
-                move |_, cx| {
-                    let _ = view_prev.update(cx, |this, _| {
-                        this.send_cmd(CoreCommand::PrevTrack);
-                    });
-                },
-                move |_, cx| {
-                    let _ = view_next.update(cx, |this, _| {
-                        this.send_cmd(CoreCommand::NextTrack);
-                    });
-                },
-                move |secs, _, cx| {
-                    let _ = view_seek.update(cx, |this, _| {
-                        this.send_cmd(CoreCommand::Seek(secs));
-                    });
-                },
-                move |ratio, _, cx| {
-                    let _ = view_hov.update(cx, |this, cx| {
-                        if this.waveform_hover_ratio != ratio {
-                            this.waveform_hover_ratio = ratio;
-                            cx.notify();
-                        }
-                    });
-                },
-                move |_, cx| {
-                    let _ = view_np.update(cx, |this, cx| this.navigate(Route::NowPlaying, cx));
-                },
-                move |_, cx| {
-                    let _ = view_dm.update(cx, |this, cx| this.navigate(Route::DisplayMode, cx));
-                },
-                move |_, cx| {
-                    let _ = view_q.update(cx, |this, cx| {
-                        this.popover = if this.popover == ActivePopover::Queue {
-                            ActivePopover::None
-                        } else {
-                            ActivePopover::Queue
-                        };
-                        cx.notify();
-                    });
-                },
-                move |_, cx| {
-                    let _ = view_mute.update(cx, |this, _| {
-                        this.send_cmd(CoreCommand::ToggleMute);
-                    });
-                },
-                move |_, cx| {
-                    let _ = view_sp.update(cx, |this, cx| {
-                        this.popover = if this.popover == ActivePopover::SignalPath {
-                            ActivePopover::None
-                        } else {
-                            ActivePopover::SignalPath
-                        };
-                        cx.notify();
-                    });
-                },
-                move |_, cx| {
-                    let _ = view_dev.update(cx, |this, cx| {
-                        this.popover = if this.popover == ActivePopover::Devices {
-                            ActivePopover::None
-                        } else {
-                            ActivePopover::Devices
-                        };
-                        this.send_cmd(CoreCommand::RefreshDevices);
-                        cx.notify();
-                    });
-                },
-            ))
+            .child(self.playbar_entity.clone())
             .children(popover_el)
             .into_any_element()
     }

@@ -170,7 +170,11 @@ struct CoreRuntime {
 }
 
 impl CoreRuntime {
-    fn new(data_dir: PathBuf, evt_tx: flume::Sender<CoreEvent>) -> Self {
+    fn new(
+        data_dir: PathBuf,
+        evt_tx: flume::Sender<CoreEvent>,
+        playback_tx: flume::Sender<PlaybackState>,
+    ) -> Self {
         let _ = std::fs::create_dir_all(&data_dir);
         let db = SqliteStore::open(data_dir.join("library.db"))
             .unwrap_or_else(|_| SqliteStore::open_in_memory().expect("sqlite fallback"));
@@ -217,11 +221,10 @@ impl CoreRuntime {
             }
         }));
 
-        let cb_tx = evt_tx.clone();
-        let cb_resolver = meta_resolver.clone();
-        let on_update: Arc<dyn Fn(PlaybackState) + Send + Sync> = Arc::new(move |mut state| {
-            cb_resolver.enrich(&mut state);
-            let _ = cb_tx.send(CoreEvent::PlaybackUpdated(state));
+        let cb_tx = playback_tx;
+        let on_update: Arc<dyn Fn(PlaybackState) + Send + Sync> = Arc::new(move |state| {
+            // Never touch SQLite, lofty, or image files on the audio thread.
+            let _ = cb_tx.try_send(state);
         });
 
         let mut audio = AudioEngine::new(on_update);
@@ -514,7 +517,7 @@ impl CoreRuntime {
                                 let should_snap = last_snapshot
                                     .lock()
                                     .map(|mut t| {
-                                        if t.elapsed() >= Duration::from_secs(1) {
+                                        if t.elapsed() >= Duration::from_secs(3) {
                                             *t = Instant::now();
                                             true
                                         } else {
@@ -622,7 +625,10 @@ impl CoreRuntime {
                 self.emit_queue();
             }
             CoreCommand::PlayTracks { paths, start_index } => {
-                if start_index < paths.len() {
+                if start_index == 0 && !paths.is_empty() {
+                    self.audio.open_files(paths);
+                    self.emit_queue();
+                } else if start_index < paths.len() {
                     self.audio.open_files(paths[start_index..].to_vec());
                     self.emit_queue();
                 }
@@ -919,7 +925,8 @@ pub fn start_embedded_in(data_dir: PathBuf) -> CoreHandle {
                 .expect("failed to start core runtime");
 
             rt.block_on(async move {
-                let mut core = CoreRuntime::new(data_dir, evt_tx.clone());
+                let (playback_tx, playback_rx) = flume::bounded::<PlaybackState>(64);
+                let mut core = CoreRuntime::new(data_dir, evt_tx.clone(), playback_tx);
                 core.emit_devices();
                 core.emit_library();
                 core.emit_queue();
@@ -935,6 +942,15 @@ pub fn start_embedded_in(data_dir: PathBuf) -> CoreHandle {
                             Ok(cmd) => core.handle(cmd),
                             Err(_) => break,
                         },
+                        pb = playback_rx.recv_async() => {
+                            if let Ok(mut state) = pb {
+                                core.on_track_active(&state);
+                                core.meta_resolver.enrich(&mut state);
+                                if evt_tx.send(CoreEvent::PlaybackUpdated(state)).is_err() {
+                                    break;
+                                }
+                            }
+                        }
                         _ = tick.tick() => {
                             if let Some(end) = core.sleep_timer_end {
                                 if Instant::now() >= end {

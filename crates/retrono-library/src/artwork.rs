@@ -1,6 +1,8 @@
-use image::{GenericImageView, imageops::FilterType};
+use image::{GenericImageView, codecs::jpeg::JpegEncoder, imageops::FilterType};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::fs::File;
+use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -33,6 +35,8 @@ const SIDECAR_NAMES: &[&str] = &[
     "front.webp",
 ];
 
+const HEX_CHARS: &[u8; 16] = b"0123456789abcdef";
+
 impl ArtworkCache {
     pub fn new(dir: impl AsRef<Path>) -> Self {
         let dir = dir.as_ref().to_path_buf();
@@ -45,7 +49,7 @@ impl ArtworkCache {
     }
 
     pub fn from_bytes(&self, bytes: &[u8]) -> Option<CachedArtwork> {
-        let hash = sha256_hex(bytes);
+        let hash = sha256_hex_128(bytes);
         if let Some(cached) = self.cache.lock().unwrap().get(&hash).cloned() {
             return Some(cached);
         }
@@ -64,11 +68,20 @@ impl ArtworkCache {
             return Some(cached);
         }
 
-        let path_sm = self.dir.join(format!("{hash}_256.webp"));
-        let path_lg = self.dir.join(format!("{hash}_512.webp"));
+        let path_sm = self.dir.join(format!("{hash}_256.jpg"));
+        let path_lg = self.dir.join(format!("{hash}_512.jpg"));
+        let path_rgb = self.dir.join(format!("{hash}.rgb"));
 
         if path_sm.exists() && path_lg.exists() {
-            let rgb = dominant_from_file(&path_sm).unwrap_or([38, 42, 52]);
+            // Read persisted 3-byte dominant color directly to avoid decoding images on cold restarts.
+            let rgb = match std::fs::read(&path_rgb) {
+                Ok(b) if b.len() == 3 => [b[0], b[1], b[2]],
+                _ => {
+                    let c = dominant_from_file(&path_sm).unwrap_or([38, 42, 52]);
+                    let _ = std::fs::write(&path_rgb, c);
+                    c
+                }
+            };
             let art = CachedArtwork {
                 hash: hash.clone(),
                 path_sm,
@@ -84,8 +97,9 @@ impl ArtworkCache {
         let sm = lg.resize_to_fill(256, 256, FilterType::Triangle);
         let rgb = compute_dominant_rgb(&sm);
 
-        save_atomic(&sm, &self.dir.join(format!("{hash}_256.tmp.webp")), &path_sm);
-        save_atomic(&lg, &self.dir.join(format!("{hash}_512.tmp.webp")), &path_lg);
+        save_jpeg_atomic(&sm, &self.dir.join(format!("{hash}_256.tmp.jpg")), &path_sm);
+        save_jpeg_atomic(&lg, &self.dir.join(format!("{hash}_512.tmp.jpg")), &path_lg);
+        let _ = std::fs::write(&path_rgb, rgb);
 
         let art = CachedArtwork {
             hash: hash.clone(),
@@ -117,27 +131,34 @@ impl ArtworkCache {
     }
 }
 
-fn save_atomic(img: &image::DynamicImage, tmp: &Path, dest: &Path) {
-    if img.save(tmp).is_ok() {
+fn save_jpeg_atomic(img: &image::DynamicImage, tmp: &Path, dest: &Path) {
+    let rgb = img.to_rgb8();
+    let ok = File::create(tmp).ok().is_some_and(|f| {
+        let mut w = BufWriter::new(f);
+        let mut enc = JpegEncoder::new_with_quality(&mut w, 85);
+        enc.encode_image(&rgb).is_ok()
+    });
+    if ok {
         if std::fs::rename(tmp, dest).is_err() {
             let _ = std::fs::remove_file(dest);
             if std::fs::rename(tmp, dest).is_err() {
                 let _ = std::fs::remove_file(tmp);
-                let _ = img.save(dest);
             }
         }
+    } else {
+        let _ = std::fs::remove_file(tmp);
     }
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut h = Sha256::new();
-    h.update(bytes);
-    let digest = h.finalize();
-    let mut s = String::with_capacity(16);
-    for b in &digest[..8] {
-        s.push_str(&format!("{b:02x}"));
+fn sha256_hex_128(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = [0u8; 32];
+    for (i, &b) in digest[..16].iter().enumerate() {
+        out[i * 2] = HEX_CHARS[(b >> 4) as usize];
+        out[i * 2 + 1] = HEX_CHARS[(b & 0x0F) as usize];
     }
-    s
+    // SAFETY: `HEX_CHARS` contains only valid ASCII bytes.
+    unsafe { String::from_utf8_unchecked(out.to_vec()) }
 }
 
 fn dominant_from_file(path: &Path) -> Option<[u8; 3]> {

@@ -44,7 +44,20 @@ pub fn migrate(conn: &Connection) -> CoreResult<()> {
     if version < 2 {
         migrate_v2(conn)?;
     }
+    if version < 3 {
+        migrate_v3(conn)?;
+    }
     Ok(())
+}
+
+fn migrate_v3(conn: &Connection) -> CoreResult<()> {
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_albums_artist ON albums(artist_id);
+         CREATE INDEX IF NOT EXISTS idx_album_versions_album_primary ON album_versions(album_id, is_primary);
+         CREATE INDEX IF NOT EXISTS idx_tracks_version ON tracks(version_id);
+         PRAGMA user_version = 3;",
+    )
+    .map_err(db_err)
 }
 
 fn migrate_v1(conn: &Connection) -> CoreResult<()> {

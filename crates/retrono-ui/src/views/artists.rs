@@ -7,7 +7,7 @@ use std::sync::Arc;
 const COLS: usize = 5;
 
 pub fn render_artists(
-    artists: &[ArtistSummary],
+    artists: Arc<[ArtistSummary]>,
     palette: Palette,
     on_open_artist: impl Fn(i64, &mut Window, &mut App) + Clone + 'static,
 ) -> impl IntoElement {
@@ -20,8 +20,8 @@ pub fn render_artists(
         .into_any_element();
     }
 
-    let data: Arc<[ArtistSummary]> = Arc::from(artists);
-    let rows = data.len().div_ceil(COLS);
+    let count = artists.len();
+    let rows = count.div_ceil(COLS);
 
     div()
         .flex()
@@ -46,7 +46,7 @@ pub fn render_artists(
                     div()
                         .text_sm()
                         .text_color(palette.text_secondary)
-                        .child(format!("{}", artists.len())),
+                        .child(format!("{count}")),
                 ),
         )
         .child(
@@ -54,10 +54,10 @@ pub fn render_artists(
                 range
                     .map(|row_idx| {
                         let start = row_idx * COLS;
-                        let end = (start + COLS).min(data.len());
+                        let end = (start + COLS).min(artists.len());
                         let mut row = div().flex().w_full().gap_3().pb_3();
                         for i in start..end {
-                            let a = &data[i];
+                            let a = &artists[i];
                             let id = a.id;
                             let cb = on_open_artist.clone();
                             row = row.child(

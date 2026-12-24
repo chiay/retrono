@@ -199,16 +199,25 @@ impl AudioDecoder for DsdDecoder {
                 let raw_block = block_size_per_channel * ch;
                 let to_read = (raw_block as u64).min(remaining) as usize;
                 let mut block = vec![0u8; to_read];
-                let n = self.file.read(&mut block)?;
+                let n = read_full_or_eof(&mut self.file, &mut block)?;
                 if n == 0 {
                     return Ok(None);
                 }
                 self.bytes_read += n as u64;
-                let per_ch = (n / ch).min(block_size_per_channel);
+                // Avoid out-of-bounds panic on short/truncated DSF tail blocks.
+                let (per_ch, stride) = if n >= raw_block {
+                    (block_size_per_channel, block_size_per_channel)
+                } else {
+                    let pc = n / ch;
+                    (pc, pc)
+                };
+                if per_ch == 0 {
+                    return Ok(None);
+                }
                 let mut interleaved = Vec::with_capacity(per_ch * ch);
                 for i in 0..per_ch {
                     for c in 0..ch {
-                        let byte = block[c * block_size_per_channel + i];
+                        let byte = block[c * stride + i];
                         interleaved.push(if lsb_first { byte.reverse_bits() } else { byte });
                     }
                 }
@@ -222,11 +231,18 @@ impl AudioDecoder for DsdDecoder {
                     return Ok(None);
                 }
                 let mut buf = vec![0u8; aligned];
-                let n = self.file.read(&mut buf)?;
+                let n = read_full_or_eof(&mut self.file, &mut buf)?;
                 if n == 0 {
                     return Ok(None);
                 }
-                buf.truncate(n - (n % ch));
+                let rem = n % ch;
+                if rem != 0 {
+                    let _ = self.file.seek(SeekFrom::Current(-(rem as i64)));
+                }
+                buf.truncate(n - rem);
+                if buf.is_empty() {
+                    return Ok(None);
+                }
                 self.bytes_read += buf.len() as u64;
                 Ok(Some(DecodedChunk::DsdBytes(buf)))
             }
@@ -252,6 +268,23 @@ impl AudioDecoder for DsdDecoder {
         self.bytes_read = aligned;
         Ok(())
     }
+}
+
+fn read_full_or_eof(file: &mut File, mut buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut total = 0;
+    while !buf.is_empty() {
+        match file.read(buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                total += n;
+                let rest = buf;
+                buf = &mut rest[n..];
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(total)
 }
 
 /// Pack interleaved MSB-first DSD bytes into DoP v1.1 24-bit containers (MSB-aligned in `i32`).

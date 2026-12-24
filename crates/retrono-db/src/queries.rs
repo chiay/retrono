@@ -83,17 +83,31 @@ const ALBUM_SELECT: &str = "
         a.artist_name,
         a.year,
         a.genre,
-        COALESCE(
-            (SELECT v.format_badge FROM album_versions v WHERE v.album_id = a.id ORDER BY v.is_primary DESC, v.id ASC LIMIT 1),
-            ''
-        ) AS format_badge,
+        COALESCE(va.format_badge, '') AS format_badge,
         a.artwork_path,
         a.dominant_rgb,
-        (SELECT COUNT(*) FROM album_versions v WHERE v.album_id = a.id) AS version_count,
-        (SELECT COUNT(*) FROM tracks t
-         JOIN album_versions v ON v.id = t.version_id
-         WHERE t.album_id = a.id AND v.is_primary = 1) AS track_count
-    FROM albums a";
+        COALESCE(va.version_count, 0) AS version_count,
+        COALESCE(pt.track_count, 0) AS track_count
+    FROM albums a
+    LEFT JOIN (
+        SELECT
+            album_id,
+            COUNT(*) AS version_count,
+            COALESCE(
+                MAX(CASE WHEN is_primary = 1 THEN format_badge END),
+                MIN(format_badge),
+                ''
+            ) AS format_badge
+        FROM album_versions
+        GROUP BY album_id
+    ) va ON va.album_id = a.id
+    LEFT JOIN (
+        SELECT t.album_id, COUNT(*) AS track_count
+        FROM tracks t
+        JOIN album_versions v ON v.id = t.version_id
+        WHERE v.is_primary = 1
+        GROUP BY t.album_id
+    ) pt ON pt.album_id = a.id";
 
 fn map_album_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AlbumSummary> {
     Ok(AlbumSummary {
@@ -185,10 +199,22 @@ pub fn list_artists(conn: &Connection) -> CoreResult<Vec<ArtistSummary>> {
             "SELECT
                 p.id,
                 p.name,
-                (SELECT COUNT(*) FROM albums a WHERE a.artist_id = p.id) AS album_count,
-                (SELECT COUNT(*) FROM tracks t WHERE t.artist_id = p.id) AS track_count,
-                (SELECT a.artwork_path FROM albums a WHERE a.artist_id = p.id AND a.artwork_path IS NOT NULL LIMIT 1)
+                COALESCE(aa.album_count, 0) AS album_count,
+                COALESCE(ta.track_count, 0) AS track_count,
+                aa.artwork_path
              FROM people p
+             LEFT JOIN (
+                 SELECT artist_id, COUNT(*) AS album_count, MIN(artwork_path) AS artwork_path
+                 FROM albums
+                 WHERE artist_id IS NOT NULL
+                 GROUP BY artist_id
+             ) aa ON aa.artist_id = p.id
+             LEFT JOIN (
+                 SELECT artist_id, COUNT(*) AS track_count
+                 FROM tracks
+                 WHERE artist_id IS NOT NULL
+                 GROUP BY artist_id
+             ) ta ON ta.artist_id = p.id
              ORDER BY p.norm_name ASC",
         )
         .map_err(db_err)?;
@@ -454,74 +480,111 @@ pub fn search_fts(conn: &Connection, query: &str, limit: usize) -> CoreResult<Se
         });
     }
 
-    let artist_ids: Vec<i64> = conn
+    let mut astmt = conn
         .prepare(
-            "SELECT rowid FROM fts_artists WHERE fts_artists MATCH ?1 ORDER BY rank LIMIT ?2",
-        )
-        .map_err(db_err)?
-        .query_map(params![fts_q, limit as i64], |r| r.get(0))
-        .map_err(db_err)?
-        .filter_map(Result::ok)
-        .collect();
-
-    let album_ids: Vec<i64> = conn
-        .prepare(
-            "SELECT rowid FROM fts_albums WHERE fts_albums MATCH ?1 ORDER BY rank LIMIT ?2",
-        )
-        .map_err(db_err)?
-        .query_map(params![fts_q, limit as i64], |r| r.get(0))
-        .map_err(db_err)?
-        .filter_map(Result::ok)
-        .collect();
-
-    let track_ids: Vec<i64> = conn
-        .prepare(
-            "SELECT rowid FROM fts_tracks WHERE fts_tracks MATCH ?1 ORDER BY rank LIMIT ?2",
-        )
-        .map_err(db_err)?
-        .query_map(params![fts_q, limit as i64], |r| r.get(0))
-        .map_err(db_err)?
-        .filter_map(Result::ok)
-        .collect();
-
-    let mut artists = Vec::with_capacity(artist_ids.len());
-    for id in artist_ids {
-        if let Ok(a) = conn.query_row(
-            "SELECT p.id, p.name,
-                (SELECT COUNT(*) FROM albums a WHERE a.artist_id = p.id),
-                (SELECT COUNT(*) FROM tracks t WHERE t.artist_id = p.id),
+            "SELECT
+                p.id,
+                p.name,
+                COALESCE((SELECT COUNT(*) FROM albums a WHERE a.artist_id = p.id), 0),
+                COALESCE((SELECT COUNT(*) FROM tracks t WHERE t.artist_id = p.id), 0),
                 (SELECT a.artwork_path FROM albums a WHERE a.artist_id = p.id AND a.artwork_path IS NOT NULL LIMIT 1)
-             FROM people p WHERE p.id = ?1",
-            params![id],
-            |r| {
-                Ok(ArtistSummary {
-                    id: r.get(0)?,
-                    name: r.get(1)?,
-                    album_count: r.get::<_, i64>(2)? as u32,
-                    track_count: r.get::<_, i64>(3)? as u32,
-                    artwork_path: r.get::<_, Option<String>>(4)?.map(PathBuf::from),
-                })
-            },
-        ) {
-            artists.push(a);
-        }
-    }
+             FROM fts_artists
+             JOIN people p ON p.id = fts_artists.rowid
+             WHERE fts_artists MATCH ?1
+             ORDER BY fts_artists.rank
+             LIMIT ?2",
+        )
+        .map_err(db_err)?;
+    let artists: Vec<ArtistSummary> = astmt
+        .query_map(params![fts_q, limit as i64], |r| {
+            Ok(ArtistSummary {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                album_count: r.get::<_, i64>(2)? as u32,
+                track_count: r.get::<_, i64>(3)? as u32,
+                artwork_path: r.get::<_, Option<String>>(4)?.map(PathBuf::from),
+            })
+        })
+        .map_err(db_err)?
+        .filter_map(Result::ok)
+        .collect();
 
-    let mut albums = Vec::with_capacity(album_ids.len());
-    let asql = format!("{ALBUM_SELECT} WHERE a.id = ?1");
-    for id in album_ids {
-        if let Ok(a) = conn.query_row(&asql, params![id], map_album_row) {
-            albums.push(a);
-        }
-    }
+    let mut alstmt = conn
+        .prepare(
+            "SELECT
+                a.id,
+                a.title,
+                a.artist_id,
+                a.artist_name,
+                a.year,
+                a.genre,
+                COALESCE(va.format_badge, '') AS format_badge,
+                a.artwork_path,
+                a.dominant_rgb,
+                COALESCE(va.version_count, 0) AS version_count,
+                COALESCE(pt.track_count, 0) AS track_count
+             FROM fts_albums
+             JOIN albums a ON a.id = fts_albums.rowid
+             LEFT JOIN (
+                 SELECT
+                     album_id,
+                     COUNT(*) AS version_count,
+                     COALESCE(
+                         MAX(CASE WHEN is_primary = 1 THEN format_badge END),
+                         MIN(format_badge),
+                         ''
+                     ) AS format_badge
+                 FROM album_versions
+                 GROUP BY album_id
+             ) va ON va.album_id = a.id
+             LEFT JOIN (
+                 SELECT t.album_id, COUNT(*) AS track_count
+                 FROM tracks t
+                 JOIN album_versions v ON v.id = t.version_id
+                 WHERE v.is_primary = 1
+                 GROUP BY t.album_id
+             ) pt ON pt.album_id = a.id
+             WHERE fts_albums MATCH ?1
+             ORDER BY fts_albums.rank
+             LIMIT ?2",
+        )
+        .map_err(db_err)?;
+    let albums: Vec<AlbumSummary> = alstmt
+        .query_map(params![fts_q, limit as i64], map_album_row)
+        .map_err(db_err)?
+        .filter_map(Result::ok)
+        .collect();
 
-    let mut tracks = Vec::with_capacity(track_ids.len());
-    let tsql = format!("{TRACK_SELECT} WHERE t.id = ?1");
-    for id in track_ids {
-        if let Ok(t) = conn.query_row(&tsql, params![id], map_track_row) {
-            tracks.push(t);
-        }
-    }
+    let mut tstmt = conn
+        .prepare(
+            "SELECT
+                t.id,
+                t.album_id,
+                t.version_id,
+                t.artist_id,
+                f.path,
+                t.title,
+                t.artist_name,
+                a.title,
+                t.disc_no,
+                t.track_no,
+                t.duration_secs,
+                t.format_badge,
+                t.genre
+             FROM fts_tracks
+             JOIN tracks t ON t.id = fts_tracks.rowid
+             JOIN files f ON f.id = t.file_id
+             JOIN albums a ON a.id = t.album_id
+             WHERE fts_tracks MATCH ?1
+             ORDER BY fts_tracks.rank
+             LIMIT ?2",
+        )
+        .map_err(db_err)?;
+    let tracks: Vec<TrackRow> = tstmt
+        .query_map(params![fts_q, limit as i64], map_track_row)
+        .map_err(db_err)?
+        .filter_map(Result::ok)
+        .collect();
 
     Ok(SearchResults {
         query: trimmed.to_string(),

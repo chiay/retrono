@@ -12,7 +12,8 @@ const COL_FORMAT: f32 = 104.0;
 const COL_TIME: f32 = 56.0;
 
 pub fn render_tracks(
-    tracks: &[TrackRow],
+    tracks: Arc<[TrackRow]>,
+    paths: Arc<[PathBuf]>,
     palette: Palette,
     on_play: impl Fn(Vec<PathBuf>, usize, &mut Window, &mut App) + Clone + 'static,
 ) -> impl IntoElement {
@@ -25,9 +26,7 @@ pub fn render_tracks(
         .into_any_element();
     }
 
-    let data: Arc<[TrackRow]> = Arc::from(tracks);
-    let paths: Arc<[PathBuf]> = Arc::from(tracks.iter().map(|t| t.path.clone()).collect::<Vec<_>>());
-
+    let count = tracks.len();
     div()
         .flex()
         .flex_col()
@@ -51,7 +50,7 @@ pub fn render_tracks(
                     div()
                         .text_sm()
                         .text_color(palette.text_secondary)
-                        .child(format!("{}", tracks.len())),
+                        .child(format!("{count}")),
                 ),
         )
         .child(
@@ -108,10 +107,10 @@ pub fn render_tracks(
                 ),
         )
         .child(
-            uniform_list("tracks-list", data.len(), move |range, _, _| {
+            uniform_list("tracks-list", count, move |range, _, _| {
                 range
                     .map(|idx| {
-                        let t = &data[idx];
+                        let t = &tracks[idx];
                         let cb = on_play.clone();
                         let queue_paths = paths.clone();
                         div()
@@ -128,7 +127,7 @@ pub fn render_tracks(
                             .cursor_pointer()
                             .text_sm()
                             .hover(|s| s.bg(palette.bg_hover))
-                            .on_click(move |_, w, cx| cb(queue_paths.to_vec(), idx, w, cx))
+                            .on_click(move |_, w, cx| cb(queue_paths[idx..].to_vec(), 0, w, cx))
                             .child(
                                 div()
                                     .w(px(COL_NUM))

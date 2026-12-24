@@ -3,7 +3,7 @@ use crate::decoder::open_decoder;
 use crate::signal_path::build_signal_path_with_leveling;
 use retrono_core::{
     AudioDecoder, AudioFormat, DecodedChunk, DsdStrategy, DspStage, OutputBackend, OutputConfig,
-    PlaybackState, SampleEncoding, SignalPath, TrackMeta,
+    PlaybackState, SampleEncoding, SignalPath, SignalStage, TrackMeta,
 };
 use retrono_dsp::DspChain;
 use rtrb::{Consumer, Producer, RingBuffer};
@@ -17,7 +17,7 @@ use std::time::Duration;
 
 const RING_CAPACITY_SAMPLES: usize = 131_072;
 const CONSUME_BUF_SAMPLES: usize = 32_768;
-const FLUSH_MIN_FRAMES: usize = 4096;
+const FLUSH_MIN_FRAMES: usize = 2048;
 
 #[derive(Debug)]
 pub enum EngineCtrl {
@@ -34,9 +34,29 @@ pub enum EngineCtrl {
     SetLevelingGainDb(f32),
 }
 
+enum OutCtrl {
+    DrainAndOpen {
+        out_fmt: AudioFormat,
+        config: OutputConfig,
+        is_dop: bool,
+        resync_delay_ms: u32,
+        ack: flume::Sender<Option<SignalStage>>,
+    },
+    SetDop {
+        is_dop: bool,
+        ack: flume::Sender<()>,
+    },
+    ClearRing(flume::Sender<()>),
+    Pause,
+    Resume,
+    DrainAndStop(flume::Sender<()>),
+    Stop,
+}
+
 pub struct ActivePipeline {
     ctrl_tx: flume::Sender<EngineCtrl>,
     paused: Arc<AtomicBool>,
+    stopped: Arc<AtomicBool>,
     played_frames: Arc<AtomicU64>,
     state: Arc<Mutex<PlaybackState>>,
     join: Option<JoinHandle<()>>,
@@ -48,7 +68,7 @@ impl ActivePipeline {
         initial_path: PathBuf,
         initial_queue: VecDeque<PathBuf>,
         output_config: OutputConfig,
-        mut backend: Box<dyn OutputBackend>,
+        backend: Box<dyn OutputBackend>,
         initial_volume: f32,
         initial_muted: bool,
         initial_crossfade_secs: f32,
@@ -93,13 +113,13 @@ impl ActivePipeline {
         let state_c = state.clone();
 
         let join = std::thread::Builder::new()
-            .name("retrono-audio".into())
+            .name("retrono-decode".into())
             .spawn(move || {
                 run_pipeline(
                     initial_path,
                     initial_queue,
                     output_config,
-                    &mut *backend,
+                    backend,
                     ctrl_rx,
                     paused_c,
                     stopped_c,
@@ -113,11 +133,12 @@ impl ActivePipeline {
                     on_update,
                 );
             })
-            .expect("failed to spawn audio thread");
+            .expect("failed to spawn decode thread");
 
         Self {
             ctrl_tx,
             paused,
+            stopped,
             played_frames,
             state,
             join: Some(join),
@@ -128,6 +149,7 @@ impl ActivePipeline {
         match cmd {
             EngineCtrl::Pause => self.paused.store(true, Ordering::Release),
             EngineCtrl::Resume => self.paused.store(false, Ordering::Release),
+            EngineCtrl::Stop => self.stopped.store(true, Ordering::Release),
             _ => {}
         }
         let _ = self.ctrl_tx.send(cmd);
@@ -149,6 +171,7 @@ impl ActivePipeline {
     }
 
     pub fn stop(mut self) {
+        self.stopped.store(true, Ordering::Release);
         let _ = self.ctrl_tx.send(EngineCtrl::Stop);
         if let Some(join) = self.join.take() {
             let _ = join.join();
@@ -158,6 +181,7 @@ impl ActivePipeline {
 
 impl Drop for ActivePipeline {
     fn drop(&mut self) {
+        self.stopped.store(true, Ordering::Release);
         let _ = self.ctrl_tx.send(EngineCtrl::Stop);
         if let Some(join) = self.join.take() {
             let _ = join.join();
@@ -195,11 +219,154 @@ fn leveling_opt(bits: &AtomicU32) -> Option<f32> {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn run_output_consumer(
+    mut backend: Box<dyn OutputBackend>,
+    mut cons: Consumer<i32>,
+    out_rx: flume::Receiver<OutCtrl>,
+    paused: Arc<AtomicBool>,
+    stopped: Arc<AtomicBool>,
+    played_frames: Arc<AtomicU64>,
+    volume_bits: Arc<AtomicU32>,
+    muted: Arc<AtomicBool>,
+) {
+    let mut consume_buf = vec![0i32; CONSUME_BUF_SAMPLES];
+    let mut channels = 2usize;
+    let mut is_dop = false;
+    let mut opened = false;
+    let mut dop_mute_toggle = false;
+
+    loop {
+        while let Ok(ctrl) = out_rx.try_recv() {
+            match ctrl {
+                OutCtrl::Stop => {
+                    backend.close();
+                    return;
+                }
+                OutCtrl::Pause => {
+                    backend.pause();
+                }
+                OutCtrl::Resume => {
+                    backend.resume();
+                }
+                OutCtrl::SetDop {
+                    is_dop: dop,
+                    ack,
+                } => {
+                    is_dop = dop;
+                    let _ = ack.send(());
+                }
+                OutCtrl::ClearRing(ack) => {
+                    let avail = cons.slots();
+                    if avail > 0 {
+                        if let Ok(chunk) = cons.read_chunk(avail) {
+                            chunk.commit_all();
+                        }
+                    }
+                    let _ = ack.send(());
+                }
+                OutCtrl::DrainAndOpen {
+                    out_fmt,
+                    config,
+                    is_dop: dop,
+                    resync_delay_ms,
+                    ack,
+                } => {
+                    if opened {
+                        drain_ring(
+                            &mut cons,
+                            &mut *backend,
+                            channels,
+                            &mut consume_buf,
+                            &played_frames,
+                            &volume_bits,
+                            &muted,
+                            is_dop,
+                            &mut dop_mute_toggle,
+                            &stopped,
+                        );
+                        if resync_delay_ms > 0 && !stopped.load(Ordering::Acquire) {
+                            std::thread::sleep(Duration::from_millis(resync_delay_ms as u64));
+                        }
+                    }
+                    if stopped.load(Ordering::Acquire) {
+                        let _ = ack.send(None);
+                        backend.close();
+                        return;
+                    }
+                    channels = out_fmt.channels.max(1) as usize;
+                    is_dop = dop;
+                    match backend.open(out_fmt, &config) {
+                        Ok(stage) => {
+                            opened = true;
+                            let _ = ack.send(Some(stage));
+                        }
+                        Err(_) => {
+                            let _ = ack.send(None);
+                            backend.close();
+                            return;
+                        }
+                    }
+                }
+                OutCtrl::DrainAndStop(ack) => {
+                    if opened && !stopped.load(Ordering::Acquire) {
+                        drain_ring(
+                            &mut cons,
+                            &mut *backend,
+                            channels,
+                            &mut consume_buf,
+                            &played_frames,
+                            &volume_bits,
+                            &muted,
+                            is_dop,
+                            &mut dop_mute_toggle,
+                            &stopped,
+                        );
+                        backend.drain();
+                    }
+                    backend.close();
+                    let _ = ack.send(());
+                    return;
+                }
+            }
+        }
+
+        if stopped.load(Ordering::Acquire) {
+            backend.close();
+            return;
+        }
+        if !opened || paused.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(5));
+            continue;
+        }
+
+        let avail = cons.slots();
+        if avail >= channels * FLUSH_MIN_FRAMES || (avail >= channels && out_rx.is_empty()) {
+            let written = flush_some(
+                &mut cons,
+                &mut *backend,
+                channels,
+                &mut consume_buf,
+                &played_frames,
+                &volume_bits,
+                &muted,
+                is_dop,
+                &mut dop_mute_toggle,
+            );
+            if written == 0 && !stopped.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_pipeline(
     first_path: PathBuf,
     mut queue: VecDeque<PathBuf>,
     config: OutputConfig,
-    backend: &mut dyn OutputBackend,
+    backend: Box<dyn OutputBackend>,
     ctrl_rx: flume::Receiver<EngineCtrl>,
     paused: Arc<AtomicBool>,
     stopped: Arc<AtomicBool>,
@@ -212,14 +379,36 @@ fn run_pipeline(
     state: Arc<Mutex<PlaybackState>>,
     on_update: Arc<dyn Fn(PlaybackState) + Send + Sync>,
 ) {
+    let backend_name = backend.name();
+    let (mut prod, cons): (Producer<i32>, Consumer<i32>) = RingBuffer::new(RING_CAPACITY_SAMPLES);
+    let (out_tx, out_rx) = flume::unbounded::<OutCtrl>();
+
+    let out_paused = paused.clone();
+    let out_stopped = stopped.clone();
+    let out_played = played_frames.clone();
+    let out_vol = volume_bits.clone();
+    let out_muted = muted.clone();
+    let out_handle = std::thread::Builder::new()
+        .name("retrono-audio-out".into())
+        .spawn(move || {
+            run_output_consumer(
+                backend,
+                cons,
+                out_rx,
+                out_paused,
+                out_stopped,
+                out_played,
+                out_vol,
+                out_muted,
+            );
+        })
+        .expect("failed to spawn audio output thread");
+
     let mut current_path = first_path;
     let mut preopened: Option<(PathBuf, Box<dyn AudioDecoder>, Vec<i32>)> = None;
     let mut active_out_fmt: Option<AudioFormat> = None;
-
-    let (mut prod, mut cons): (Producer<i32>, Consumer<i32>) =
-        RingBuffer::new(RING_CAPACITY_SAMPLES);
-    let mut consume_buf = vec![0i32; CONSUME_BUF_SAMPLES];
     let mut scratch_pcm = Vec::with_capacity(8192);
+    let mut f64_buf = Vec::with_capacity(8192);
     let mut dsp = DspChain::new();
     let mut dop_toggle = false;
 
@@ -247,21 +436,30 @@ fn run_pipeline(
         let duration_secs = decoder.duration_secs();
         let total_est_frames = (duration_secs * out_fmt.sample_rate as f64) as u64;
         let is_dsd = matches!(src_fmt.encoding, SampleEncoding::Dsd { .. });
+        let is_dop = is_dsd && matches!(config.dsd_strategy, DsdStrategy::DoP | DsdStrategy::Native);
 
-        // Only drain/reopen hardware when the format changes (same-format tracks splice gaplessly).
+        // Drain and reopen hardware only when output format changes (same-format tracks splice gaplessly).
         if active_out_fmt != Some(out_fmt) {
-            drain_ring(
-                &mut cons,
-                backend,
-                active_out_fmt.map(|f| f.channels as usize).unwrap_or(2),
-                &mut consume_buf,
-            );
-            if active_out_fmt.is_some() && config.resync_delay_ms > 0 {
-                std::thread::sleep(Duration::from_millis(config.resync_delay_ms as u64));
+            let (ack_tx, ack_rx) = flume::bounded(1);
+            let resync = if active_out_fmt.is_some() {
+                config.resync_delay_ms
+            } else {
+                0
+            };
+            if out_tx
+                .send(OutCtrl::DrainAndOpen {
+                    out_fmt,
+                    config: config.clone(),
+                    is_dop,
+                    resync_delay_ms: resync,
+                    ack: ack_tx,
+                })
+                .is_err()
+            {
+                break;
             }
-            let out_stage = match backend.open(out_fmt, &config) {
-                Ok(stage) => stage,
-                Err(_) => break,
+            let Some(out_stage) = ack_rx.recv().ok().flatten() else {
+                break;
             };
             let dsp_names = if dsp.is_empty() {
                 Vec::new()
@@ -284,6 +482,10 @@ fn run_pipeline(
             }
             active_out_fmt = Some(out_fmt);
         } else {
+            let (ack_tx, ack_rx) = flume::bounded(1);
+            let _ = out_tx.send(OutCtrl::SetDop { is_dop, ack: ack_tx });
+            let _ = ack_rx.recv();
+
             let dsp_names = if dsp.is_empty() {
                 Vec::new()
             } else {
@@ -295,8 +497,8 @@ fn run_pipeline(
                 .stages
                 .last()
                 .cloned()
-                .unwrap_or_else(|| retrono_core::SignalStage {
-                    name: backend.name().into(),
+                .unwrap_or_else(|| SignalStage {
+                    name: backend_name.into(),
                     detail: "Output".into(),
                     quality: retrono_core::SignalQuality::Lossless,
                 });
@@ -311,7 +513,6 @@ fn run_pipeline(
             );
         }
 
-        // Preserve crossfade-preloaded frames on transition when next track already started.
         let mut fade_ctx: Option<CrossfadeState> = None;
         let mut xf_handed_off = false;
 
@@ -344,17 +545,7 @@ fn run_pipeline(
         let channels = out_fmt.channels.max(1) as usize;
         if !initial_tail.is_empty() {
             decoded_frames += (initial_tail.len() / channels) as u64;
-            push_all(
-                &mut prod,
-                &initial_tail,
-                &mut cons,
-                backend,
-                channels,
-                &mut consume_buf,
-                &played_frames,
-                &volume_bits,
-                &muted,
-            );
+            push_all_bulk(&mut prod, &initial_tail, &stopped);
             initial_tail.clear();
         }
         let mut eof = false;
@@ -367,23 +558,23 @@ fn run_pipeline(
                     }
                     EngineCtrl::Pause => {
                         paused.store(true, Ordering::Release);
-                        backend.pause();
+                        let _ = out_tx.send(OutCtrl::Pause);
                         let mut s = state.lock().unwrap();
                         s.playing = false;
                         on_update(s.clone());
                     }
                     EngineCtrl::Resume => {
                         paused.store(false, Ordering::Release);
-                        backend.resume();
+                        let _ = out_tx.send(OutCtrl::Resume);
                         let mut s = state.lock().unwrap();
                         s.playing = true;
                         on_update(s.clone());
                     }
                     EngineCtrl::Seek(pos) => {
                         if decoder.seek(pos).is_ok() {
-                            if let Ok(chunk) = cons.read_chunk(cons.slots()) {
-                                chunk.commit_all();
-                            }
+                            let (ack_tx, ack_rx) = flume::bounded(1);
+                            let _ = out_tx.send(OutCtrl::ClearRing(ack_tx));
+                            let _ = ack_rx.recv();
                             let div = out_fmt.sample_rate as f64;
                             let target_frame = (pos.max(0.0) * div) as u64;
                             played_frames.store(target_frame, Ordering::Relaxed);
@@ -529,14 +720,12 @@ fn run_pipeline(
 
                         decoded_frames += chunk_frames;
 
-                        // Leave integer samples untouched when DSP and volume leveling are bypassed.
+                        // Leave integer samples untouched when DSP and volume leveling are bypassed or in DoP mode.
                         let lvl_gain_db = f32::from_bits(leveling_bits.load(Ordering::Relaxed));
-                        let apply_lvl = lvl_gain_db.is_finite() && lvl_gain_db.abs() > 0.01;
-                        if !dsp.is_empty() || apply_lvl {
-                            let mut f64_buf: Vec<f64> = samples
-                                .iter()
-                                .map(|&s| s as f64 / i32::MAX as f64)
-                                .collect();
+                        let apply_lvl = !is_dop && lvl_gain_db.is_finite() && lvl_gain_db.abs() > 0.01;
+                        if !is_dop && (!dsp.is_empty() || apply_lvl) {
+                            f64_buf.clear();
+                            f64_buf.extend(samples.iter().map(|&s| s as f64 / i32::MAX as f64));
                             if !dsp.is_empty() {
                                 dsp.process(&mut f64_buf, channels);
                             }
@@ -546,22 +735,12 @@ fn run_pipeline(
                                     *s *= lin;
                                 }
                             }
-                            for (dst, src) in samples.iter_mut().zip(f64_buf) {
+                            for (dst, &src) in samples.iter_mut().zip(f64_buf.iter()) {
                                 *dst = (src.clamp(-1.0, 1.0) * i32::MAX as f64) as i32;
                             }
                         }
 
-                        push_all(
-                            &mut prod,
-                            samples,
-                            &mut cons,
-                            backend,
-                            channels,
-                            &mut consume_buf,
-                            &played_frames,
-                            &volume_bits,
-                            &muted,
-                        );
+                        push_all_bulk(&mut prod, samples, &stopped);
                     }
                     Ok(None) | Err(_) => {
                         if let Some(xf) = fade_ctx.take() {
@@ -577,15 +756,7 @@ fn run_pipeline(
                     }
                 }
             } else {
-                flush_some(
-                    &mut cons,
-                    backend,
-                    channels,
-                    &mut consume_buf,
-                    &played_frames,
-                    &volume_bits,
-                    &muted,
-                );
+                std::thread::sleep(Duration::from_millis(2));
             }
         }
 
@@ -601,13 +772,20 @@ fn run_pipeline(
         if let Some(next) = queue.pop_front() {
             current_path = next;
         } else {
-            drain_ring(&mut cons, backend, channels, &mut consume_buf);
             break;
         }
     }
 
-    backend.drain();
-    backend.close();
+    if stopped.load(Ordering::Acquire) {
+        let _ = out_tx.send(OutCtrl::Stop);
+    } else {
+        let (ack_tx, ack_rx) = flume::bounded(1);
+        if out_tx.send(OutCtrl::DrainAndStop(ack_tx)).is_ok() {
+            let _ = ack_rx.recv();
+        }
+    }
+    let _ = out_handle.join();
+
     let mut s = state.lock().unwrap();
     s.playing = false;
     s.queue_len = queue.len();
@@ -650,62 +828,41 @@ impl CrossfadeState {
             for ch in 0..channels {
                 let a = samples[base + ch] as f64;
                 let b = self.next_sample() as f64;
-                samples[base + ch] = (a * gain_a + b * gain_b)
-                    .clamp(i32::MIN as f64, i32::MAX as f64) as i32;
+                samples[base + ch] =
+                    (a * gain_a + b * gain_b).clamp(i32::MIN as f64, i32::MAX as f64) as i32;
             }
             self.frames_mixed += 1;
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn push_all(
-    prod: &mut Producer<i32>,
-    samples: &[i32],
-    cons: &mut Consumer<i32>,
-    backend: &mut dyn OutputBackend,
-    channels: usize,
-    consume_buf: &mut [i32],
-    played_frames: &AtomicU64,
-    volume_bits: &AtomicU32,
-    muted: &AtomicBool,
-) {
+fn push_all_bulk(prod: &mut Producer<i32>, samples: &[i32], stopped: &AtomicBool) {
     let mut idx = 0;
-    while idx < samples.len() {
+    while idx < samples.len() && !stopped.load(Ordering::Acquire) {
         let slots = prod.slots();
         if slots == 0 {
-            flush_some(
-                cons,
-                backend,
-                channels,
-                consume_buf,
-                played_frames,
-                volume_bits,
-                muted,
-            );
+            std::thread::sleep(Duration::from_millis(1));
             continue;
         }
-        let n = slots.min(samples.len() - idx);
-        for &sample in &samples[idx..idx + n] {
-            let _ = prod.push(sample);
-        }
-        idx += n;
-        if cons.slots() >= channels * FLUSH_MIN_FRAMES {
-            flush_some(
-                cons,
-                backend,
-                channels,
-                consume_buf,
-                played_frames,
-                volume_bits,
-                muted,
-            );
+        let take = slots.min(samples.len() - idx);
+        if let Ok(mut chunk) = prod.write_chunk(take) {
+            let (first, second) = chunk.as_mut_slices();
+            let n1 = first.len();
+            first.copy_from_slice(&samples[idx..idx + n1]);
+            if !second.is_empty() {
+                second.copy_from_slice(&samples[idx + n1..idx + take]);
+            }
+            chunk.commit_all();
+            idx += take;
+        } else {
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 }
 
 /// Zero-allocation transfer from lock-free ring buffer to the output backend.
-/// Commits only the frames actually accepted by the backend so partial/zero writes never drop audio.
+/// Preserves DoP marker bytes untouched when volume != 1.0 and emits valid `0x69` silence on mute.
+#[allow(clippy::too_many_arguments)]
 fn flush_some(
     cons: &mut Consumer<i32>,
     backend: &mut dyn OutputBackend,
@@ -714,6 +871,8 @@ fn flush_some(
     played_frames: &AtomicU64,
     volume_bits: &AtomicU32,
     muted: &AtomicBool,
+    is_dop: bool,
+    dop_mute_toggle: &mut bool,
 ) -> usize {
     let available = cons.slots();
     let max_samples = (consume_buf.len() / channels) * channels;
@@ -731,16 +890,36 @@ fn flush_some(
     let vol = f32::from_bits(volume_bits.load(Ordering::Relaxed));
     let unity = !is_muted && (vol - 1.0).abs() < 1e-6;
 
-    let mut pos = 0;
-    for &s in first.iter().chain(second.iter()) {
-        consume_buf[pos] = if is_muted {
-            0
-        } else if unity {
-            s
+    if is_dop {
+        if is_muted {
+            // DoP silence uses valid 0x05/0xFA markers with 0x6969 payload instead of PCM zeroing.
+            let frames = take / channels;
+            for f in 0..frames {
+                let marker: u32 = if *dop_mute_toggle { 0xFA } else { 0x05 };
+                *dop_mute_toggle = !*dop_mute_toggle;
+                let word = (((marker << 16) | 0x6969) << 8) as i32;
+                let base = f * channels;
+                consume_buf[base..base + channels].fill(word);
+            }
         } else {
-            (s as f64 * vol as f64).clamp(i32::MIN as f64, i32::MAX as f64) as i32
-        };
-        pos += 1;
+            let n1 = first.len();
+            consume_buf[..n1].copy_from_slice(first);
+            if !second.is_empty() {
+                consume_buf[n1..take].copy_from_slice(second);
+            }
+        }
+    } else {
+        let mut pos = 0;
+        for &s in first.iter().chain(second.iter()) {
+            consume_buf[pos] = if is_muted {
+                0
+            } else if unity {
+                s
+            } else {
+                (s as f64 * vol as f64).clamp(i32::MIN as f64, i32::MAX as f64) as i32
+            };
+            pos += 1;
+        }
     }
 
     match backend.write_i32(&consume_buf[..take], channels) {
@@ -757,32 +936,39 @@ fn flush_some(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn drain_ring(
     cons: &mut Consumer<i32>,
     backend: &mut dyn OutputBackend,
     channels: usize,
     consume_buf: &mut [i32],
+    played_frames: &AtomicU64,
+    volume_bits: &AtomicU32,
+    muted: &AtomicBool,
+    is_dop: bool,
+    dop_mute_toggle: &mut bool,
+    stopped: &AtomicBool,
 ) {
     let ch = channels.max(1);
-    let dummy_frames = AtomicU64::new(0);
-    let dummy_vol = AtomicU32::new(1.0f32.to_bits());
-    let dummy_muted = AtomicBool::new(false);
     let mut stalled = 0u32;
-    while cons.slots() >= ch {
+    while cons.slots() >= ch && !stopped.load(Ordering::Acquire) {
         let written = flush_some(
             cons,
             backend,
             ch,
             consume_buf,
-            &dummy_frames,
-            &dummy_vol,
-            &dummy_muted,
+            played_frames,
+            volume_bits,
+            muted,
+            is_dop,
+            dop_mute_toggle,
         );
         if written == 0 {
             stalled += 1;
             if stalled > 50 {
                 break;
             }
+            std::thread::sleep(Duration::from_millis(2));
         } else {
             stalled = 0;
         }
