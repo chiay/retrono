@@ -1,0 +1,164 @@
+use super::{album_card, fmt_total_hours};
+use crate::{icons::icon, theme::Palette};
+use gpui_kit::{assets::IconName, *};
+use retrono_core::LibrarySnapshot;
+
+pub fn render_home(
+    lib: &LibrarySnapshot,
+    palette: Palette,
+    on_add_folder: impl Fn(&mut Window, &mut App) + 'static,
+    on_rescan: impl Fn(&mut Window, &mut App) + 'static,
+    on_open_album: impl Fn(i64, &mut Window, &mut App) + Clone + 'static,
+) -> impl IntoElement {
+    let mut recent_row = div().flex().flex_wrap().gap_3();
+    for (idx, album) in lib.recent_albums.iter().enumerate() {
+        recent_row = recent_row.child(album_card(
+            ("home-recent", idx).into(),
+            album,
+            172.0,
+            palette,
+            on_open_album.clone(),
+        ));
+    }
+
+    div()
+        .id("view-home")
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .p_8()
+        .gap_6()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_2xl()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(palette.text_primary)
+                        .child("Home"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(action_btn("home-add", IconName::FolderOpen, "Add Folder", true, palette, on_add_folder))
+                        .child(action_btn("home-scan", IconName::Radio, "Rescan", false, palette, on_rescan)),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .gap_3()
+                .child(stat_card("Albums", lib.stats.albums.to_string(), palette))
+                .child(stat_card("Tracks", lib.stats.tracks.to_string(), palette))
+                .child(stat_card("Artists", lib.stats.artists.to_string(), palette))
+                .child(stat_card("Genres", lib.stats.genres.to_string(), palette))
+                .child(stat_card(
+                    "Duration",
+                    fmt_total_hours(lib.stats.total_duration_secs),
+                    palette,
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .text_base()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette.text_primary)
+                        .child("Recently Added"),
+                )
+                .child(if lib.recent_albums.is_empty() {
+                    div()
+                        .p_6()
+                        .rounded_lg()
+                        .bg(palette.bg_surface)
+                        .border_1()
+                        .border_color(palette.border_subtle)
+                        .text_sm()
+                        .text_color(palette.text_secondary)
+                        .child("Add a music folder to index your local FLAC, WAV, ALAC, MP3, OGG, or DSD library.")
+                        .into_any_element()
+                } else {
+                    recent_row.into_any_element()
+                }),
+        )
+}
+
+fn stat_card(label: &'static str, value: String, palette: Palette) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .p_4()
+        .gap_1()
+        .rounded_lg()
+        .bg(palette.bg_surface)
+        .border_1()
+        .border_color(palette.border_subtle)
+        .child(
+            div()
+                .text_xs()
+                .text_color(palette.text_secondary)
+                .child(label),
+        )
+        .child(
+            div()
+                .text_xl()
+                .font_weight(FontWeight::BOLD)
+                .text_color(palette.text_primary)
+                .child(value),
+        )
+}
+
+fn action_btn(
+    id: &'static str,
+    ico: IconName,
+    label: &'static str,
+    primary: bool,
+    palette: Palette,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let fg = if primary {
+        rgb(0xFFFFFF)
+    } else {
+        palette.text_primary
+    };
+    let bg = if primary {
+        palette.accent_primary
+    } else {
+        palette.bg_surface
+    };
+
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .px_3()
+        .py_1p5()
+        .rounded_md()
+        .cursor_pointer()
+        .bg(bg)
+        .border_1()
+        .border_color(if primary {
+            palette.accent_primary
+        } else {
+            palette.border_subtle
+        })
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(fg)
+        .on_click(move |_, w, cx| on_click(w, cx))
+        .child(icon(ico, 13.0, fg))
+        .child(label)
+}

@@ -9,7 +9,7 @@
 ```mermaid
 flowchart LR
     M0["M0: Foundation & CI (Done)"] --> M1["M1: Bit-Perfect Audio\n& Signal Path (Done)"]
-    M1 --> M2["M2: Library Engine\n& Core UI"]
+    M1 --> M2["M2: Library Engine\n& Core UI (Done)"]
     M2 --> M3["M3: Analysis, Waveforms\n& Queue"]
     M3 --> M4["M4: Retrono DSP\n& OPRA"]
     M4 --> M5["M5: Graph Metadata,\nClassical & Focus"]
@@ -48,7 +48,7 @@ flowchart LR
 
 ---
 
-## M2: Library Engine & Core Browsing UI
+## M2: Library Engine & Core Browsing UI *(Completed)*
 **Goal:** Deliver fast local indexing, scalable storage, and smooth 120 FPS browsing across massive collections.
 
 - **Scope & Deliverables:**

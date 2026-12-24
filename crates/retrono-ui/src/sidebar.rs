@@ -96,7 +96,7 @@ fn nav_item(
     };
 
     div()
-        .id(("nav", route as usize))
+        .id(("nav", route.nav_index()))
         .flex()
         .items_center()
         .justify_start()

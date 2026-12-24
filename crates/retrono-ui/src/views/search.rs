@@ -1,0 +1,123 @@
+use super::{album_card, artwork_box, empty_state, fmt_duration};
+use crate::theme::Palette;
+use gpui_kit::*;
+use retrono_core::SearchResults;
+use std::path::PathBuf;
+
+pub fn render_search_results(
+    results: &SearchResults,
+    palette: Palette,
+    on_open_album: impl Fn(i64, &mut Window, &mut App) + Clone + 'static,
+    on_open_artist: impl Fn(i64, &mut Window, &mut App) + Clone + 'static,
+    on_play: impl Fn(Vec<PathBuf>, usize, &mut Window, &mut App) + Clone + 'static,
+) -> impl IntoElement {
+    if results.artists.is_empty() && results.albums.is_empty() && results.tracks.is_empty() {
+        return empty_state(
+            "No Matching Results",
+            "Try a different artist, album, or track title.",
+            palette,
+        )
+        .into_any_element();
+    }
+
+    let mut content = div()
+        .id("view-search")
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .p_6()
+        .gap_6()
+        .child(
+            div()
+                .text_2xl()
+                .font_weight(FontWeight::BOLD)
+                .text_color(palette.text_primary)
+                .child(format!("Search: \"{}\"", results.query)),
+        );
+
+    if !results.artists.is_empty() {
+        let mut row = div().flex().flex_wrap().gap_3();
+        for (idx, a) in results.artists.iter().enumerate() {
+            let id = a.id;
+            let cb = on_open_artist.clone();
+            row = row.child(
+                div()
+                    .id(("sr-artist", idx))
+                    .flex()
+                    .items_center()
+                    .gap_2p5()
+                    .px_3()
+                    .py_2()
+                    .rounded_lg()
+                    .cursor_pointer()
+                    .bg(palette.bg_surface)
+                    .border_1()
+                    .border_color(palette.border_subtle)
+                    .hover(|s| s.bg(palette.bg_hover))
+                    .on_click(move |_, w, cx| cb(id, w, cx))
+                    .child(artwork_box(a.artwork_path.as_deref(), 36.0, true, palette))
+                    .child(div().text_sm().text_color(palette.text_primary).child(a.name.clone())),
+            );
+        }
+        content = content.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(palette.text_secondary).child("ARTISTS"))
+                .child(row),
+        );
+    }
+
+    if !results.albums.is_empty() {
+        let mut row = div().flex().flex_wrap().gap_3();
+        for (idx, a) in results.albums.iter().enumerate() {
+            row = row.child(album_card(("sr-album", idx).into(), a, 168.0, palette, on_open_album.clone()));
+        }
+        content = content.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(palette.text_secondary).child("ALBUMS"))
+                .child(row),
+        );
+    }
+
+    if !results.tracks.is_empty() {
+        let paths: Vec<PathBuf> = results.tracks.iter().map(|t| t.path.clone()).collect();
+        let mut list = div().flex().flex_col().gap_0p5();
+        for (idx, t) in results.tracks.iter().enumerate() {
+            let cb = on_play.clone();
+            let q = paths.clone();
+            list = list.child(
+                div()
+                    .id(("sr-track", idx))
+                    .flex()
+                    .items_center()
+                    .h(px(36.0))
+                    .px_3()
+                    .gap_3()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(palette.bg_hover))
+                    .on_click(move |_, w, cx| cb(q.clone(), idx, w, cx))
+                    .child(div().flex_1().min_w_0().truncate().text_sm().text_color(palette.text_primary).child(t.title.clone()))
+                    .child(div().w(px(180.0)).min_w_0().truncate().text_xs().text_color(palette.text_secondary).child(t.artist_name.clone()))
+                    .child(div().text_xs().text_color(palette.text_secondary).child(fmt_duration(t.duration_secs))),
+            );
+        }
+        content = content.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(palette.text_secondary).child("TRACKS"))
+                .child(list),
+        );
+    }
+
+    content.into_any_element()
+}

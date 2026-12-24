@@ -5,10 +5,28 @@ use crate::{
     sidebar::render_sidebar,
     signal_path::render_signal_path_popover,
     theme::{Palette, apply_kit_theme, is_dark},
+    views::{
+        album_detail::render_album_detail, albums::render_albums,
+        artist_detail::render_artist_detail, artists::render_artists, empty_state,
+        folders::render_folders, genres::render_genres, home::render_home,
+        search::render_search_results, settings::render_settings, tracks::render_tracks,
+    },
 };
-use gpui_kit::{assets::IconName, component::TitleBar, prelude::FluentBuilder, *};
-use retrono_core::{CoreCommand, CoreEvent, DeviceInfo, PlaybackState, Route, ThemeMode};
+use gpui_kit::{
+    assets::IconName,
+    component::{
+        TitleBar,
+        input::{Input, InputEvent, InputState},
+    },
+    prelude::FluentBuilder,
+    *,
+};
+use retrono_core::{
+    AlbumDetail, ArtistDetail, CoreCommand, CoreEvent, DeviceInfo, FolderEntry, LibrarySnapshot,
+    PlaybackState, Route, SearchResults, ThemeMode,
+};
 use retrono_server::CoreHandle;
+use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActivePopover {
@@ -26,15 +44,40 @@ pub struct ShellView {
     theme_mode: ThemeMode,
     playback: PlaybackState,
     devices: Vec<DeviceInfo>,
+    library: LibrarySnapshot,
+    album_detail: Option<AlbumDetail>,
+    artist_detail: Option<ArtistDetail>,
+    folder_current: Option<PathBuf>,
+    folder_entries: Vec<FolderEntry>,
+    search_input: Entity<InputState>,
+    search_results: SearchResults,
+    scanning: bool,
+    scanned_files: u64,
     popover: ActivePopover,
     last_error: Option<String>,
     _event_task: Task<()>,
+    _search_sub: Subscription,
 }
 
 impl ShellView {
     pub fn new(core: CoreHandle, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let theme_mode = ThemeMode::Dark;
         apply_kit_theme(theme_mode, window, cx);
+
+        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search library..."));
+        let cmd_search = core.cmd_tx.clone();
+        let search_sub = cx.subscribe(&search_input, move |this, state, event: &InputEvent, cx| {
+            match event {
+                InputEvent::Change | InputEvent::PressEnter { .. } => {
+                    let q = state.read(cx).value().to_string();
+                    let _ = cmd_search.send(CoreCommand::SearchLibrary(q.clone()));
+                    if matches!(event, InputEvent::PressEnter { .. }) && !q.trim().is_empty() {
+                        this.navigate(Route::Search, cx);
+                    }
+                }
+                _ => {}
+            }
+        });
 
         let evt_rx = core.evt_rx.clone();
         let event_task = cx.spawn(async move |this, cx| {
@@ -44,6 +87,27 @@ impl ShellView {
                         match event {
                             CoreEvent::PlaybackUpdated(state) => view.playback = state,
                             CoreEvent::DevicesUpdated(devices) => view.devices = devices,
+                            CoreEvent::LibraryUpdated(snapshot) => view.library = snapshot,
+                            CoreEvent::AlbumDetailLoaded(detail) => {
+                                view.album_detail = Some(detail);
+                            }
+                            CoreEvent::ArtistDetailLoaded(detail) => {
+                                view.artist_detail = Some(detail);
+                            }
+                            CoreEvent::FolderLoaded { current, entries } => {
+                                view.folder_current = current;
+                                view.folder_entries = entries;
+                            }
+                            CoreEvent::SearchResultsLoaded(results) => {
+                                view.search_results = results;
+                            }
+                            CoreEvent::ScanProgress {
+                                scanning,
+                                scanned_files,
+                            } => {
+                                view.scanning = scanning;
+                                view.scanned_files = scanned_files;
+                            }
                             CoreEvent::Error(err) => view.last_error = Some(err),
                         }
                         cx.notify();
@@ -64,9 +128,19 @@ impl ShellView {
             theme_mode,
             playback: PlaybackState::default(),
             devices: Vec::new(),
+            library: LibrarySnapshot::default(),
+            album_detail: None,
+            artist_detail: None,
+            folder_current: None,
+            folder_entries: Vec::new(),
+            search_input,
+            search_results: SearchResults::default(),
+            scanning: false,
+            scanned_files: 0,
             popover: ActivePopover::None,
             last_error: None,
             _event_task: event_task,
+            _search_sub: search_sub,
         }
     }
 
@@ -77,6 +151,15 @@ impl ShellView {
         self.back_stack.push(self.route);
         self.forward_stack.clear();
         self.route = next;
+        match next {
+            Route::Folders => self.send_cmd(CoreCommand::LoadFolder(self.folder_current.clone())),
+            Route::AlbumDetail(id) => self.send_cmd(CoreCommand::LoadAlbumDetail {
+                album_id: id,
+                version_id: None,
+            }),
+            Route::ArtistDetail(id) => self.send_cmd(CoreCommand::LoadArtistDetail(id)),
+            _ => {}
+        }
         cx.notify();
     }
 
@@ -122,8 +205,209 @@ impl ShellView {
         .detach();
     }
 
+    fn prompt_add_folder(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Select Music Folder".into()),
+        });
+        let cmd_tx = self.core.cmd_tx.clone();
+        cx.spawn(async move |_, _| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if let Some(dir) = paths.into_iter().next() {
+                    let _ = cmd_tx.send(CoreCommand::AddWatchedFolder(dir));
+                }
+            }
+        })
+        .detach();
+    }
+
     fn send_cmd(&self, cmd: CoreCommand) {
         let _ = self.core.cmd_tx.send(cmd);
+    }
+
+    fn render_content(&self, palette: Palette, cx: &mut Context<Self>) -> AnyElement {
+        let view = cx.entity().downgrade();
+        match self.route {
+            Route::Home => {
+                let v_add = view.clone();
+                let v_scan = view.clone();
+                let v_alb = view;
+                render_home(
+                    &self.library,
+                    palette,
+                    move |_, cx| {
+                        let _ = v_add.update(cx, |this, cx| this.prompt_add_folder(cx));
+                    },
+                    move |_, cx| {
+                        let _ = v_scan.update(cx, |this, _| this.send_cmd(CoreCommand::RescanLibrary));
+                    },
+                    move |album_id, _, cx| {
+                        let _ = v_alb.update(cx, |this, cx| this.navigate(Route::AlbumDetail(album_id), cx));
+                    },
+                )
+                .into_any_element()
+            }
+            Route::Albums => {
+                let v_alb = view;
+                render_albums(&self.library.albums, palette, move |album_id, _, cx| {
+                    let _ = v_alb.update(cx, |this, cx| this.navigate(Route::AlbumDetail(album_id), cx));
+                })
+                .into_any_element()
+            }
+            Route::Tracks => {
+                let v_play = view;
+                render_tracks(&self.library.tracks, palette, move |paths, idx, _, cx| {
+                    let _ = v_play.update(cx, |this, _| {
+                        this.send_cmd(CoreCommand::PlayTracks {
+                            paths,
+                            start_index: idx,
+                        });
+                    });
+                })
+                .into_any_element()
+            }
+            Route::Artists => {
+                let v_art = view;
+                render_artists(&self.library.artists, palette, move |artist_id, _, cx| {
+                    let _ = v_art.update(cx, |this, cx| this.navigate(Route::ArtistDetail(artist_id), cx));
+                })
+                .into_any_element()
+            }
+            Route::Genres => render_genres(&self.library.genres, palette).into_any_element(),
+            Route::Folders => {
+                let v_dir = view.clone();
+                let v_file = view;
+                render_folders(
+                    self.folder_current.as_ref(),
+                    &self.folder_entries,
+                    palette,
+                    move |dir, _, cx| {
+                        let _ = v_dir.update(cx, |this, _| this.send_cmd(CoreCommand::LoadFolder(dir)));
+                    },
+                    move |path, _, cx| {
+                        let _ = v_file.update(cx, |this, _| this.send_cmd(CoreCommand::OpenFiles(vec![path])));
+                    },
+                )
+                .into_any_element()
+            }
+            Route::AlbumDetail(_) => {
+                let Some(detail) = self.album_detail.as_ref() else {
+                    return empty_state("Loading Album...", "", palette).into_any_element();
+                };
+                let v_play = view.clone();
+                let v_art = view.clone();
+                let v_ver = view.clone();
+                let v_prim = view;
+                render_album_detail(
+                    detail,
+                    palette,
+                    move |paths, idx, _, cx| {
+                        let _ = v_play.update(cx, |this, _| {
+                            this.send_cmd(CoreCommand::PlayTracks {
+                                paths,
+                                start_index: idx,
+                            });
+                        });
+                    },
+                    move |aid, _, cx| {
+                        let _ = v_art.update(cx, |this, cx| this.navigate(Route::ArtistDetail(aid), cx));
+                    },
+                    move |album_id, ver_id, _, cx| {
+                        let _ = v_ver.update(cx, |this, _| {
+                            this.send_cmd(CoreCommand::LoadAlbumDetail {
+                                album_id,
+                                version_id: Some(ver_id),
+                            });
+                        });
+                    },
+                    move |album_id, ver_id, _, cx| {
+                        let _ = v_prim.update(cx, |this, _| {
+                            this.send_cmd(CoreCommand::SetPrimaryVersion {
+                                album_id,
+                                version_id: ver_id,
+                            });
+                        });
+                    },
+                )
+                .into_any_element()
+            }
+            Route::ArtistDetail(_) => {
+                let Some(detail) = self.artist_detail.as_ref() else {
+                    return empty_state("Loading Artist...", "", palette).into_any_element();
+                };
+                let v_alb = view.clone();
+                let v_play = view;
+                render_artist_detail(
+                    detail,
+                    palette,
+                    move |album_id, _, cx| {
+                        let _ = v_alb.update(cx, |this, cx| this.navigate(Route::AlbumDetail(album_id), cx));
+                    },
+                    move |paths, idx, _, cx| {
+                        let _ = v_play.update(cx, |this, _| {
+                            this.send_cmd(CoreCommand::PlayTracks {
+                                paths,
+                                start_index: idx,
+                            });
+                        });
+                    },
+                )
+                .into_any_element()
+            }
+            Route::Search => {
+                let v_alb = view.clone();
+                let v_art = view.clone();
+                let v_play = view;
+                render_search_results(
+                    &self.search_results,
+                    palette,
+                    move |album_id, _, cx| {
+                        let _ = v_alb.update(cx, |this, cx| this.navigate(Route::AlbumDetail(album_id), cx));
+                    },
+                    move |artist_id, _, cx| {
+                        let _ = v_art.update(cx, |this, cx| this.navigate(Route::ArtistDetail(artist_id), cx));
+                    },
+                    move |paths, idx, _, cx| {
+                        let _ = v_play.update(cx, |this, _| {
+                            this.send_cmd(CoreCommand::PlayTracks {
+                                paths,
+                                start_index: idx,
+                            });
+                        });
+                    },
+                )
+                .into_any_element()
+            }
+            Route::Settings => {
+                let v_add = view.clone();
+                let v_rm = view.clone();
+                let v_scan = view;
+                render_settings(
+                    &self.library.roots,
+                    self.scanning,
+                    self.scanned_files,
+                    palette,
+                    move |_, cx| {
+                        let _ = v_add.update(cx, |this, cx| this.prompt_add_folder(cx));
+                    },
+                    move |id, _, cx| {
+                        let _ = v_rm.update(cx, |this, _| this.send_cmd(CoreCommand::RemoveWatchedFolder(id)));
+                    },
+                    move |_, cx| {
+                        let _ = v_scan.update(cx, |this, _| this.send_cmd(CoreCommand::RescanLibrary));
+                    },
+                )
+                .into_any_element()
+            }
+            other => empty_state(
+                other.label(),
+                "Planned for an upcoming milestone (M3–M6).",
+                palette,
+            )
+            .into_any_element(),
+        }
     }
 }
 
@@ -142,7 +426,6 @@ impl Render for ShellView {
         let view_collapse = view.clone();
         let view_theme = view.clone();
         let view_open = view.clone();
-        let view_open_main = view.clone();
         let view_play = view.clone();
         let view_prev = view.clone();
         let view_next = view.clone();
@@ -155,6 +438,7 @@ impl Render for ShellView {
 
         let can_back = !self.back_stack.is_empty();
         let can_fwd = !self.forward_stack.is_empty();
+        let main_content = self.render_content(palette, cx);
 
         let popover_el = match self.popover {
             ActivePopover::None => None,
@@ -248,24 +532,39 @@ impl Render for ShellView {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap_2()
-                                    .w(px(280.0))
+                                    .w(px(300.0))
                                     .h(px(24.0))
-                                    .px_2p5()
+                                    .px_2()
                                     .rounded_md()
                                     .bg(palette.bg_surface)
                                     .border_1()
                                     .border_color(palette.border_subtle)
-                                    .text_xs()
-                                    .text_color(palette.text_secondary)
-                                    .child(icon(IconName::Search, 13.0, palette.text_secondary))
-                                    .child("Search library..."),
+                                    .child(
+                                        Input::new(&self.search_input)
+                                            .appearance(false)
+                                            .cleanable(true)
+                                            .prefix(icon(IconName::Search, 13.0, palette.text_secondary)),
+                                    ),
                             )
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .gap_1p5()
+                                    .when(self.scanning, |el| {
+                                        el.child(
+                                            div()
+                                                .px_2()
+                                                .h(px(22.0))
+                                                .flex()
+                                                .items_center()
+                                                .rounded_sm()
+                                                .bg(palette.bg_surface)
+                                                .text_xs()
+                                                .text_color(palette.accent_primary)
+                                                .child(format!("Scanning {}", self.scanned_files)),
+                                        )
+                                    })
                                     .child(
                                         div()
                                             .id("tb-open")
@@ -313,51 +612,19 @@ impl Render for ShellView {
                             .flex()
                             .flex_col()
                             .flex_1()
-                            .p_8()
-                            .gap_4()
-                            .child(
-                                div()
-                                    .text_2xl()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(palette.text_primary)
-                                    .child(self.route.label()),
-                            )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(palette.text_secondary)
-                                    .child("M1 bit-perfect playback engine ready. Open local FLAC, WAV, AIFF, ALAC, MP3, AAC, Ogg, DSF, or DFF files."),
-                            )
-                            .child(
-                                div().flex().child(
-                                    div()
-                                        .id("main-open-btn")
-                                        .flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .px_4()
-                                        .py_2()
-                                        .rounded_md()
-                                        .cursor_pointer()
-                                        .bg(palette.accent_primary)
-                                        .text_sm()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(0xFFFFFF))
-                                        .on_click(move |_, _, cx| {
-                                            let _ = view_open_main.update(cx, |this, cx| {
-                                                this.prompt_open_files(cx);
-                                            });
-                                        })
-                                        .child(icon(IconName::FolderOpen, 15.0, rgb(0xFFFFFF)))
-                                        .child("Open Audio Files"),
-                                ),
-                            )
+                            .min_h_0()
+                            .min_w_0()
+                            .child(main_content)
                             .when_some(self.last_error.clone(), |el, err| {
                                 el.child(
                                     div()
+                                        .px_6()
+                                        .py_1p5()
+                                        .border_t_1()
+                                        .border_color(palette.border_subtle)
                                         .text_xs()
                                         .text_color(rgb(0xF04E58))
-                                        .child(format!("Audio error: {err}")),
+                                        .child(format!("Error: {err}")),
                                 )
                             }),
                     ),

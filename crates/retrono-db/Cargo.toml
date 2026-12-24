@@ -6,4 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+flume.workspace = true
 retrono-core.workspace = true
+rusqlite.workspace = true
+sqlite-vec.workspace = true

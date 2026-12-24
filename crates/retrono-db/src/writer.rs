@@ -1,0 +1,514 @@
+use crate::schema::{db_err, format_rgb, normalize_key, version_folder_key};
+use retrono_core::{CoreError, CoreResult, ScannedFile, StorageRoot};
+use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub enum WriteOp {
+    AddRoot(PathBuf, flume::Sender<CoreResult<StorageRoot>>),
+    RemoveRoot(i64, flume::Sender<CoreResult<()>>),
+    UpsertBatch(Vec<ScannedFile>, flume::Sender<CoreResult<()>>),
+    DeletePath(PathBuf, flume::Sender<CoreResult<()>>),
+    PruneMissing {
+        root_id: i64,
+        keep_paths: HashSet<String>,
+        ack: flume::Sender<CoreResult<usize>>,
+    },
+    SetPrimaryVersion {
+        album_id: i64,
+        version_id: i64,
+        ack: flume::Sender<CoreResult<()>>,
+    },
+}
+
+fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
+pub fn apply_op(conn: &mut Connection, op: WriteOp) {
+    match op {
+        WriteOp::AddRoot(path, ack) => {
+            let _ = ack.send(add_root(conn, &path));
+        }
+        WriteOp::RemoveRoot(id, ack) => {
+            let _ = ack.send(remove_root(conn, id));
+        }
+        WriteOp::UpsertBatch(batch, ack) => {
+            let _ = ack.send(upsert_batch(conn, &batch));
+        }
+        WriteOp::DeletePath(path, ack) => {
+            let _ = ack.send(delete_path(conn, &path));
+        }
+        WriteOp::PruneMissing {
+            root_id,
+            keep_paths,
+            ack,
+        } => {
+            let _ = ack.send(prune_missing(conn, root_id, &keep_paths));
+        }
+        WriteOp::SetPrimaryVersion {
+            album_id,
+            version_id,
+            ack,
+        } => {
+            let _ = ack.send(set_primary_version(conn, album_id, version_id));
+        }
+    }
+}
+
+fn add_root(conn: &mut Connection, path: &PathBuf) -> CoreResult<StorageRoot> {
+    let path_str = path.to_string_lossy().to_string();
+    let ts = now_secs();
+    conn.execute(
+        "INSERT INTO storage_roots (path, added_at) VALUES (?1, ?2)
+         ON CONFLICT(path) DO NOTHING",
+        params![path_str, ts],
+    )
+    .map_err(db_err)?;
+    conn.query_row(
+        "SELECT id, path, added_at FROM storage_roots WHERE path = ?1",
+        params![path_str],
+        |r| {
+            Ok(StorageRoot {
+                id: r.get(0)?,
+                path: PathBuf::from(r.get::<_, String>(1)?),
+                added_at: r.get(2)?,
+            })
+        },
+    )
+    .map_err(db_err)
+}
+
+fn remove_root(conn: &mut Connection, id: i64) -> CoreResult<()> {
+    let tx = conn.transaction().map_err(db_err)?;
+    tx.execute("DELETE FROM storage_roots WHERE id = ?1", params![id])
+        .map_err(db_err)?;
+    cleanup_orphans(&tx)?;
+    tx.commit().map_err(db_err)
+}
+
+fn upsert_batch(conn: &mut Connection, batch: &[ScannedFile]) -> CoreResult<()> {
+    if batch.is_empty() {
+        return Ok(());
+    }
+    let tx = conn.transaction().map_err(db_err)?;
+    let ts = now_secs();
+
+    for item in batch {
+        let artist_id = upsert_person(&tx, &item.artist)?;
+        let album_artist_name = if item.album_artist.trim().is_empty() {
+            item.artist.as_str()
+        } else {
+            item.album_artist.as_str()
+        };
+        let album_artist_id = upsert_person(&tx, album_artist_name)?;
+
+        let album_id = upsert_album(
+            &tx,
+            &item.album,
+            album_artist_id,
+            album_artist_name,
+            item.year,
+            item.genre.as_deref(),
+            item.artwork_sm.as_deref(),
+            item.artwork_lg.as_deref(),
+            item.dominant_rgb,
+            ts,
+        )?;
+
+        let (folder_key, folder_label) = version_folder_key(&item.dir_path);
+        let version_id = upsert_version(&tx, album_id, &folder_key, &folder_label, &item.format_badge)?;
+
+        if let Some(ref g) = item.genre {
+            let trimmed = g.trim();
+            if !trimmed.is_empty() {
+                tx.execute(
+                    "INSERT INTO genres (name) VALUES (?1) ON CONFLICT(name) DO NOTHING",
+                    params![trimmed],
+                )
+                .map_err(db_err)?;
+                if let Ok(genre_id) = tx.query_row(
+                    "SELECT id FROM genres WHERE name = ?1",
+                    params![trimmed],
+                    |r| r.get::<_, i64>(0),
+                ) {
+                    tx.execute(
+                        "INSERT INTO entity_genres (entity_type, entity_id, genre_id)
+                         VALUES ('album', ?1, ?2) ON CONFLICT DO NOTHING",
+                        params![album_id, genre_id],
+                    )
+                    .map_err(db_err)?;
+                }
+            }
+        }
+
+        let path_str = item.path.to_string_lossy().to_string();
+        let dir_str = item.dir_path.to_string_lossy().to_string();
+        tx.execute(
+            "INSERT INTO files (root_id, path, dir_path, mtime_secs, size_bytes, codec, sample_rate, bit_depth, channels, format_badge, duration_secs, artwork_hash)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT(path) DO UPDATE SET
+               root_id = excluded.root_id,
+               dir_path = excluded.dir_path,
+               mtime_secs = excluded.mtime_secs,
+               size_bytes = excluded.size_bytes,
+               codec = excluded.codec,
+               sample_rate = excluded.sample_rate,
+               bit_depth = excluded.bit_depth,
+               channels = excluded.channels,
+               format_badge = excluded.format_badge,
+               duration_secs = excluded.duration_secs,
+               artwork_hash = COALESCE(excluded.artwork_hash, files.artwork_hash)",
+            params![
+                item.root_id,
+                path_str,
+                dir_str,
+                item.mtime_secs,
+                item.size_bytes as i64,
+                item.codec,
+                item.sample_rate as i64,
+                item.bit_depth as i64,
+                item.channels as i64,
+                item.format_badge,
+                item.duration_secs,
+                item.artwork_hash,
+            ],
+        )
+        .map_err(db_err)?;
+
+        let file_id: i64 = tx
+            .query_row("SELECT id FROM files WHERE path = ?1", params![path_str], |r| {
+                r.get(0)
+            })
+            .map_err(db_err)?;
+
+        tx.execute(
+            "INSERT INTO tracks (file_id, album_id, version_id, artist_id, title, artist_name, disc_no, track_no, genre, duration_secs, format_badge)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(file_id) DO UPDATE SET
+               album_id = excluded.album_id,
+               version_id = excluded.version_id,
+               artist_id = excluded.artist_id,
+               title = excluded.title,
+               artist_name = excluded.artist_name,
+               disc_no = excluded.disc_no,
+               track_no = excluded.track_no,
+               genre = excluded.genre,
+               duration_secs = excluded.duration_secs,
+               format_badge = excluded.format_badge",
+            params![
+                file_id,
+                album_id,
+                version_id,
+                artist_id,
+                item.title,
+                item.artist,
+                item.disc_no as i64,
+                item.track_no as i64,
+                item.genre,
+                item.duration_secs,
+                item.format_badge,
+            ],
+        )
+        .map_err(db_err)?;
+
+        let mut stmt = tx
+            .prepare_cached("SELECT id FROM tracks WHERE file_id = ?1")
+            .map_err(db_err)?;
+        let track_id: i64 = stmt
+            .query_row(params![file_id], |r| r.get(0))
+            .map_err(db_err)?;
+
+        upsert_fts_track(
+            &tx,
+            track_id,
+            &item.title,
+            &format!("{} {}", item.artist, item.album),
+        )?;
+    }
+
+    tx.commit().map_err(db_err)
+}
+
+fn upsert_person(tx: &Connection, name: &str) -> CoreResult<i64> {
+    let display = if name.trim().is_empty() {
+        "Unknown Artist"
+    } else {
+        name.trim()
+    };
+    let norm = normalize_key(display);
+    if let Some(id) = tx
+        .query_row(
+            "SELECT id FROM people WHERE norm_name = ?1",
+            params![norm],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()
+        .map_err(db_err)?
+    {
+        return Ok(id);
+    }
+    let mut stmt = tx
+        .prepare_cached("INSERT INTO people (name, norm_name) VALUES (?1, ?2)")
+        .map_err(db_err)?;
+    stmt.execute(params![display, norm]).map_err(db_err)?;
+    let id = tx.last_insert_rowid();
+    upsert_fts_artist(tx, id, display)?;
+    Ok(id)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upsert_album(
+    tx: &Connection,
+    title: &str,
+    artist_id: i64,
+    artist_name: &str,
+    year: Option<i32>,
+    genre: Option<&str>,
+    artwork_sm: Option<&std::path::Path>,
+    artwork_lg: Option<&std::path::Path>,
+    dominant_rgb: Option<[u8; 3]>,
+    ts: i64,
+) -> CoreResult<i64> {
+    let display_title = if title.trim().is_empty() {
+        "Unknown Album"
+    } else {
+        title.trim()
+    };
+    let norm_title = normalize_key(display_title);
+    let norm_artist = normalize_key(artist_name);
+    let sm = artwork_sm.map(|p| p.to_string_lossy().to_string());
+    let lg = artwork_lg.map(|p| p.to_string_lossy().to_string());
+    let rgb = dominant_rgb.map(format_rgb);
+
+    if let Some(id) = tx
+        .query_row(
+            "SELECT id FROM albums WHERE norm_title = ?1 AND norm_artist = ?2",
+            params![norm_title, norm_artist],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()
+        .map_err(db_err)?
+    {
+        if sm.is_some() || year.is_some() || genre.is_some() {
+            tx.execute(
+                "UPDATE albums SET
+                   year = COALESCE(year, ?1),
+                   genre = COALESCE(genre, ?2),
+                   artwork_path = COALESCE(artwork_path, ?3),
+                   artwork_large_path = COALESCE(artwork_large_path, ?4),
+                   dominant_rgb = COALESCE(dominant_rgb, ?5)
+                 WHERE id = ?6",
+                params![year, genre, sm, lg, rgb, id],
+            )
+            .map_err(db_err)?;
+        }
+        return Ok(id);
+    }
+
+    let mut stmt = tx
+        .prepare_cached(
+            "INSERT INTO albums (title, norm_title, artist_id, artist_name, norm_artist, year, genre, artwork_path, artwork_large_path, dominant_rgb, added_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        )
+        .map_err(db_err)?;
+    stmt.execute(params![
+        display_title,
+        norm_title,
+        artist_id,
+        artist_name,
+        norm_artist,
+        year,
+        genre,
+        sm,
+        lg,
+        rgb,
+        ts
+    ])
+    .map_err(db_err)?;
+    let id = tx.last_insert_rowid();
+    upsert_fts_album(tx, id, display_title, artist_name)?;
+    Ok(id)
+}
+
+fn upsert_version(
+    tx: &Connection,
+    album_id: i64,
+    folder_key: &str,
+    label: &str,
+    format_badge: &str,
+) -> CoreResult<i64> {
+    if let Some(id) = tx
+        .query_row(
+            "SELECT id FROM album_versions WHERE album_id = ?1 AND folder_key = ?2",
+            params![album_id, folder_key],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()
+        .map_err(db_err)?
+    {
+        return Ok(id);
+    }
+    let has_primary: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM album_versions WHERE album_id = ?1 AND is_primary = 1",
+            params![album_id],
+            |r| r.get(0),
+        )
+        .map_err(db_err)?;
+    tx.execute(
+        "INSERT INTO album_versions (album_id, folder_key, label, format_badge, is_primary)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![album_id, folder_key, label, format_badge, i64::from(has_primary == 0)],
+    )
+    .map_err(db_err)?;
+    Ok(tx.last_insert_rowid())
+}
+
+fn upsert_fts_track(tx: &Connection, id: i64, title: &str, subtitle: &str) -> CoreResult<()> {
+    tx.prepare_cached("DELETE FROM fts_tracks WHERE rowid = ?1")
+        .map_err(db_err)?
+        .execute(params![id])
+        .map_err(db_err)?;
+    tx.prepare_cached("INSERT INTO fts_tracks (rowid, title, subtitle) VALUES (?1, ?2, ?3)")
+        .map_err(db_err)?
+        .execute(params![id, title, subtitle])
+        .map_err(db_err)?;
+    Ok(())
+}
+
+fn upsert_fts_album(tx: &Connection, id: i64, title: &str, subtitle: &str) -> CoreResult<()> {
+    tx.prepare_cached("DELETE FROM fts_albums WHERE rowid = ?1")
+        .map_err(db_err)?
+        .execute(params![id])
+        .map_err(db_err)?;
+    tx.prepare_cached("INSERT INTO fts_albums (rowid, title, subtitle) VALUES (?1, ?2, ?3)")
+        .map_err(db_err)?
+        .execute(params![id, title, subtitle])
+        .map_err(db_err)?;
+    Ok(())
+}
+
+fn upsert_fts_artist(tx: &Connection, id: i64, title: &str) -> CoreResult<()> {
+    tx.prepare_cached("DELETE FROM fts_artists WHERE rowid = ?1")
+        .map_err(db_err)?
+        .execute(params![id])
+        .map_err(db_err)?;
+    tx.prepare_cached("INSERT INTO fts_artists (rowid, title) VALUES (?1, ?2)")
+        .map_err(db_err)?
+        .execute(params![id, title])
+        .map_err(db_err)?;
+    Ok(())
+}
+
+fn delete_path(conn: &mut Connection, path: &PathBuf) -> CoreResult<()> {
+    let path_str = path.to_string_lossy().to_string();
+    let tx = conn.transaction().map_err(db_err)?;
+    tx.execute("DELETE FROM files WHERE path = ?1", params![path_str])
+        .map_err(db_err)?;
+    cleanup_orphans(&tx)?;
+    tx.commit().map_err(db_err)
+}
+
+fn prune_missing(
+    conn: &mut Connection,
+    root_id: i64,
+    keep_paths: &HashSet<String>,
+) -> CoreResult<usize> {
+    let existing: Vec<String> = {
+        let mut stmt = conn
+            .prepare("SELECT path FROM files WHERE root_id = ?1")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![root_id], |r| r.get::<_, String>(0))
+            .map_err(db_err)?;
+        rows.filter_map(Result::ok).collect()
+    };
+
+    let missing: Vec<String> = existing
+        .into_iter()
+        .filter(|p| !keep_paths.contains(p))
+        .collect();
+    if missing.is_empty() {
+        return Ok(0);
+    }
+
+    let tx = conn.transaction().map_err(db_err)?;
+    for p in &missing {
+        tx.execute("DELETE FROM files WHERE path = ?1", params![p])
+            .map_err(db_err)?;
+    }
+    cleanup_orphans(&tx)?;
+    tx.commit().map_err(db_err)?;
+    Ok(missing.len())
+}
+
+fn set_primary_version(conn: &mut Connection, album_id: i64, version_id: i64) -> CoreResult<()> {
+    let tx = conn.transaction().map_err(db_err)?;
+    let exists: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM album_versions WHERE id = ?1 AND album_id = ?2",
+            params![version_id, album_id],
+            |r| r.get(0),
+        )
+        .map_err(db_err)?;
+    if exists == 0 {
+        return Err(CoreError::Backend("album version not found".into()));
+    }
+    tx.execute(
+        "UPDATE album_versions SET is_primary = 0 WHERE album_id = ?1",
+        params![album_id],
+    )
+    .map_err(db_err)?;
+    tx.execute(
+        "UPDATE album_versions SET is_primary = 1 WHERE id = ?1 AND album_id = ?2",
+        params![version_id, album_id],
+    )
+    .map_err(db_err)?;
+    tx.commit().map_err(db_err)
+}
+
+fn cleanup_orphans(tx: &Connection) -> CoreResult<()> {
+    tx.execute(
+        "DELETE FROM album_versions WHERE id NOT IN (SELECT DISTINCT version_id FROM tracks)",
+        [],
+    )
+    .map_err(db_err)?;
+    tx.execute(
+        "DELETE FROM albums WHERE id NOT IN (SELECT DISTINCT album_id FROM album_versions)",
+        [],
+    )
+    .map_err(db_err)?;
+    tx.execute(
+        "DELETE FROM people
+         WHERE id NOT IN (SELECT DISTINCT artist_id FROM tracks WHERE artist_id IS NOT NULL)
+           AND id NOT IN (SELECT DISTINCT artist_id FROM albums WHERE artist_id IS NOT NULL)",
+        [],
+    )
+    .map_err(db_err)?;
+    tx.execute(
+        "DELETE FROM fts_tracks WHERE rowid NOT IN (SELECT id FROM tracks)",
+        [],
+    )
+    .map_err(db_err)?;
+    tx.execute(
+        "DELETE FROM fts_albums WHERE rowid NOT IN (SELECT id FROM albums)",
+        [],
+    )
+    .map_err(db_err)?;
+    tx.execute(
+        "DELETE FROM fts_artists WHERE rowid NOT IN (SELECT id FROM people)",
+        [],
+    )
+    .map_err(db_err)?;
+    tx.execute(
+        "DELETE FROM genres WHERE id NOT IN (SELECT DISTINCT genre_id FROM entity_genres)",
+        [],
+    )
+    .map_err(db_err)?;
+    Ok(())
+}

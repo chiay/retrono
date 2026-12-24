@@ -1,0 +1,176 @@
+use super::{empty_state, fmt_duration};
+use crate::{icons::icon, theme::Palette};
+use gpui_kit::{assets::IconName, *};
+use retrono_core::FolderEntry;
+use std::path::PathBuf;
+
+pub fn render_folders(
+    current: Option<&PathBuf>,
+    entries: &[FolderEntry],
+    palette: Palette,
+    on_open_dir: impl Fn(Option<PathBuf>, &mut Window, &mut App) + Clone + 'static,
+    on_play_file: impl Fn(PathBuf, &mut Window, &mut App) + Clone + 'static,
+) -> impl IntoElement {
+    let header_path = current
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|| "Watched Folders".into());
+
+    let mut header = div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .child(
+            div()
+                .text_2xl()
+                .font_weight(FontWeight::BOLD)
+                .text_color(palette.text_primary)
+                .child("Folders"),
+        );
+
+    if let Some(cur) = current {
+        let parent = cur.parent().map(PathBuf::from);
+        let cb_up = on_open_dir.clone();
+        header = header.child(
+            div()
+                .id("fld-up")
+                .flex()
+                .items_center()
+                .gap_1()
+                .px_2()
+                .py_1()
+                .rounded_sm()
+                .cursor_pointer()
+                .bg(palette.bg_surface)
+                .border_1()
+                .border_color(palette.border_subtle)
+                .text_xs()
+                .text_color(palette.text_primary)
+                .hover(|s| s.bg(palette.bg_hover))
+                .on_click(move |_, w, cx| cb_up(parent.clone(), w, cx))
+                .child(icon(IconName::ChevronLeft, 13.0, palette.text_primary))
+                .child("Up"),
+        );
+        let cb_root = on_open_dir.clone();
+        header = header.child(
+            div()
+                .id("fld-roots")
+                .px_2()
+                .py_1()
+                .rounded_sm()
+                .cursor_pointer()
+                .bg(palette.bg_surface)
+                .border_1()
+                .border_color(palette.border_subtle)
+                .text_xs()
+                .text_color(palette.text_secondary)
+                .hover(|s| s.bg(palette.bg_hover))
+                .on_click(move |_, w, cx| cb_root(None, w, cx))
+                .child("Roots"),
+        );
+    }
+
+    let body = if entries.is_empty() {
+        empty_state(
+            "No Folders or Audio Files",
+            "Add a watched folder in Home or Settings to browse by directory.",
+            palette,
+        )
+        .into_any_element()
+    } else {
+        let mut list = div()
+            .id("fld-list")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .gap_0p5();
+        for (idx, entry) in entries.iter().enumerate() {
+            let p = entry.path.clone();
+            if entry.is_dir {
+                let cb = on_open_dir.clone();
+                list = list.child(
+                    div()
+                        .id(("fld-entry", idx))
+                        .flex()
+                        .items_center()
+                        .gap_2p5()
+                        .h(px(36.0))
+                        .px_3()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(palette.bg_hover))
+                        .on_click(move |_, w, cx| cb(Some(p.clone()), w, cx))
+                        .child(icon(IconName::Folder, 16.0, palette.accent_primary))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_sm()
+                                .text_color(palette.text_primary)
+                                .child(entry.name.clone()),
+                        ),
+                );
+            } else {
+                let cb = on_play_file.clone();
+                list = list.child(
+                    div()
+                        .id(("fld-entry", idx))
+                        .flex()
+                        .items_center()
+                        .gap_2p5()
+                        .h(px(36.0))
+                        .px_3()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(palette.bg_hover))
+                        .on_click(move |_, w, cx| cb(p.clone(), w, cx))
+                        .child(icon(IconName::Music, 15.0, palette.text_secondary))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_sm()
+                                .text_color(palette.text_primary)
+                                .child(entry.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .w(px(96.0))
+                                .text_xs()
+                                .text_color(palette.text_secondary)
+                                .child(entry.format_badge.clone().unwrap_or_default()),
+                        )
+                        .child(
+                            div()
+                                .w(px(56.0))
+                                .text_right()
+                                .text_xs()
+                                .text_color(palette.text_secondary)
+                                .child(entry.duration_secs.map(fmt_duration).unwrap_or_default()),
+                        ),
+                );
+            }
+        }
+        list.into_any_element()
+    };
+
+    div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .p_6()
+        .gap_3()
+        .child(header)
+        .child(
+            div()
+                .text_xs()
+                .text_color(palette.text_secondary)
+                .truncate()
+                .child(header_path),
+        )
+        .child(body)
+}

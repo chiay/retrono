@@ -1,0 +1,543 @@
+use crate::schema::{db_err, parse_rgb};
+use retrono_core::{
+    AlbumDetail, AlbumSummary, AlbumVersionInfo, ArtistDetail, ArtistSummary, CoreError,
+    CoreResult, FolderEntry, GenreSummary, LibrarySnapshot, LibraryStats, SearchResults,
+    StorageRoot, TrackRow,
+};
+use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+pub fn stats(conn: &Connection) -> CoreResult<LibraryStats> {
+    let albums: i64 = conn
+        .query_row("SELECT COUNT(*) FROM albums", [], |r| r.get(0))
+        .map_err(db_err)?;
+    let tracks: i64 = conn
+        .query_row("SELECT COUNT(*) FROM tracks", [], |r| r.get(0))
+        .map_err(db_err)?;
+    let artists: i64 = conn
+        .query_row("SELECT COUNT(*) FROM people", [], |r| r.get(0))
+        .map_err(db_err)?;
+    let genres: i64 = conn
+        .query_row(
+            "SELECT COUNT(DISTINCT genre) FROM tracks WHERE genre IS NOT NULL AND genre != ''",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(db_err)?;
+    let total_dur: f64 = conn
+        .query_row(
+            "SELECT COALESCE(SUM(duration_secs), 0.0) FROM tracks",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(db_err)?;
+    Ok(LibraryStats {
+        albums: albums as u64,
+        tracks: tracks as u64,
+        artists: artists as u64,
+        genres: genres as u64,
+        total_duration_secs: total_dur as u64,
+    })
+}
+
+pub fn list_roots(conn: &Connection) -> CoreResult<Vec<StorageRoot>> {
+    let mut stmt = conn
+        .prepare("SELECT id, path, added_at FROM storage_roots ORDER BY added_at ASC")
+        .map_err(db_err)?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(StorageRoot {
+                id: r.get(0)?,
+                path: PathBuf::from(r.get::<_, String>(1)?),
+                added_at: r.get(2)?,
+            })
+        })
+        .map_err(db_err)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(db_err)
+}
+
+pub fn existing_file_mtimes(conn: &Connection, root_id: i64) -> CoreResult<HashMap<String, (i64, u64)>> {
+    let mut stmt = conn
+        .prepare("SELECT path, mtime_secs, size_bytes FROM files WHERE root_id = ?1")
+        .map_err(db_err)?;
+    let rows = stmt
+        .query_map(params![root_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)? as u64))
+        })
+        .map_err(db_err)?;
+    let mut map = HashMap::new();
+    for row in rows {
+        let (path, mtime, size) = row.map_err(db_err)?;
+        map.insert(path, (mtime, size));
+    }
+    Ok(map)
+}
+
+const ALBUM_SELECT: &str = "
+    SELECT
+        a.id,
+        a.title,
+        a.artist_id,
+        a.artist_name,
+        a.year,
+        a.genre,
+        COALESCE(
+            (SELECT v.format_badge FROM album_versions v WHERE v.album_id = a.id ORDER BY v.is_primary DESC, v.id ASC LIMIT 1),
+            ''
+        ) AS format_badge,
+        a.artwork_path,
+        a.dominant_rgb,
+        (SELECT COUNT(*) FROM album_versions v WHERE v.album_id = a.id) AS version_count,
+        (SELECT COUNT(*) FROM tracks t
+         JOIN album_versions v ON v.id = t.version_id
+         WHERE t.album_id = a.id AND v.is_primary = 1) AS track_count
+    FROM albums a";
+
+fn map_album_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AlbumSummary> {
+    Ok(AlbumSummary {
+        id: r.get(0)?,
+        title: r.get(1)?,
+        artist_id: r.get(2)?,
+        artist_name: r.get(3)?,
+        year: r.get(4)?,
+        genre: r.get(5)?,
+        format_badge: r.get(6)?,
+        artwork_path: r.get::<_, Option<String>>(7)?.map(PathBuf::from),
+        dominant_rgb: parse_rgb(r.get(8)?),
+        version_count: r.get::<_, i64>(9)? as u32,
+        track_count: r.get::<_, i64>(10)? as u32,
+    })
+}
+
+pub fn list_albums(conn: &Connection) -> CoreResult<Vec<AlbumSummary>> {
+    let sql = format!("{ALBUM_SELECT} ORDER BY a.norm_title ASC");
+    let mut stmt = conn.prepare(&sql).map_err(db_err)?;
+    let rows = stmt.query_map([], map_album_row).map_err(db_err)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(db_err)
+}
+
+pub fn list_recent_albums(conn: &Connection, limit: usize) -> CoreResult<Vec<AlbumSummary>> {
+    let sql = format!("{ALBUM_SELECT} ORDER BY a.added_at DESC, a.id DESC LIMIT ?1");
+    let mut stmt = conn.prepare(&sql).map_err(db_err)?;
+    let rows = stmt
+        .query_map(params![limit as i64], map_album_row)
+        .map_err(db_err)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(db_err)
+}
+
+const TRACK_SELECT: &str = "
+    SELECT
+        t.id,
+        t.album_id,
+        t.version_id,
+        t.artist_id,
+        f.path,
+        t.title,
+        t.artist_name,
+        a.title,
+        t.disc_no,
+        t.track_no,
+        t.duration_secs,
+        t.format_badge,
+        t.genre
+    FROM tracks t
+    JOIN files f ON f.id = t.file_id
+    JOIN albums a ON a.id = t.album_id";
+
+fn map_track_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TrackRow> {
+    Ok(TrackRow {
+        id: r.get(0)?,
+        album_id: r.get(1)?,
+        version_id: r.get(2)?,
+        artist_id: r.get(3)?,
+        path: PathBuf::from(r.get::<_, String>(4)?),
+        title: r.get(5)?,
+        artist_name: r.get(6)?,
+        album_title: r.get(7)?,
+        disc_no: r.get::<_, i64>(8)? as u32,
+        track_no: r.get::<_, i64>(9)? as u32,
+        duration_secs: r.get(10)?,
+        format_badge: r.get(11)?,
+        genre: r.get(12)?,
+    })
+}
+
+pub fn list_tracks(conn: &Connection, limit: usize) -> CoreResult<Vec<TrackRow>> {
+    let sql = format!(
+        "{TRACK_SELECT}
+         JOIN album_versions v ON v.id = t.version_id
+         WHERE v.is_primary = 1
+         ORDER BY a.norm_title ASC, t.disc_no ASC, t.track_no ASC, t.title ASC
+         LIMIT ?1"
+    );
+    let mut stmt = conn.prepare(&sql).map_err(db_err)?;
+    let rows = stmt
+        .query_map(params![limit as i64], map_track_row)
+        .map_err(db_err)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(db_err)
+}
+
+pub fn list_artists(conn: &Connection) -> CoreResult<Vec<ArtistSummary>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT
+                p.id,
+                p.name,
+                (SELECT COUNT(*) FROM albums a WHERE a.artist_id = p.id) AS album_count,
+                (SELECT COUNT(*) FROM tracks t WHERE t.artist_id = p.id) AS track_count,
+                (SELECT a.artwork_path FROM albums a WHERE a.artist_id = p.id AND a.artwork_path IS NOT NULL LIMIT 1)
+             FROM people p
+             ORDER BY p.norm_name ASC",
+        )
+        .map_err(db_err)?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(ArtistSummary {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                album_count: r.get::<_, i64>(2)? as u32,
+                track_count: r.get::<_, i64>(3)? as u32,
+                artwork_path: r.get::<_, Option<String>>(4)?.map(PathBuf::from),
+            })
+        })
+        .map_err(db_err)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(db_err)
+}
+
+pub fn list_genres(conn: &Connection) -> CoreResult<Vec<GenreSummary>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT
+                t.genre,
+                COUNT(DISTINCT t.album_id) AS album_count,
+                COUNT(*) AS track_count
+             FROM tracks t
+             WHERE t.genre IS NOT NULL AND t.genre != ''
+             GROUP BY t.genre
+             ORDER BY track_count DESC, t.genre ASC",
+        )
+        .map_err(db_err)?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(GenreSummary {
+                name: r.get(0)?,
+                album_count: r.get::<_, i64>(1)? as u32,
+                track_count: r.get::<_, i64>(2)? as u32,
+            })
+        })
+        .map_err(db_err)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(db_err)
+}
+
+pub fn album_detail(
+    conn: &Connection,
+    album_id: i64,
+    requested_version_id: Option<i64>,
+) -> CoreResult<AlbumDetail> {
+    let sql = format!("{ALBUM_SELECT} WHERE a.id = ?1");
+    let summary = conn
+        .query_row(&sql, params![album_id], map_album_row)
+        .optional()
+        .map_err(db_err)?
+        .ok_or_else(|| CoreError::Backend("album not found".into()))?;
+
+    let artwork_large_path = conn
+        .query_row(
+            "SELECT artwork_large_path FROM albums WHERE id = ?1",
+            params![album_id],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .map_err(db_err)?
+        .map(PathBuf::from);
+
+    let mut vstmt = conn
+        .prepare(
+            "SELECT
+                v.id,
+                v.label,
+                v.format_badge,
+                v.is_primary,
+                (SELECT COUNT(*) FROM tracks t WHERE t.version_id = v.id) AS track_count
+             FROM album_versions v
+             WHERE v.album_id = ?1
+             ORDER BY v.is_primary DESC, v.id ASC",
+        )
+        .map_err(db_err)?;
+    let versions: Vec<AlbumVersionInfo> = vstmt
+        .query_map(params![album_id], |r| {
+            Ok(AlbumVersionInfo {
+                id: r.get(0)?,
+                label: r.get(1)?,
+                format_badge: r.get(2)?,
+                is_primary: r.get::<_, i64>(3)? != 0,
+                track_count: r.get::<_, i64>(4)? as u32,
+            })
+        })
+        .map_err(db_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(db_err)?;
+
+    let active_version_id = requested_version_id
+        .filter(|id| versions.iter().any(|v| v.id == *id))
+        .or_else(|| versions.first().map(|v| v.id))
+        .unwrap_or(0);
+
+    let tsql = format!(
+        "{TRACK_SELECT}
+         WHERE t.album_id = ?1 AND t.version_id = ?2
+         ORDER BY t.disc_no ASC, t.track_no ASC, t.title ASC"
+    );
+    let mut tstmt = conn.prepare(&tsql).map_err(db_err)?;
+    let tracks = tstmt
+        .query_map(params![album_id, active_version_id], map_track_row)
+        .map_err(db_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(db_err)?;
+
+    Ok(AlbumDetail {
+        summary,
+        versions,
+        active_version_id,
+        artwork_large_path,
+        tracks,
+    })
+}
+
+pub fn artist_detail(conn: &Connection, artist_id: i64) -> CoreResult<ArtistDetail> {
+    let summary = conn
+        .query_row(
+            "SELECT
+                p.id,
+                p.name,
+                (SELECT COUNT(*) FROM albums a WHERE a.artist_id = p.id),
+                (SELECT COUNT(*) FROM tracks t WHERE t.artist_id = p.id),
+                (SELECT a.artwork_path FROM albums a WHERE a.artist_id = p.id AND a.artwork_path IS NOT NULL LIMIT 1)
+             FROM people p
+             WHERE p.id = ?1",
+            params![artist_id],
+            |r| {
+                Ok(ArtistSummary {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    album_count: r.get::<_, i64>(2)? as u32,
+                    track_count: r.get::<_, i64>(3)? as u32,
+                    artwork_path: r.get::<_, Option<String>>(4)?.map(PathBuf::from),
+                })
+            },
+        )
+        .optional()
+        .map_err(db_err)?
+        .ok_or_else(|| CoreError::Backend("artist not found".into()))?;
+
+    let asql = format!("{ALBUM_SELECT} WHERE a.artist_id = ?1 ORDER BY a.year DESC, a.norm_title ASC");
+    let mut astmt = conn.prepare(&asql).map_err(db_err)?;
+    let albums = astmt
+        .query_map(params![artist_id], map_album_row)
+        .map_err(db_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(db_err)?;
+
+    let tsql = format!(
+        "{TRACK_SELECT}
+         JOIN album_versions v ON v.id = t.version_id
+         WHERE t.artist_id = ?1 AND v.is_primary = 1
+         ORDER BY a.norm_title ASC, t.disc_no ASC, t.track_no ASC
+         LIMIT 200"
+    );
+    let mut tstmt = conn.prepare(&tsql).map_err(db_err)?;
+    let tracks = tstmt
+        .query_map(params![artist_id], map_track_row)
+        .map_err(db_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(db_err)?;
+
+    Ok(ArtistDetail {
+        summary,
+        albums,
+        tracks,
+    })
+}
+
+pub fn folder_entries(conn: &Connection, current: Option<&Path>) -> CoreResult<Vec<FolderEntry>> {
+    let Some(dir) = current else {
+        return Ok(list_roots(conn)?
+            .into_iter()
+            .map(|r| FolderEntry {
+                name: r.path.to_string_lossy().to_string(),
+                path: r.path,
+                is_dir: true,
+                format_badge: None,
+                duration_secs: None,
+            })
+            .collect());
+    };
+
+    let mut entries = Vec::new();
+    let dir_str = dir.to_string_lossy().to_string();
+    let mut file_stmt = conn
+        .prepare(
+            "SELECT path, format_badge, duration_secs FROM files WHERE dir_path = ?1 ORDER BY path ASC",
+        )
+        .map_err(db_err)?;
+    let indexed: HashMap<String, (String, f64)> = file_stmt
+        .query_map(params![dir_str], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, f64>(2)?,
+            ))
+        })
+        .map_err(db_err)?
+        .filter_map(Result::ok)
+        .map(|(p, b, d)| (p, (b, d)))
+        .collect();
+
+    if let Ok(read_dir) = std::fs::read_dir(dir) {
+        let mut dirs = Vec::new();
+        let mut files = Vec::new();
+        for item in read_dir.flatten() {
+            let path = item.path();
+            let name = item.file_name().to_string_lossy().to_string();
+            if path.is_dir() {
+                dirs.push(FolderEntry {
+                    name,
+                    path,
+                    is_dir: true,
+                    format_badge: None,
+                    duration_secs: None,
+                });
+            } else {
+                let key = path.to_string_lossy().to_string();
+                if let Some((badge, dur)) = indexed.get(&key) {
+                    files.push(FolderEntry {
+                        name,
+                        path,
+                        is_dir: false,
+                        format_badge: Some(badge.clone()),
+                        duration_secs: Some(*dur),
+                    });
+                }
+            }
+        }
+        dirs.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        files.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        entries.extend(dirs);
+        entries.extend(files);
+    }
+
+    Ok(entries)
+}
+
+fn fts_query_string(raw: &str) -> String {
+    raw.split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .map(|t| format!("{t}*"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+pub fn search_fts(conn: &Connection, query: &str, limit: usize) -> CoreResult<SearchResults> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Ok(SearchResults {
+            query: String::new(),
+            ..Default::default()
+        });
+    }
+    let fts_q = fts_query_string(trimmed);
+    if fts_q.is_empty() {
+        return Ok(SearchResults {
+            query: trimmed.to_string(),
+            ..Default::default()
+        });
+    }
+
+    let artist_ids: Vec<i64> = conn
+        .prepare(
+            "SELECT rowid FROM fts_artists WHERE fts_artists MATCH ?1 ORDER BY rank LIMIT ?2",
+        )
+        .map_err(db_err)?
+        .query_map(params![fts_q, limit as i64], |r| r.get(0))
+        .map_err(db_err)?
+        .filter_map(Result::ok)
+        .collect();
+
+    let album_ids: Vec<i64> = conn
+        .prepare(
+            "SELECT rowid FROM fts_albums WHERE fts_albums MATCH ?1 ORDER BY rank LIMIT ?2",
+        )
+        .map_err(db_err)?
+        .query_map(params![fts_q, limit as i64], |r| r.get(0))
+        .map_err(db_err)?
+        .filter_map(Result::ok)
+        .collect();
+
+    let track_ids: Vec<i64> = conn
+        .prepare(
+            "SELECT rowid FROM fts_tracks WHERE fts_tracks MATCH ?1 ORDER BY rank LIMIT ?2",
+        )
+        .map_err(db_err)?
+        .query_map(params![fts_q, limit as i64], |r| r.get(0))
+        .map_err(db_err)?
+        .filter_map(Result::ok)
+        .collect();
+
+    let mut artists = Vec::with_capacity(artist_ids.len());
+    for id in artist_ids {
+        if let Ok(a) = conn.query_row(
+            "SELECT p.id, p.name,
+                (SELECT COUNT(*) FROM albums a WHERE a.artist_id = p.id),
+                (SELECT COUNT(*) FROM tracks t WHERE t.artist_id = p.id),
+                (SELECT a.artwork_path FROM albums a WHERE a.artist_id = p.id AND a.artwork_path IS NOT NULL LIMIT 1)
+             FROM people p WHERE p.id = ?1",
+            params![id],
+            |r| {
+                Ok(ArtistSummary {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    album_count: r.get::<_, i64>(2)? as u32,
+                    track_count: r.get::<_, i64>(3)? as u32,
+                    artwork_path: r.get::<_, Option<String>>(4)?.map(PathBuf::from),
+                })
+            },
+        ) {
+            artists.push(a);
+        }
+    }
+
+    let mut albums = Vec::with_capacity(album_ids.len());
+    let asql = format!("{ALBUM_SELECT} WHERE a.id = ?1");
+    for id in album_ids {
+        if let Ok(a) = conn.query_row(&asql, params![id], map_album_row) {
+            albums.push(a);
+        }
+    }
+
+    let mut tracks = Vec::with_capacity(track_ids.len());
+    let tsql = format!("{TRACK_SELECT} WHERE t.id = ?1");
+    for id in track_ids {
+        if let Ok(t) = conn.query_row(&tsql, params![id], map_track_row) {
+            tracks.push(t);
+        }
+    }
+
+    Ok(SearchResults {
+        query: trimmed.to_string(),
+        artists,
+        albums,
+        tracks,
+    })
+}
+
+pub fn snapshot(conn: &Connection) -> CoreResult<LibrarySnapshot> {
+    Ok(LibrarySnapshot {
+        stats: stats(conn)?,
+        roots: list_roots(conn)?,
+        recent_albums: list_recent_albums(conn, 12)?,
+        albums: list_albums(conn)?,
+        tracks: list_tracks(conn, 50_000)?,
+        artists: list_artists(conn)?,
+        genres: list_genres(conn)?,
+    })
+}

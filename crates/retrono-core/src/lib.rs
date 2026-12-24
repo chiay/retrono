@@ -1,5 +1,6 @@
 pub mod audio;
 pub mod events;
+pub mod library;
 pub mod nav;
 pub mod traits;
 
@@ -8,6 +9,10 @@ pub use audio::{
     SampleEncoding, SignalPath, SignalQuality, SignalStage, TrackMeta,
 };
 pub use events::{CoreCommand, CoreEvent};
+pub use library::{
+    AlbumDetail, AlbumSummary, AlbumVersionInfo, ArtistDetail, ArtistSummary, FolderEntry,
+    GenreSummary, LibrarySnapshot, LibraryStats, ScannedFile, SearchResults, StorageRoot, TrackRow,
+};
 pub use nav::{Route, ThemeMode};
 pub use traits::{
     AudioDecoder, CoreError, CoreResult, DecodedChunk, DspStage, LibraryStore, MetadataProvider,

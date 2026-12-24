@@ -22,14 +22,22 @@ rust-version = "1.100"
 license = "Apache-2.0"
 
 [workspace.dependencies]
-gpui-kit = "1.1.0"
+dirs = "6.0.0"
 flume = "0.12.0"
+gpui-kit = "1.1.0"
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp"] }
+lofty = "0.26.0"
+notify = { version = "9.0.1", features = ["flume"] }
+rayon = "1.12.0"
 rtrb = "0.4.1"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 sha2 = "0.11.3"
+sqlite-vec = "=0.1.9"
 symphonia = { version = "0.6.1", features = ["all"] }
 thiserror = "2.0"
 tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "sync", "signal", "time"] }
+walkdir = "2.5.1"
 
 retrono-core = { path = "crates/retrono-core" }
 retrono-db = { path = "crates/retrono-db" }

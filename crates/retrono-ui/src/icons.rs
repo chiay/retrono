@@ -21,5 +21,8 @@ pub fn route_icon(route: Route) -> IconName {
         Route::History => IconName::AudioWaveform,
         Route::LiveRadio => IconName::Radio,
         Route::Settings => IconName::Settings,
+        Route::AlbumDetail(_) => IconName::Disc3,
+        Route::ArtistDetail(_) => IconName::Users,
+        Route::Search => IconName::Search,
     }
 }
