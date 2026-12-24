@@ -154,6 +154,12 @@ impl SignalPath {
 pub struct TrackMeta {
     pub path: PathBuf,
     pub title: String,
+    #[serde(default)]
+    pub artist: Option<String>,
+    #[serde(default)]
+    pub album: Option<String>,
+    #[serde(default)]
+    pub artwork_path: Option<PathBuf>,
     pub format: AudioFormat,
     pub duration_secs: f64,
 }

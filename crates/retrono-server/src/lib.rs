@@ -1,13 +1,82 @@
 use retrono_audio::AudioEngine;
 use retrono_core::{CoreCommand, CoreEvent, PlaybackState};
 use retrono_db::SqliteStore;
-use retrono_library::LibraryManager;
+use retrono_library::{LibraryManager, artwork::ArtworkCache};
 use retrono_metadata::Enricher;
 use retrono_transport::TransportManager;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+#[derive(Clone)]
+struct ResolvedTrack {
+    title: String,
+    artist: Option<String>,
+    album: Option<String>,
+    artwork_path: Option<PathBuf>,
+}
+
+#[derive(Clone)]
+struct TrackMetaResolver {
+    db: SqliteStore,
+    artwork: Arc<ArtworkCache>,
+    cache: Arc<Mutex<Option<(PathBuf, ResolvedTrack)>>>,
+}
+
+impl TrackMetaResolver {
+    fn new(db: SqliteStore, artwork: Arc<ArtworkCache>) -> Self {
+        Self {
+            db,
+            artwork,
+            cache: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn enrich(&self, state: &mut PlaybackState) {
+        let Some(track) = state.current_track.as_mut() else {
+            return;
+        };
+        if let Some((cached_path, meta)) = self.cache.lock().unwrap().as_ref() {
+            if cached_path == &track.path {
+                track.title = meta.title.clone();
+                track.artist = meta.artist.clone();
+                track.album = meta.album.clone();
+                track.artwork_path = meta.artwork_path.clone();
+                return;
+            }
+        }
+
+        let resolved = match self.db.track_display_by_path(&track.path) {
+            Ok(Some((title, artist, album, artwork_path))) => ResolvedTrack {
+                title,
+                artist: Some(artist),
+                album: Some(album),
+                artwork_path,
+            },
+            _ => match retrono_library::scanner::scan_single_file(0, &track.path, &self.artwork) {
+                Some(scanned) => ResolvedTrack {
+                    title: scanned.title,
+                    artist: Some(scanned.artist),
+                    album: Some(scanned.album),
+                    artwork_path: scanned.artwork_sm,
+                },
+                None => ResolvedTrack {
+                    title: track.title.clone(),
+                    artist: track.artist.clone(),
+                    album: track.album.clone(),
+                    artwork_path: track.artwork_path.clone(),
+                },
+            },
+        };
+
+        track.title = resolved.title.clone();
+        track.artist = resolved.artist.clone();
+        track.album = resolved.album.clone();
+        track.artwork_path = resolved.artwork_path.clone();
+        *self.cache.lock().unwrap() = Some((track.path.clone(), resolved));
+    }
+}
 
 #[derive(Clone)]
 pub struct CoreHandle {
@@ -18,6 +87,7 @@ pub struct CoreHandle {
 struct CoreRuntime {
     audio: AudioEngine,
     library: LibraryManager,
+    meta_resolver: TrackMetaResolver,
     scanning: Arc<AtomicBool>,
     scan_pending: Arc<AtomicBool>,
     _enricher: Enricher,
@@ -31,6 +101,7 @@ impl CoreRuntime {
         let db = SqliteStore::open(data_dir.join("library.db"))
             .unwrap_or_else(|_| SqliteStore::open_in_memory().expect("sqlite fallback"));
         let mut library = LibraryManager::new(db, data_dir.join("artwork"));
+        let meta_resolver = TrackMetaResolver::new(library.db().clone(), library.artwork());
 
         let watch_db = library.db().clone();
         let watch_tx = evt_tx.clone();
@@ -41,13 +112,16 @@ impl CoreRuntime {
         }));
 
         let cb_tx = evt_tx.clone();
-        let on_update: Arc<dyn Fn(PlaybackState) + Send + Sync> = Arc::new(move |state| {
+        let cb_resolver = meta_resolver.clone();
+        let on_update: Arc<dyn Fn(PlaybackState) + Send + Sync> = Arc::new(move |mut state| {
+            cb_resolver.enrich(&mut state);
             let _ = cb_tx.send(CoreEvent::PlaybackUpdated(state));
         });
 
         Self {
             audio: AudioEngine::new(on_update),
             library,
+            meta_resolver,
             scanning: Arc::new(AtomicBool::new(false)),
             scan_pending: Arc::new(AtomicBool::new(false)),
             _enricher: Enricher::new(),
@@ -205,7 +279,8 @@ impl CoreRuntime {
                 }
             }
             CoreCommand::TogglePlayPause => {
-                let state = self.audio.toggle_play_pause();
+                let mut state = self.audio.toggle_play_pause();
+                self.meta_resolver.enrich(&mut state);
                 let _ = self.evt_tx.send(CoreEvent::PlaybackUpdated(state));
             }
             CoreCommand::Stop => self.audio.stop(),
@@ -337,7 +412,9 @@ pub fn start_embedded_in(data_dir: PathBuf) -> CoreHandle {
                 let mut core = CoreRuntime::new(data_dir, evt_tx.clone());
                 core.emit_devices();
                 core.emit_library();
-                let _ = evt_tx.send(CoreEvent::PlaybackUpdated(core.audio.state()));
+                let mut init_state = core.audio.state();
+                core.meta_resolver.enrich(&mut init_state);
+                let _ = evt_tx.send(CoreEvent::PlaybackUpdated(init_state));
 
                 let mut tick = tokio::time::interval(Duration::from_millis(250));
                 loop {
@@ -347,8 +424,9 @@ pub fn start_embedded_in(data_dir: PathBuf) -> CoreHandle {
                             Err(_) => break,
                         },
                         _ = tick.tick() => {
-                            let state = core.audio.state();
+                            let mut state = core.audio.state();
                             if state.playing {
+                                core.meta_resolver.enrich(&mut state);
                                 if evt_tx.send(CoreEvent::PlaybackUpdated(state)).is_err() {
                                     break;
                                 }
@@ -479,6 +557,108 @@ mod tests {
         assert_eq!(snap.tracks.len(), 2);
 
         drop(handle);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn meta_resolver_enriches_indexed_and_unindexed_tracks() {
+        // Minimal valid 1x1 red PNG
+        const PNG_1X1: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
+            0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+            0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00,
+            0x0C, 0x49, 0x44, 0x41, 0x54, 0x08, 0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00,
+            0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D, 0xB0, 0x00, 0x00, 0x00,
+            0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("retrono_meta_res_{nanos}"));
+        let art_dir = dir.join("artwork");
+        let unindexed_dir = dir.join("direct");
+        std::fs::create_dir_all(&unindexed_dir).unwrap();
+        let unindexed_wav = unindexed_dir.join("01 Loose.wav");
+        write_minimal_wav(&unindexed_wav);
+        std::fs::write(unindexed_dir.join("cover.png"), PNG_1X1).unwrap();
+
+        let db = SqliteStore::open_in_memory().unwrap();
+        let root = db.add_root(dir.join("indexed")).unwrap();
+        let indexed_path = dir.join("indexed/Album/01 Track.wav");
+        let fake_art = art_dir.join("cached_256.webp");
+        db.upsert_batch(vec![retrono_core::ScannedFile {
+            root_id: root.id,
+            path: indexed_path.clone(),
+            dir_path: dir.join("indexed/Album"),
+            mtime_secs: 1,
+            size_bytes: 100,
+            title: "Indexed Song".into(),
+            artist: "Indexed Artist".into(),
+            album_artist: "Indexed Artist".into(),
+            album: "Indexed Album".into(),
+            year: Some(2024),
+            genre: None,
+            disc_no: 1,
+            track_no: 1,
+            duration_secs: 10.0,
+            codec: "WAV".into(),
+            sample_rate: 44_100,
+            bit_depth: 16,
+            channels: 2,
+            format_badge: "WAV 16/44.1".into(),
+            artwork_hash: Some("cached".into()),
+            artwork_sm: Some(fake_art.clone()),
+            artwork_lg: None,
+            dominant_rgb: Some([10, 20, 30]),
+        }])
+        .unwrap();
+
+        let artwork = Arc::new(ArtworkCache::new(&art_dir));
+        let resolver = TrackMetaResolver::new(db, artwork);
+        let fmt = retrono_core::AudioFormat {
+            codec: retrono_core::Codec::Wav,
+            encoding: retrono_core::SampleEncoding::PcmInt,
+            sample_rate: 44_100,
+            bit_depth: 16,
+            channels: 2,
+        };
+
+        let mut st_idx = PlaybackState {
+            current_track: Some(retrono_core::TrackMeta {
+                path: indexed_path,
+                title: "01 Track".into(),
+                artist: None,
+                album: None,
+                artwork_path: None,
+                format: fmt,
+                duration_secs: 10.0,
+            }),
+            ..Default::default()
+        };
+        resolver.enrich(&mut st_idx);
+        let t1 = st_idx.current_track.unwrap();
+        assert_eq!(t1.title, "Indexed Song");
+        assert_eq!(t1.artist.as_deref(), Some("Indexed Artist"));
+        assert_eq!(t1.artwork_path.as_ref(), Some(&fake_art));
+
+        let mut st_dir = PlaybackState {
+            current_track: Some(retrono_core::TrackMeta {
+                path: unindexed_wav,
+                title: "01 Loose".into(),
+                artist: None,
+                album: None,
+                artwork_path: None,
+                format: fmt,
+                duration_secs: 1.0,
+            }),
+            ..Default::default()
+        };
+        resolver.enrich(&mut st_dir);
+        let t2 = st_dir.current_track.unwrap();
+        assert!(t2.artwork_path.as_ref().is_some_and(|p| p.exists()));
+        assert_eq!(t2.artist.as_deref(), Some("Unknown Artist"));
+
         let _ = std::fs::remove_dir_all(dir);
     }
 }

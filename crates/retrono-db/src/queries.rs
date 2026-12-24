@@ -530,6 +530,31 @@ pub fn search_fts(conn: &Connection, query: &str, limit: usize) -> CoreResult<Se
     })
 }
 
+pub fn track_display_by_path(
+    conn: &Connection,
+    path: &Path,
+) -> CoreResult<Option<(String, String, String, Option<PathBuf>)>> {
+    let path_str = path.to_string_lossy().to_string();
+    conn.query_row(
+        "SELECT t.title, t.artist_name, a.title, a.artwork_path
+         FROM files f
+         JOIN tracks t ON t.file_id = f.id
+         JOIN albums a ON a.id = t.album_id
+         WHERE f.path = ?1",
+        params![path_str],
+        |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get::<_, Option<String>>(3)?.map(PathBuf::from),
+            ))
+        },
+    )
+    .optional()
+    .map_err(db_err)
+}
+
 pub fn snapshot(conn: &Connection) -> CoreResult<LibrarySnapshot> {
     Ok(LibrarySnapshot {
         stats: stats(conn)?,

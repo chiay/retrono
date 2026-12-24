@@ -255,6 +255,9 @@ fn run_pipeline(
             s.current_track = Some(TrackMeta {
                 path: current_path.clone(),
                 title: title_from_path(&current_path),
+                artist: None,
+                album: None,
+                artwork_path: None,
                 format: src_fmt,
                 duration_secs: decoder.duration_secs(),
             });

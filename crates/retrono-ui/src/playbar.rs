@@ -29,9 +29,16 @@ pub fn render_playbar(
         IconName::Volume2
     };
     let led_color = palette.signal_color(playback.signal_path.overall_quality());
-    let (title, subtitle) = match playback.current_track.as_ref() {
-        Some(track) => (track.title.clone(), track.format.display_badge()),
-        None => ("Nothing Playing".into(), "Open an audio file to begin".into()),
+    let (title, subtitle, artwork_path) = match playback.current_track.as_ref() {
+        Some(track) => {
+            let badge = track.format.display_badge();
+            let sub = match track.artist.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(artist) => format!("{artist} · {badge}"),
+                None => badge,
+            };
+            (track.title.clone(), sub, track.artwork_path.as_deref())
+        }
+        None => ("Nothing Playing".into(), "Open an audio file to begin".into(), None),
     };
     let ratio = if playback.duration_secs > 0.0 {
         (playback.position_secs / playback.duration_secs).clamp(0.0, 1.0) as f32
@@ -62,23 +69,12 @@ pub fn render_playbar(
                 .gap_3()
                 .w(px(280.0))
                 .min_w_0()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .size(px(44.0))
-                        .flex_shrink_0()
-                        .rounded_sm()
-                        .bg(palette.bg_surface)
-                        .border_1()
-                        .border_color(palette.border_subtle)
-                        .child(icon(IconName::Disc3, 20.0, palette.text_secondary)),
-                )
+                .child(crate::views::artwork_box(artwork_path, 44.0, false, palette))
                 .child(
                     div()
                         .flex()
                         .flex_col()
+                        .flex_1()
                         .min_w_0()
                         .child(
                             div()

@@ -180,6 +180,13 @@ impl SqliteStore {
     pub fn search(&self, query: &str, limit: usize) -> CoreResult<SearchResults> {
         self.with_reader(|c| queries::search_fts(c, query, limit))
     }
+
+    pub fn track_display_by_path(
+        &self,
+        path: &Path,
+    ) -> CoreResult<Option<(String, String, String, Option<PathBuf>)>> {
+        self.with_reader(|c| queries::track_display_by_path(c, path))
+    }
 }
 
 impl LibraryStore for SqliteStore {
