@@ -1,11 +1,12 @@
 use crate::{
     device_picker::render_device_picker,
+    icons::icon,
     playbar::render_playbar,
     sidebar::render_sidebar,
     signal_path::render_signal_path_popover,
     theme::{Palette, apply_kit_theme, is_dark},
 };
-use gpui_kit::{component::TitleBar, prelude::FluentBuilder, *};
+use gpui_kit::{assets::IconName, component::TitleBar, prelude::FluentBuilder, *};
 use retrono_core::{CoreCommand, CoreEvent, DeviceInfo, PlaybackState, Route, ThemeMode};
 use retrono_server::CoreHandle;
 
@@ -129,10 +130,10 @@ impl ShellView {
 impl Render for ShellView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::for_mode(self.theme_mode, window.appearance());
-        let theme_label = if is_dark(self.theme_mode, window.appearance()) {
-            "Light"
+        let theme_icon = if is_dark(self.theme_mode, window.appearance()) {
+            IconName::Sun
         } else {
-            "Dark"
+            IconName::Moon
         };
         let view = cx.entity().downgrade();
         let view_sidebar = view.clone();
@@ -145,6 +146,7 @@ impl Render for ShellView {
         let view_play = view.clone();
         let view_prev = view.clone();
         let view_next = view.clone();
+        let view_mute = view.clone();
         let view_sp = view.clone();
         let view_dev = view.clone();
         let view_sp_close = view.clone();
@@ -221,16 +223,16 @@ impl Render for ShellView {
                                     .flex()
                                     .items_center()
                                     .gap_1p5()
-                                    .child(topbar_btn("tb-sidebar", "Menu", true, palette, move |_, cx| {
+                                    .child(topbar_icon_btn("tb-sidebar", IconName::PanelLeft, true, palette, move |_, cx| {
                                         let _ = view_collapse.update(cx, |this, cx| {
                                             this.sidebar_collapsed = !this.sidebar_collapsed;
                                             cx.notify();
                                         });
                                     }))
-                                    .child(topbar_btn("tb-back", "<", can_back, palette, move |_, cx| {
+                                    .child(topbar_icon_btn("tb-back", IconName::ChevronLeft, can_back, palette, move |_, cx| {
                                         let _ = view_back.update(cx, |this, cx| this.go_back(cx));
                                     }))
-                                    .child(topbar_btn("tb-fwd", ">", can_fwd, palette, move |_, cx| {
+                                    .child(topbar_icon_btn("tb-fwd", IconName::ChevronRight, can_fwd, palette, move |_, cx| {
                                         let _ = view_fwd.update(cx, |this, cx| this.go_forward(cx));
                                     }))
                                     .child(
@@ -246,6 +248,7 @@ impl Render for ShellView {
                                 div()
                                     .flex()
                                     .items_center()
+                                    .gap_2()
                                     .w(px(280.0))
                                     .h(px(24.0))
                                     .px_2p5()
@@ -255,6 +258,7 @@ impl Render for ShellView {
                                     .border_color(palette.border_subtle)
                                     .text_xs()
                                     .text_color(palette.text_secondary)
+                                    .child(icon(IconName::Search, 13.0, palette.text_secondary))
                                     .child("Search library..."),
                             )
                             .child(
@@ -262,12 +266,28 @@ impl Render for ShellView {
                                     .flex()
                                     .items_center()
                                     .gap_1p5()
-                                    .child(topbar_btn("tb-open", "Open Audio...", true, palette, move |_, cx| {
-                                        let _ = view_open.update(cx, |this, cx| {
-                                            this.prompt_open_files(cx);
-                                        });
-                                    }))
-                                    .child(topbar_btn("tb-theme", theme_label, true, palette, move |window, cx| {
+                                    .child(
+                                        div()
+                                            .id("tb-open")
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .h(px(24.0))
+                                            .px_2()
+                                            .rounded_sm()
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .text_color(palette.text_primary)
+                                            .hover(|s| s.bg(palette.bg_hover))
+                                            .on_click(move |_, _, cx| {
+                                                let _ = view_open.update(cx, |this, cx| {
+                                                    this.prompt_open_files(cx);
+                                                });
+                                            })
+                                            .child(icon(IconName::FolderOpen, 13.0, palette.text_primary))
+                                            .child("Open"),
+                                    )
+                                    .child(topbar_icon_btn("tb-theme", theme_icon, true, palette, move |window, cx| {
                                         let _ = view_theme.update(cx, |this, cx| {
                                             this.toggle_theme(window, cx);
                                         });
@@ -312,6 +332,9 @@ impl Render for ShellView {
                                 div().flex().child(
                                     div()
                                         .id("main-open-btn")
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
                                         .px_4()
                                         .py_2()
                                         .rounded_md()
@@ -325,6 +348,7 @@ impl Render for ShellView {
                                                 this.prompt_open_files(cx);
                                             });
                                         })
+                                        .child(icon(IconName::FolderOpen, 15.0, rgb(0xFFFFFF)))
                                         .child("Open Audio Files"),
                                 ),
                             )
@@ -357,6 +381,11 @@ impl Render for ShellView {
                     });
                 },
                 move |_, cx| {
+                    let _ = view_mute.update(cx, |this, _| {
+                        this.send_cmd(CoreCommand::ToggleMute);
+                    });
+                },
+                move |_, cx| {
                     let _ = view_sp.update(cx, |this, cx| {
                         this.popover = if this.popover == ActivePopover::SignalPath {
                             ActivePopover::None
@@ -382,28 +411,31 @@ impl Render for ShellView {
     }
 }
 
-fn topbar_btn(
+fn topbar_icon_btn(
     id: &'static str,
-    label: &'static str,
+    name: IconName,
     enabled: bool,
     palette: Palette,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
+    let color = if enabled {
+        palette.text_primary
+    } else {
+        palette.text_secondary
+    };
+
     div()
         .id(id)
         .flex()
         .items_center()
         .justify_center()
-        .h(px(24.0))
-        .px_2()
+        .size(px(24.0))
         .rounded_sm()
-        .text_xs()
         .when(enabled, |el| {
             el.cursor_pointer()
-                .text_color(palette.text_primary)
                 .hover(|s| s.bg(palette.bg_hover))
                 .on_click(move |_, window, cx| on_click(window, cx))
         })
-        .when(!enabled, |el| el.text_color(palette.text_secondary).opacity(0.45))
-        .child(label)
+        .when(!enabled, |el| el.opacity(0.4))
+        .child(icon(name, 14.0, color))
 }

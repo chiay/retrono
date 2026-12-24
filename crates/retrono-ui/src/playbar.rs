@@ -1,5 +1,5 @@
-use crate::theme::Palette;
-use gpui_kit::{prelude::FluentBuilder, *};
+use crate::{icons::icon, theme::Palette};
+use gpui_kit::{assets::IconName, prelude::FluentBuilder, *};
 use retrono_core::PlaybackState;
 
 fn fmt_time(secs: f64) -> String {
@@ -14,10 +14,20 @@ pub fn render_playbar(
     on_toggle_play: impl Fn(&mut Window, &mut App) + 'static,
     on_prev: impl Fn(&mut Window, &mut App) + 'static,
     on_next: impl Fn(&mut Window, &mut App) + 'static,
+    on_toggle_mute: impl Fn(&mut Window, &mut App) + 'static,
     on_toggle_signal_path: impl Fn(&mut Window, &mut App) + 'static,
     on_toggle_devices: impl Fn(&mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    let play_label = if playback.playing { "Pause" } else { "Play" };
+    let play_icon = if playback.playing {
+        IconName::Pause
+    } else {
+        IconName::Play
+    };
+    let vol_icon = if playback.muted {
+        IconName::VolumeX
+    } else {
+        IconName::Volume2
+    };
     let led_color = palette.signal_color(playback.signal_path.overall_quality());
     let (title, subtitle) = match playback.current_track.as_ref() {
         Some(track) => (track.title.clone(), track.format.display_badge()),
@@ -54,12 +64,16 @@ pub fn render_playbar(
                 .min_w_0()
                 .child(
                     div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
                         .size(px(44.0))
                         .flex_shrink_0()
                         .rounded_sm()
                         .bg(palette.bg_surface)
                         .border_1()
-                        .border_color(palette.border_subtle),
+                        .border_color(palette.border_subtle)
+                        .child(icon(IconName::Disc3, 20.0, palette.text_secondary)),
                 )
                 .child(
                     div()
@@ -96,9 +110,9 @@ pub fn render_playbar(
                         .flex()
                         .items_center()
                         .gap_3()
-                        .child(transport_btn("pb-prev", "Prev", false, palette, on_prev))
-                        .child(transport_btn("pb-play", play_label, true, palette, on_toggle_play))
-                        .child(transport_btn("pb-next", "Next", false, palette, on_next)),
+                        .child(transport_btn("pb-prev", IconName::SkipBack, false, palette, on_prev))
+                        .child(transport_btn("pb-play", play_icon, true, palette, on_toggle_play))
+                        .child(transport_btn("pb-next", IconName::SkipForward, false, palette, on_next)),
                 )
                 .child(
                     div()
@@ -132,7 +146,7 @@ pub fn render_playbar(
                 .flex()
                 .items_center()
                 .justify_end()
-                .gap_2()
+                .gap_1p5()
                 .w(px(280.0))
                 .child(
                     div()
@@ -141,7 +155,7 @@ pub fn render_playbar(
                         .items_center()
                         .gap_1p5()
                         .px_2()
-                        .h(px(26.0))
+                        .h(px(28.0))
                         .rounded_md()
                         .cursor_pointer()
                         .bg(palette.bg_surface)
@@ -150,23 +164,43 @@ pub fn render_playbar(
                         .hover(|s| s.bg(palette.bg_hover))
                         .on_click(move |_, w, cx| on_toggle_signal_path(w, cx))
                         .child(div().size(px(8.0)).rounded_full().bg(led_color))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(palette.text_primary)
-                                .child("Path"),
-                        ),
+                        .child(icon(IconName::AudioWaveform, 14.0, palette.text_primary)),
                 )
-                .child(pill("Queue", palette))
-                .child(pill("DSP", palette))
+                .child(icon_pill("pb-queue", IconName::ListMusic, palette))
+                .child(icon_pill("pb-dsp", IconName::SlidersHorizontal, palette))
+                .child(
+                    div()
+                        .id("pb-mute")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(28.0))
+                        .rounded_md()
+                        .cursor_pointer()
+                        .bg(palette.bg_surface)
+                        .border_1()
+                        .border_color(palette.border_subtle)
+                        .hover(|s| s.bg(palette.bg_hover))
+                        .on_click(move |_, w, cx| on_toggle_mute(w, cx))
+                        .child(icon(
+                            vol_icon,
+                            14.0,
+                            if playback.muted {
+                                palette.accent_primary
+                            } else {
+                                palette.text_primary
+                            },
+                        )),
+                )
                 .child(
                     div()
                         .id("pb-zone")
                         .flex()
                         .items_center()
-                        .max_w(px(120.0))
+                        .gap_1p5()
+                        .max_w(px(124.0))
                         .px_2()
-                        .h(px(26.0))
+                        .h(px(28.0))
                         .rounded_md()
                         .cursor_pointer()
                         .bg(palette.bg_surface)
@@ -176,54 +210,54 @@ pub fn render_playbar(
                         .text_color(palette.text_primary)
                         .hover(|s| s.bg(palette.bg_hover))
                         .on_click(move |_, w, cx| on_toggle_devices(w, cx))
-                        .child(div().truncate().child(zone_label)),
+                        .child(icon(IconName::Speaker, 14.0, palette.text_secondary))
+                        .child(div().min_w_0().truncate().child(zone_label)),
                 ),
         )
 }
 
 fn transport_btn(
     id: &'static str,
-    label: &'static str,
+    name: IconName,
     primary: bool,
     palette: Palette,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
+    let (btn_size, icon_size, color) = if primary {
+        (34.0, 16.0, rgb(0xFFFFFF))
+    } else {
+        (28.0, 15.0, palette.text_primary)
+    };
+
     div()
         .id(id)
         .flex()
         .items_center()
         .justify_center()
-        .h(px(28.0))
-        .px_3()
+        .size(px(btn_size))
         .rounded_full()
         .cursor_pointer()
-        .text_xs()
-        .font_weight(FontWeight::MEDIUM)
-        .when(primary, |el| {
-            el.bg(palette.accent_primary).text_color(rgb(0xFFFFFF))
-        })
+        .when(primary, |el| el.bg(palette.accent_primary))
         .when(!primary, |el| {
             el.bg(palette.bg_surface)
-                .text_color(palette.text_primary)
                 .border_1()
                 .border_color(palette.border_subtle)
                 .hover(|s| s.bg(palette.bg_hover))
         })
         .on_click(move |_, window, cx| on_click(window, cx))
-        .child(label)
+        .child(icon(name, icon_size, color))
 }
 
-fn pill(label: &'static str, palette: Palette) -> impl IntoElement {
+fn icon_pill(id: &'static str, name: IconName, palette: Palette) -> impl IntoElement {
     div()
+        .id(id)
         .flex()
         .items_center()
-        .px_2()
-        .h(px(26.0))
+        .justify_center()
+        .size(px(28.0))
         .rounded_md()
         .bg(palette.bg_surface)
         .border_1()
         .border_color(palette.border_subtle)
-        .text_xs()
-        .text_color(palette.text_secondary)
-        .child(label)
+        .child(icon(name, 14.0, palette.text_secondary))
 }

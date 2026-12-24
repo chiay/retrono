@@ -1,4 +1,4 @@
-use crate::theme::Palette;
+use crate::{icons::{icon, route_icon}, theme::Palette};
 use gpui_kit::{prelude::FluentBuilder, *};
 use retrono_core::Route;
 
@@ -89,10 +89,10 @@ fn nav_item(
     on_select: impl Fn(Route, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let is_active = route == active;
-    let label = if collapsed {
-        route.label().chars().next().unwrap_or('?').to_string()
+    let color = if is_active {
+        palette.accent_primary
     } else {
-        route.label().to_string()
+        palette.text_secondary
     };
 
     div()
@@ -100,6 +100,7 @@ fn nav_item(
         .flex()
         .items_center()
         .justify_start()
+        .gap_2p5()
         .h(px(30.0))
         .px_2()
         .rounded_md()
@@ -116,5 +117,6 @@ fn nav_item(
                 .hover(|s| s.bg(palette.bg_hover))
         })
         .on_click(move |_, window, cx| on_select(route, window, cx))
-        .child(label)
+        .child(icon(route_icon(route), 15.0, color))
+        .when(!collapsed, |el| el.child(route.label()))
 }

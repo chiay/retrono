@@ -1,5 +1,5 @@
-use crate::theme::Palette;
-use gpui_kit::{prelude::FluentBuilder, *};
+use crate::{icons::icon, theme::Palette};
+use gpui_kit::{assets::IconName, prelude::FluentBuilder, *};
 use retrono_core::{DeviceInfo, OutputConfig, OutputMode};
 
 const RESYNC_PRESETS_MS: &[u32] = &[0, 100, 500, 1000];
@@ -54,30 +54,50 @@ pub fn render_device_picker(
                     .child(
                         div()
                             .flex()
-                            .flex_col()
-                            .flex_1()
+                            .items_center()
+                            .gap_2p5()
+                            .w_full()
                             .min_w_0()
-                            .overflow_hidden()
+                            .child(icon(
+                                IconName::Speaker,
+                                15.0,
+                                if active {
+                                    palette.accent_primary
+                                } else {
+                                    palette.text_secondary
+                                },
+                            ))
                             .child(
                                 div()
-                                    .w_full()
-                                    .text_sm()
-                                    .truncate()
-                                    .text_color(if active {
-                                        palette.accent_primary
-                                    } else {
-                                        palette.text_primary
-                                    })
-                                    .child(dev.name.clone()),
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .text_sm()
+                                            .truncate()
+                                            .text_color(if active {
+                                                palette.accent_primary
+                                            } else {
+                                                palette.text_primary
+                                            })
+                                            .child(dev.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .text_xs()
+                                            .truncate()
+                                            .text_color(palette.text_secondary)
+                                            .child(dev.backend.clone()),
+                                    ),
                             )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .text_xs()
-                                    .truncate()
-                                    .text_color(palette.text_secondary)
-                                    .child(dev.backend.clone()),
-                            ),
+                            .when(active, |el| {
+                                el.child(icon(IconName::Check, 14.0, palette.accent_primary))
+                            }),
                     ),
             );
         }
@@ -149,13 +169,16 @@ pub fn render_device_picker(
                 .child(
                     div()
                         .id("dp-close")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(22.0))
+                        .rounded_sm()
                         .flex_shrink_0()
                         .cursor_pointer()
-                        .text_xs()
-                        .text_color(palette.text_secondary)
-                        .hover(|s| s.text_color(palette.text_primary))
+                        .hover(|s| s.bg(palette.bg_hover))
                         .on_click(move |_, w, cx| on_close(w, cx))
-                        .child("Close"),
+                        .child(icon(IconName::X, 14.0, palette.text_secondary)),
                 ),
         )
         .child(list)

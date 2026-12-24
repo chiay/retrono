@@ -1,4 +1,5 @@
 mod device_picker;
+mod icons;
 mod playbar;
 mod shell;
 mod sidebar;
@@ -11,7 +12,7 @@ use shell::ShellView;
 
 pub fn run(core: CoreHandle) {
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
 

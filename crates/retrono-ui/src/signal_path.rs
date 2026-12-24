@@ -1,5 +1,5 @@
-use crate::theme::Palette;
-use gpui_kit::{prelude::FluentBuilder, *};
+use crate::{icons::icon, theme::Palette};
+use gpui_kit::{assets::IconName, prelude::FluentBuilder, *};
 use retrono_core::SignalPath;
 
 pub fn render_signal_path_popover(
@@ -99,13 +99,16 @@ pub fn render_signal_path_popover(
                 .child(
                     div()
                         .id("sp-close")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(22.0))
+                        .rounded_sm()
+                        .flex_shrink_0()
                         .cursor_pointer()
-                        .px_1p5()
-                        .text_xs()
-                        .text_color(palette.text_secondary)
-                        .hover(|s| s.text_color(palette.text_primary))
+                        .hover(|s| s.bg(palette.bg_hover))
                         .on_click(move |_, w, cx| on_close(w, cx))
-                        .child("Close"),
+                        .child(icon(IconName::X, 14.0, palette.text_secondary)),
                 ),
         )
         .child(body)
