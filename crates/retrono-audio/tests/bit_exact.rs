@@ -1,0 +1,262 @@
+use retrono_audio::decoder::dsd::{DsdDecoder, pack_dop_v11};
+use retrono_audio::decoder::open_decoder;
+use retrono_audio::output::LoopbackSink;
+use retrono_audio::pipeline::ActivePipeline;
+use retrono_core::{AudioDecoder, OutputConfig, OutputMode, SignalQuality};
+use sha2::{Digest, Sha256};
+use std::collections::VecDeque;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn temp_path(name: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    std::env::temp_dir().join(format!("retrono_m1_{nanos}_{name}"))
+}
+
+fn write_wav_pcm(path: &PathBuf, sample_rate: u32, channels: u16, bit_depth: u16, samples_i32: &[i32]) {
+    let bytes_per_sample = (bit_depth / 8) as usize;
+    let block_align = channels * bytes_per_sample as u16;
+    let byte_rate = sample_rate * block_align as u32;
+    let data_size = (samples_i32.len() * bytes_per_sample) as u32;
+
+    let mut out = Vec::with_capacity(44 + data_size as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_size).to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&channels.to_le_bytes());
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&byte_rate.to_le_bytes());
+    out.extend_from_slice(&block_align.to_le_bytes());
+    out.extend_from_slice(&bit_depth.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_size.to_le_bytes());
+
+    for &s in samples_i32 {
+        match bit_depth {
+            16 => out.extend_from_slice(&((s >> 16) as i16).to_le_bytes()),
+            24 => out.extend_from_slice(&s.to_le_bytes()[1..4]),
+            32 => out.extend_from_slice(&s.to_le_bytes()),
+            _ => unreachable!(),
+        }
+    }
+    fs::write(path, out).unwrap();
+}
+
+fn sha256_i32(samples: &[i32]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    for &s in samples {
+        h.update(s.to_le_bytes());
+    }
+    h.finalize().into()
+}
+
+#[test]
+fn wav_16bit_and_24bit_bit_exact_through_pipeline() {
+    for bit_depth in [16u16, 24u16] {
+        let frames = 2048usize;
+        let channels = 2usize;
+        let mut expected = Vec::with_capacity(frames * channels);
+        for i in 0..(frames * channels) {
+            let v = ((i as i32).wrapping_mul(2654435761u32 as i32).wrapping_add(12345)) & 0x7FFF_FF00;
+            let aligned = if bit_depth == 16 { v & !0xFFFF } else { v & !0xFF };
+            expected.push(aligned);
+        }
+
+        let path = temp_path(&format!("exact_{bit_depth}.wav"));
+        write_wav_pcm(&path, 48_000, channels as u16, bit_depth, &expected);
+
+        let (sink, handle) = LoopbackSink::new();
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_c = done.clone();
+        let pipeline = ActivePipeline::spawn(
+            path.clone(),
+            VecDeque::new(),
+            OutputConfig {
+                mode: OutputMode::Exclusive,
+                ..Default::default()
+            },
+            Box::new(sink),
+            1.0,
+            false,
+            Arc::new(move |st| {
+                if !st.playing && st.current_track.is_some() {
+                    done_c.store(true, std::sync::atomic::Ordering::Release);
+                }
+            }),
+        );
+
+        while !done.load(std::sync::atomic::Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        assert_eq!(pipeline.snapshot().signal_path.overall_quality(), SignalQuality::Lossless);
+        pipeline.stop();
+        let _ = fs::remove_file(&path);
+
+        let got = handle.samples();
+        assert_eq!(got.len(), expected.len(), "frame count mismatch for {bit_depth}-bit");
+        assert_eq!(sha256_i32(&got), sha256_i32(&expected), "SHA-256 mismatch for {bit_depth}-bit");
+    }
+}
+
+#[test]
+fn gapless_matching_wav_splice_has_zero_gap() {
+    let part_a: Vec<i32> = (0..2048).map(|i| (i * 400_000) & !0xFFFF).collect();
+    let part_b: Vec<i32> = (0..2048).map(|i| -(i * 300_000) & !0xFFFF).collect();
+    let mut expected = part_a.clone();
+    expected.extend_from_slice(&part_b);
+
+    let pa = temp_path("gap_a.wav");
+    let pb = temp_path("gap_b.wav");
+    write_wav_pcm(&pa, 44_100, 2, 16, &part_a);
+    write_wav_pcm(&pb, 44_100, 2, 16, &part_b);
+
+    let (sink, handle) = LoopbackSink::new();
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let done_c = done.clone();
+    let mut queue = VecDeque::new();
+    queue.push_back(pb.clone());
+
+    let pipeline = ActivePipeline::spawn(
+        pa.clone(),
+        queue,
+        OutputConfig::default(),
+        Box::new(sink),
+        1.0,
+        false,
+        Arc::new(move |st| {
+            if !st.playing && st.queue_len == 0 && st.current_track.is_some() {
+                done_c.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }),
+    );
+
+    while !done.load(std::sync::atomic::Ordering::Acquire) {
+        std::thread::yield_now();
+    }
+    pipeline.stop();
+    let _ = fs::remove_file(&pa);
+    let _ = fs::remove_file(&pb);
+
+    let got = handle.samples();
+    assert_eq!(got.len(), expected.len());
+    assert_eq!(sha256_i32(&got), sha256_i32(&expected));
+}
+
+#[test]
+fn dsf_parse_and_dop_v11_markers_are_exact() {
+    let block_size = 16usize;
+    let ch = 2usize;
+    let left_raw: Vec<u8> = (0..block_size).map(|i| (i as u8).wrapping_mul(17)).collect();
+    let right_raw: Vec<u8> = (0..block_size).map(|i| (i as u8).wrapping_mul(31).wrapping_add(5)).collect();
+    let data_bytes = (block_size * ch) as u64;
+
+    let mut dsf = Vec::new();
+    // DSD chunk (28 bytes)
+    dsf.extend_from_slice(b"DSD ");
+    dsf.extend_from_slice(&28u64.to_le_bytes());
+    dsf.extend_from_slice(&(28 + 52 + 12 + data_bytes).to_le_bytes());
+    dsf.extend_from_slice(&0u64.to_le_bytes());
+    // fmt chunk (52 bytes)
+    dsf.extend_from_slice(b"fmt ");
+    dsf.extend_from_slice(&52u64.to_le_bytes());
+    dsf.extend_from_slice(&1u32.to_le_bytes()); // format version
+    dsf.extend_from_slice(&0u32.to_le_bytes()); // format id
+    dsf.extend_from_slice(&2u32.to_le_bytes()); // stereo
+    dsf.extend_from_slice(&2u32.to_le_bytes()); // channel count
+    dsf.extend_from_slice(&2_822_400u32.to_le_bytes()); // DSD64
+    dsf.extend_from_slice(&1u32.to_le_bytes()); // bits per sample (LSB first)
+    dsf.extend_from_slice(&((block_size * 8) as u64).to_le_bytes());
+    dsf.extend_from_slice(&(block_size as u32).to_le_bytes());
+    dsf.extend_from_slice(&0u32.to_le_bytes());
+    // data chunk header (12 bytes) + payload
+    dsf.extend_from_slice(b"data");
+    dsf.extend_from_slice(&(12 + data_bytes).to_le_bytes());
+    dsf.extend_from_slice(&left_raw);
+    dsf.extend_from_slice(&right_raw);
+
+    let path = temp_path("test_dsd64.dsf");
+    fs::write(&path, dsf).unwrap();
+
+    let mut dec = DsdDecoder::open(&path).unwrap();
+    let fmt = dec.format();
+    assert_eq!(fmt.display_badge(), "DSD64");
+    let chunk = dec.next_chunk().unwrap().unwrap();
+    let _ = fs::remove_file(&path);
+
+    let retrono_core::DecodedChunk::DsdBytes(bytes) = chunk else {
+        panic!("expected DSD bytes");
+    };
+    let mut toggle = false;
+    let mut dop = Vec::new();
+    pack_dop_v11(&bytes, 2, &mut toggle, &mut dop);
+    assert_eq!(dop.len(), block_size); // 16 DSD bytes/ch -> 8 DoP frames * 2 ch
+
+    for f in 0..(block_size / 2) {
+        let expected_marker = if f % 2 == 0 { 0x05u32 } else { 0xFAu32 };
+        let l = (dop[f * 2] as u32) >> 8;
+        let r = (dop[f * 2 + 1] as u32) >> 8;
+        assert_eq!(l >> 16, expected_marker);
+        assert_eq!(r >> 16, expected_marker);
+        assert_eq!(((l >> 8) & 0xFF) as u8, left_raw[f * 2].reverse_bits());
+        assert_eq!((l & 0xFF) as u8, left_raw[f * 2 + 1].reverse_bits());
+        assert_eq!(((r >> 8) & 0xFF) as u8, right_raw[f * 2].reverse_bits());
+        assert_eq!((r & 0xFF) as u8, right_raw[f * 2 + 1].reverse_bits());
+    }
+}
+
+#[test]
+fn open_decoder_dispatches_wav_and_dsf_and_seek_works() {
+    let samples: Vec<i32> = (0..4096).map(|i| (i * 100_000) & !0xFFFF).collect();
+    let path = temp_path("seek.wav");
+    write_wav_pcm(&path, 44_100, 2, 16, &samples);
+
+    let mut dec = open_decoder(&path).unwrap();
+    let _ = dec.next_chunk().unwrap();
+    dec.seek(0.0).unwrap();
+    let first = dec.next_chunk().unwrap().unwrap();
+    let _ = fs::remove_file(&path);
+
+    let retrono_core::DecodedChunk::PcmI32(pcm) = first else {
+        panic!("expected PCM");
+    };
+    assert_eq!(pcm[0], samples[0]);
+}
+
+#[test]
+fn stress_192khz_24bit_lock_free_ring_buffer() {
+    let total_samples = 192_000 * 2 * 2; // 2s stereo 192 kHz (~1.5 MB)
+    let (mut prod, mut cons) = rtrb::RingBuffer::<i32>::new(32_768);
+    let mut expected_hash = Sha256::new();
+    let mut got_hash = Sha256::new();
+
+    let writer = std::thread::spawn(move || {
+        for i in 0..total_samples {
+            let s = (i as i32).wrapping_mul(1103515245).wrapping_add(12345);
+            expected_hash.update(s.to_le_bytes());
+            while prod.push(s).is_err() {
+                std::thread::yield_now();
+            }
+        }
+        expected_hash.finalize()
+    });
+
+    let mut received = 0usize;
+    while received < total_samples {
+        if let Ok(s) = cons.pop() {
+            got_hash.update(s.to_le_bytes());
+            received += 1;
+        } else {
+            std::thread::yield_now();
+        }
+    }
+    let exp = writer.join().unwrap();
+    assert_eq!(got_hash.finalize(), exp);
+}

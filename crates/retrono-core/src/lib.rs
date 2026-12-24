@@ -3,11 +3,14 @@ pub mod events;
 pub mod nav;
 pub mod traits;
 
-pub use audio::{AudioFormat, Codec, SignalPath, SignalQuality, SignalStage};
+pub use audio::{
+    AudioFormat, Codec, DeviceInfo, DsdStrategy, OutputConfig, OutputMode, PlaybackState,
+    SampleEncoding, SignalPath, SignalQuality, SignalStage, TrackMeta,
+};
 pub use events::{CoreCommand, CoreEvent};
 pub use nav::{Route, ThemeMode};
 pub use traits::{
-    AudioDecoder, CoreError, CoreResult, DspStage, LibraryStore, MetadataProvider,
+    AudioDecoder, CoreError, CoreResult, DecodedChunk, DspStage, LibraryStore, MetadataProvider,
     NetworkTransport, OutputBackend,
 };
 
@@ -25,8 +28,7 @@ mod tests {
 
     #[test]
     fn signal_path_overall_quality_uses_lowest_tier() {
-        let empty = SignalPath::default();
-        assert_eq!(empty.overall_quality(), SignalQuality::Lossless);
+        assert_eq!(SignalPath::default().overall_quality(), SignalQuality::Lossless);
 
         let lossless = SignalPath {
             stages: vec![stage(SignalQuality::Lossless)],
@@ -35,19 +37,13 @@ mod tests {
         assert_eq!(lossless.overall_quality(), SignalQuality::Lossless);
 
         let enhanced = SignalPath {
-            stages: vec![
-                stage(SignalQuality::Lossless),
-                stage(SignalQuality::Enhanced),
-            ],
+            stages: vec![stage(SignalQuality::Lossless), stage(SignalQuality::Enhanced)],
             ..Default::default()
         };
         assert_eq!(enhanced.overall_quality(), SignalQuality::Enhanced);
 
         let high = SignalPath {
-            stages: vec![
-                stage(SignalQuality::Enhanced),
-                stage(SignalQuality::HighQuality),
-            ],
+            stages: vec![stage(SignalQuality::Enhanced), stage(SignalQuality::HighQuality)],
             ..Default::default()
         };
         assert_eq!(high.overall_quality(), SignalQuality::HighQuality);
@@ -61,5 +57,38 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(low.overall_quality(), SignalQuality::LowQuality);
+    }
+
+    #[test]
+    fn format_display_badge_matches_audiophile_conventions() {
+        let flac = AudioFormat {
+            codec: Codec::Flac,
+            encoding: SampleEncoding::PcmInt,
+            sample_rate: 96_000,
+            bit_depth: 24,
+            channels: 2,
+        };
+        assert_eq!(flac.display_badge(), "FLAC 24/96");
+        assert!(!flac.is_lossy());
+
+        let dsd = AudioFormat {
+            codec: Codec::Dsd,
+            encoding: SampleEncoding::Dsd { rate_multiplier: 128 },
+            sample_rate: 5_644_800,
+            bit_depth: 1,
+            channels: 2,
+        };
+        assert_eq!(dsd.display_badge(), "DSD128");
+        assert!(!dsd.is_lossy());
+
+        let mp3 = AudioFormat {
+            codec: Codec::Mp3,
+            encoding: SampleEncoding::PcmFloat,
+            sample_rate: 44_100,
+            bit_depth: 16,
+            channels: 2,
+        };
+        assert_eq!(mp3.display_badge(), "MP3 44.1 kHz");
+        assert!(mp3.is_lossy());
     }
 }

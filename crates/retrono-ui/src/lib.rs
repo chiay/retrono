@@ -1,6 +1,8 @@
+mod device_picker;
 mod playbar;
 mod shell;
 mod sidebar;
+mod signal_path;
 mod theme;
 
 use gpui_kit::{component::TitleBar, *};

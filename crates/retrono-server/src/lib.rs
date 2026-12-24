@@ -1,9 +1,11 @@
 use retrono_audio::AudioEngine;
-use retrono_core::{CoreCommand, CoreEvent};
+use retrono_core::{CoreCommand, CoreEvent, PlaybackState};
 use retrono_db::SqliteStore;
 use retrono_library::Scanner;
 use retrono_metadata::Enricher;
 use retrono_transport::TransportManager;
+use std::sync::Arc;
+use std::time::Duration;
 
 #[derive(Clone)]
 pub struct CoreHandle {
@@ -17,28 +19,52 @@ struct CoreRuntime {
     _scanner: Scanner,
     _enricher: Enricher,
     _transport: TransportManager,
+    evt_tx: flume::Sender<CoreEvent>,
 }
 
 impl CoreRuntime {
-    fn new() -> Self {
+    fn new(evt_tx: flume::Sender<CoreEvent>) -> Self {
+        let cb_tx = evt_tx.clone();
+        let on_update: Arc<dyn Fn(PlaybackState) + Send + Sync> = Arc::new(move |state| {
+            let _ = cb_tx.send(CoreEvent::PlaybackUpdated(state));
+        });
         Self {
-            audio: AudioEngine::new(),
+            audio: AudioEngine::new(on_update),
             _db: SqliteStore::new(),
             _scanner: Scanner::new(),
             _enricher: Enricher::new(),
             _transport: TransportManager::new(),
+            evt_tx,
         }
     }
 
-    fn handle(&mut self, cmd: CoreCommand) -> Option<CoreEvent> {
+    fn emit_devices(&self) {
+        match self.audio.list_devices() {
+            Ok(devices) => {
+                let _ = self.evt_tx.send(CoreEvent::DevicesUpdated(devices));
+            }
+            Err(err) => {
+                let _ = self.evt_tx.send(CoreEvent::Error(err.to_string()));
+            }
+        }
+    }
+
+    fn handle(&mut self, cmd: CoreCommand) {
         match cmd {
+            CoreCommand::OpenFiles(paths) => self.audio.open_files(paths),
+            CoreCommand::QueueNext(path) => self.audio.queue_next(path),
             CoreCommand::TogglePlayPause => {
-                let playing = self.audio.toggle_play_pause();
-                Some(CoreEvent::PlaybackChanged { playing })
+                let state = self.audio.toggle_play_pause();
+                let _ = self.evt_tx.send(CoreEvent::PlaybackUpdated(state));
             }
-            CoreCommand::NextTrack | CoreCommand::PrevTrack => {
-                Some(CoreEvent::SignalPathChanged(self.audio.signal_path()))
-            }
+            CoreCommand::Stop => self.audio.stop(),
+            CoreCommand::Seek(secs) => self.audio.seek(secs),
+            CoreCommand::NextTrack => self.audio.next_track(),
+            CoreCommand::PrevTrack => self.audio.prev_track(),
+            CoreCommand::SetVolume(vol) => self.audio.set_volume(vol),
+            CoreCommand::ToggleMute => self.audio.toggle_mute(),
+            CoreCommand::SelectDevice(cfg) => self.audio.set_output_config(cfg),
+            CoreCommand::RefreshDevices => self.emit_devices(),
         }
     }
 }
@@ -58,12 +84,24 @@ pub fn start_embedded() -> CoreHandle {
                 .expect("failed to start core runtime");
 
             rt.block_on(async move {
-                let mut core = CoreRuntime::new();
-                let _ = evt_tx.send(CoreEvent::SignalPathChanged(core.audio.signal_path()));
-                while let Ok(cmd) = cmd_rx.recv_async().await {
-                    if let Some(evt) = core.handle(cmd) {
-                        if evt_tx.send(evt).is_err() {
-                            break;
+                let mut core = CoreRuntime::new(evt_tx.clone());
+                core.emit_devices();
+                let _ = evt_tx.send(CoreEvent::PlaybackUpdated(core.audio.state()));
+
+                let mut tick = tokio::time::interval(Duration::from_millis(250));
+                loop {
+                    tokio::select! {
+                        cmd = cmd_rx.recv_async() => match cmd {
+                            Ok(cmd) => core.handle(cmd),
+                            Err(_) => break,
+                        },
+                        _ = tick.tick() => {
+                            let state = core.audio.state();
+                            if state.playing {
+                                if evt_tx.send(CoreEvent::PlaybackUpdated(state)).is_err() {
+                                    break;
+                                }
+                            }
                         }
                     }
                 }
@@ -79,23 +117,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn toggle_play_pause_emits_playback_event() {
+    fn startup_emits_initial_state_and_commands_roundtrip() {
         let handle = start_embedded();
+        let mut saw_playback = false;
+        for _ in 0..4 {
+            match handle.evt_rx.recv().unwrap() {
+                CoreEvent::PlaybackUpdated(_) => {
+                    saw_playback = true;
+                    break;
+                }
+                CoreEvent::DevicesUpdated(_) | CoreEvent::Error(_) => {}
+            }
+        }
+        assert!(saw_playback);
 
-        // Initial idle signal path event
-        let first = handle.evt_rx.recv().unwrap();
-        assert!(matches!(first, CoreEvent::SignalPathChanged(_)));
-
-        handle.cmd_tx.send(CoreCommand::TogglePlayPause).unwrap();
-        assert_eq!(
-            handle.evt_rx.recv().unwrap(),
-            CoreEvent::PlaybackChanged { playing: true }
-        );
-
-        handle.cmd_tx.send(CoreCommand::TogglePlayPause).unwrap();
-        assert_eq!(
-            handle.evt_rx.recv().unwrap(),
-            CoreEvent::PlaybackChanged { playing: false }
-        );
+        handle.cmd_tx.send(CoreCommand::SetVolume(0.5)).unwrap();
+        loop {
+            if let CoreEvent::PlaybackUpdated(state) = handle.evt_rx.recv().unwrap() {
+                if (state.volume - 0.5).abs() < 1e-4 {
+                    break;
+                }
+            }
+        }
     }
 }

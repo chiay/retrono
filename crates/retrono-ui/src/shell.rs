@@ -1,11 +1,20 @@
 use crate::{
+    device_picker::render_device_picker,
     playbar::render_playbar,
     sidebar::render_sidebar,
+    signal_path::render_signal_path_popover,
     theme::{Palette, apply_kit_theme, is_dark},
 };
 use gpui_kit::{component::TitleBar, prelude::FluentBuilder, *};
-use retrono_core::{CoreCommand, CoreEvent, Route, SignalQuality, ThemeMode};
+use retrono_core::{CoreCommand, CoreEvent, DeviceInfo, PlaybackState, Route, ThemeMode};
 use retrono_server::CoreHandle;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActivePopover {
+    None,
+    SignalPath,
+    Devices,
+}
 
 pub struct ShellView {
     core: CoreHandle,
@@ -14,8 +23,10 @@ pub struct ShellView {
     forward_stack: Vec<Route>,
     sidebar_collapsed: bool,
     theme_mode: ThemeMode,
-    playing: bool,
-    signal_quality: SignalQuality,
+    playback: PlaybackState,
+    devices: Vec<DeviceInfo>,
+    popover: ActivePopover,
+    last_error: Option<String>,
     _event_task: Task<()>,
 }
 
@@ -30,10 +41,9 @@ impl ShellView {
                 let alive = this
                     .update(cx, |view, cx| {
                         match event {
-                            CoreEvent::PlaybackChanged { playing } => view.playing = playing,
-                            CoreEvent::SignalPathChanged(path) => {
-                                view.signal_quality = path.overall_quality();
-                            }
+                            CoreEvent::PlaybackUpdated(state) => view.playback = state,
+                            CoreEvent::DevicesUpdated(devices) => view.devices = devices,
+                            CoreEvent::Error(err) => view.last_error = Some(err),
                         }
                         cx.notify();
                     })
@@ -51,8 +61,10 @@ impl ShellView {
             forward_stack: Vec::new(),
             sidebar_collapsed: false,
             theme_mode,
-            playing: false,
-            signal_quality: SignalQuality::Lossless,
+            playback: PlaybackState::default(),
+            devices: Vec::new(),
+            popover: ActivePopover::None,
+            last_error: None,
             _event_task: event_task,
         }
     }
@@ -93,6 +105,22 @@ impl ShellView {
         cx.notify();
     }
 
+    fn prompt_open_files(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Open Audio Files".into()),
+        });
+        let cmd_tx = self.core.cmd_tx.clone();
+        cx.spawn(async move |_, _| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                let _ = cmd_tx.send(CoreCommand::OpenFiles(paths));
+            }
+        })
+        .detach();
+    }
+
     fn send_cmd(&self, cmd: CoreCommand) {
         let _ = self.core.cmd_tx.send(cmd);
     }
@@ -112,14 +140,64 @@ impl Render for ShellView {
         let view_fwd = view.clone();
         let view_collapse = view.clone();
         let view_theme = view.clone();
+        let view_open = view.clone();
+        let view_open_main = view.clone();
         let view_play = view.clone();
         let view_prev = view.clone();
-        let view_next = view;
+        let view_next = view.clone();
+        let view_sp = view.clone();
+        let view_dev = view.clone();
+        let view_sp_close = view.clone();
+        let view_dev_close = view.clone();
+        let view_dev_sel = view;
 
         let can_back = !self.back_stack.is_empty();
         let can_fwd = !self.forward_stack.is_empty();
 
+        let popover_el = match self.popover {
+            ActivePopover::None => None,
+            ActivePopover::SignalPath => Some(
+                div()
+                    .absolute()
+                    .right_4()
+                    .bottom(px(80.0))
+                    .child(render_signal_path_popover(
+                        &self.playback.signal_path,
+                        palette,
+                        move |_, cx| {
+                            let _ = view_sp_close.update(cx, |this, cx| {
+                                this.popover = ActivePopover::None;
+                                cx.notify();
+                            });
+                        },
+                    )),
+            ),
+            ActivePopover::Devices => Some(
+                div()
+                    .absolute()
+                    .right_4()
+                    .bottom(px(80.0))
+                    .child(render_device_picker(
+                        &self.devices,
+                        &self.playback.output_config,
+                        palette,
+                        move |cfg, _, cx| {
+                            let _ = view_dev_sel.update(cx, |this, _| {
+                                this.send_cmd(CoreCommand::SelectDevice(cfg));
+                            });
+                        },
+                        move |_, cx| {
+                            let _ = view_dev_close.update(cx, |this, cx| {
+                                this.popover = ActivePopover::None;
+                                cx.notify();
+                            });
+                        },
+                    )),
+            ),
+        };
+
         div()
+            .relative()
             .flex()
             .flex_col()
             .size_full()
@@ -179,11 +257,22 @@ impl Render for ShellView {
                                     .text_color(palette.text_secondary)
                                     .child("Search library..."),
                             )
-                            .child(topbar_btn("tb-theme", theme_label, true, palette, move |window, cx| {
-                                let _ = view_theme.update(cx, |this, cx| {
-                                    this.toggle_theme(window, cx);
-                                });
-                            })),
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(topbar_btn("tb-open", "Open Audio...", true, palette, move |_, cx| {
+                                        let _ = view_open.update(cx, |this, cx| {
+                                            this.prompt_open_files(cx);
+                                        });
+                                    }))
+                                    .child(topbar_btn("tb-theme", theme_label, true, palette, move |window, cx| {
+                                        let _ = view_theme.update(cx, |this, cx| {
+                                            this.toggle_theme(window, cx);
+                                        });
+                                    })),
+                            ),
                     ),
             )
             .child(
@@ -205,7 +294,7 @@ impl Render for ShellView {
                             .flex_col()
                             .flex_1()
                             .p_8()
-                            .gap_2()
+                            .gap_4()
                             .child(
                                 div()
                                     .text_2xl()
@@ -217,13 +306,40 @@ impl Render for ShellView {
                                 div()
                                     .text_sm()
                                     .text_color(palette.text_secondary)
-                                    .child("M0 shell ready — local-first, zero sign-in, bit-perfect audio arrives in M1."),
-                            ),
+                                    .child("M1 bit-perfect playback engine ready. Open local FLAC, WAV, AIFF, ALAC, MP3, AAC, Ogg, DSF, or DFF files."),
+                            )
+                            .child(
+                                div().flex().child(
+                                    div()
+                                        .id("main-open-btn")
+                                        .px_4()
+                                        .py_2()
+                                        .rounded_md()
+                                        .cursor_pointer()
+                                        .bg(palette.accent_primary)
+                                        .text_sm()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(0xFFFFFF))
+                                        .on_click(move |_, _, cx| {
+                                            let _ = view_open_main.update(cx, |this, cx| {
+                                                this.prompt_open_files(cx);
+                                            });
+                                        })
+                                        .child("Open Audio Files"),
+                                ),
+                            )
+                            .when_some(self.last_error.clone(), |el, err| {
+                                el.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(0xF04E58))
+                                        .child(format!("Audio error: {err}")),
+                                )
+                            }),
                     ),
             )
             .child(render_playbar(
-                self.playing,
-                self.signal_quality,
+                &self.playback,
                 palette,
                 move |_, cx| {
                     let _ = view_play.update(cx, |this, _| {
@@ -240,7 +356,29 @@ impl Render for ShellView {
                         this.send_cmd(CoreCommand::NextTrack);
                     });
                 },
+                move |_, cx| {
+                    let _ = view_sp.update(cx, |this, cx| {
+                        this.popover = if this.popover == ActivePopover::SignalPath {
+                            ActivePopover::None
+                        } else {
+                            ActivePopover::SignalPath
+                        };
+                        cx.notify();
+                    });
+                },
+                move |_, cx| {
+                    let _ = view_dev.update(cx, |this, cx| {
+                        this.popover = if this.popover == ActivePopover::Devices {
+                            ActivePopover::None
+                        } else {
+                            ActivePopover::Devices
+                        };
+                        this.send_cmd(CoreCommand::RefreshDevices);
+                        cx.notify();
+                    });
+                },
             ))
+            .children(popover_el)
     }
 }
 

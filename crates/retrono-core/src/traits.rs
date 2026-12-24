@@ -1,4 +1,4 @@
-use crate::audio::AudioFormat;
+use crate::audio::{AudioFormat, DeviceInfo, OutputConfig, SignalStage};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -13,14 +13,28 @@ pub enum CoreError {
 
 pub type CoreResult<T> = Result<T, CoreError>;
 
+/// Interleaved decoded audio chunk.
+/// Integer PCM stays `i32` (MSB-aligned in the container bit depth) to preserve bit-exact lossless output.
+#[derive(Debug, Clone)]
+pub enum DecodedChunk {
+    PcmI32(Vec<i32>),
+    DsdBytes(Vec<u8>),
+}
+
 pub trait AudioDecoder: Send {
     fn format(&self) -> AudioFormat;
-    fn read_frames(&mut self, out: &mut [f64]) -> CoreResult<usize>;
+    fn duration_secs(&self) -> f64;
+    fn next_chunk(&mut self) -> CoreResult<Option<DecodedChunk>>;
+    fn seek(&mut self, position_secs: f64) -> CoreResult<()>;
 }
 
 pub trait OutputBackend: Send {
-    fn name(&self) -> &str;
-    fn open(&mut self, format: AudioFormat) -> CoreResult<()>;
+    fn name(&self) -> &'static str;
+    fn list_devices(&self) -> CoreResult<Vec<DeviceInfo>>;
+    fn open(&mut self, format: AudioFormat, config: &OutputConfig) -> CoreResult<SignalStage>;
+    /// Write interleaved MSB-aligned `i32` samples (returns frames written). Must not allocate on hot path.
+    fn write_i32(&mut self, samples: &[i32], channels: usize) -> CoreResult<usize>;
+    fn drain(&mut self);
     fn close(&mut self);
 }
 

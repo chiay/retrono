@@ -8,7 +8,7 @@
 
 ```mermaid
 flowchart LR
-    M0["M0: Foundation & CI (Done)"] --> M1["M1: Bit-Perfect Audio\n& Signal Path"]
+    M0["M0: Foundation & CI (Done)"] --> M1["M1: Bit-Perfect Audio\n& Signal Path (Done)"]
     M1 --> M2["M2: Library Engine\n& Core UI"]
     M2 --> M3["M3: Analysis, Waveforms\n& Queue"]
     M3 --> M4["M4: Retrono DSP\n& OPRA"]
@@ -32,7 +32,7 @@ flowchart LR
 
 ---
 
-## M1: Bit-Perfect Playback & Signal Path
+## M1: Bit-Perfect Playback & Signal Path *(Completed)*
 **Goal:** Prove rock-solid, zero-dropout, bit-perfect audio playback and transparent Signal Path reporting on all 3 platforms.
 
 - **Scope & Deliverables:**
