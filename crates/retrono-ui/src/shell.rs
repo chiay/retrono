@@ -53,6 +53,7 @@ pub struct ShellView {
     search_results: SearchResults,
     scanning: bool,
     scanned_files: u64,
+    scan_total: u64,
     popover: ActivePopover,
     last_error: Option<String>,
     _event_task: Task<()>,
@@ -104,9 +105,11 @@ impl ShellView {
                             CoreEvent::ScanProgress {
                                 scanning,
                                 scanned_files,
+                                total_files,
                             } => {
                                 view.scanning = scanning;
                                 view.scanned_files = scanned_files;
+                                view.scan_total = total_files;
                             }
                             CoreEvent::Error(err) => view.last_error = Some(err),
                         }
@@ -137,6 +140,7 @@ impl ShellView {
             search_results: SearchResults::default(),
             scanning: false,
             scanned_files: 0,
+            scan_total: 0,
             popover: ActivePopover::None,
             last_error: None,
             _event_task: event_task,
@@ -388,6 +392,7 @@ impl ShellView {
                     &self.library.roots,
                     self.scanning,
                     self.scanned_files,
+                    self.scan_total,
                     palette,
                     move |_, cx| {
                         let _ = v_add.update(cx, |this, cx| this.prompt_add_folder(cx));
@@ -566,6 +571,14 @@ impl Render for ShellView {
                                     .items_center()
                                     .gap_1p5()
                                     .when(self.scanning, |el| {
+                                        let label = if self.scan_total > 0 {
+                                            format!(
+                                                "Scanning {} / {}",
+                                                self.scanned_files, self.scan_total
+                                            )
+                                        } else {
+                                            "Scanning...".into()
+                                        };
                                         el.child(
                                             div()
                                                 .px_2()
@@ -576,7 +589,7 @@ impl Render for ShellView {
                                                 .bg(palette.bg_surface)
                                                 .text_xs()
                                                 .text_color(palette.accent_primary)
-                                                .child(format!("Scanning {}", self.scanned_files)),
+                                                .child(label),
                                         )
                                     })
                                     .child(

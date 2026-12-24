@@ -102,23 +102,71 @@ impl CoreRuntime {
         let _ = std::thread::Builder::new()
             .name("retrono-scan".into())
             .spawn(move || {
-                let mut total = 0u64;
+                let mut base_done = 0u64;
+                let mut base_total = 0u64;
                 loop {
                     pending.store(false, Ordering::Release);
                     let _ = tx.send(CoreEvent::ScanProgress {
                         scanning: true,
-                        scanned_files: total,
+                        scanned_files: base_done,
+                        total_files: base_total,
                     });
+                    let last_emit = std::sync::Mutex::new(std::time::Instant::now());
+                    let last_snapshot = std::sync::Mutex::new(
+                        std::time::Instant::now() - Duration::from_secs(2),
+                    );
                     let roots = db.list_roots().unwrap_or_default();
                     for root in &roots {
-                        let res = retrono_library::scanner::scan_root(root, &db, &artwork, &|n| {
-                            let _ = tx.send(CoreEvent::ScanProgress {
-                                scanning: true,
-                                scanned_files: total + n,
-                            });
-                        });
+                        let total_cell = std::sync::atomic::AtomicU64::new(0);
+                        let res = retrono_library::scanner::scan_root(
+                            root,
+                            &db,
+                            &artwork,
+                            &|done, total| {
+                                total_cell.store(total, Ordering::Relaxed);
+                                let should_emit = done == 0
+                                    || done == total
+                                    || last_emit
+                                        .lock()
+                                        .map(|mut t| {
+                                            if t.elapsed() >= Duration::from_millis(80) {
+                                                *t = std::time::Instant::now();
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        })
+                                        .unwrap_or(true);
+                                if should_emit {
+                                    let _ = tx.send(CoreEvent::ScanProgress {
+                                        scanning: true,
+                                        scanned_files: base_done + done,
+                                        total_files: base_total + total,
+                                    });
+                                }
+                            },
+                            &|| {
+                                let should_snap = last_snapshot
+                                    .lock()
+                                    .map(|mut t| {
+                                        if t.elapsed() >= Duration::from_secs(1) {
+                                            *t = std::time::Instant::now();
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    })
+                                    .unwrap_or(false);
+                                if should_snap {
+                                    if let Ok(snap) = db.snapshot() {
+                                        let _ = tx.send(CoreEvent::LibraryUpdated(snap));
+                                    }
+                                }
+                            },
+                        );
+                        base_total += total_cell.load(Ordering::Relaxed);
                         match res {
-                            Ok(n) => total += n,
+                            Ok(n) => base_done += n,
                             Err(e) => {
                                 let _ = tx.send(CoreEvent::Error(e.to_string()));
                             }
@@ -138,7 +186,8 @@ impl CoreRuntime {
                 }
                 let _ = tx.send(CoreEvent::ScanProgress {
                     scanning: false,
-                    scanned_files: total,
+                    scanned_files: base_done,
+                    total_files: base_total,
                 });
                 if let Ok(snap) = db.snapshot() {
                     let _ = tx.send(CoreEvent::LibraryUpdated(snap));

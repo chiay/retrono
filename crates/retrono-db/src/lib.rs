@@ -14,15 +14,9 @@ use std::sync::{Arc, Mutex};
 use writer::{WriteOp, apply_op};
 
 #[derive(Clone)]
-enum Reader {
-    File(PathBuf),
-    Shared(Arc<Mutex<Connection>>),
-}
-
-#[derive(Clone)]
 pub struct SqliteStore {
     writer_tx: flume::Sender<WriteOp>,
-    reader: Reader,
+    reader: Arc<Mutex<Connection>>,
 }
 
 impl Default for SqliteStore {
@@ -43,6 +37,9 @@ impl SqliteStore {
         configure_connection(&writer_conn)?;
         migrate(&writer_conn)?;
 
+        let reader_conn = Connection::open(&path).map_err(db_err)?;
+        configure_connection(&reader_conn)?;
+
         let (writer_tx, writer_rx) = flume::unbounded::<WriteOp>();
         std::thread::Builder::new()
             .name("retrono-db-writer".into())
@@ -55,7 +52,7 @@ impl SqliteStore {
 
         Ok(Self {
             writer_tx,
-            reader: Reader::File(path),
+            reader: Arc::new(Mutex::new(reader_conn)),
         })
     }
 
@@ -80,22 +77,13 @@ impl SqliteStore {
 
         Ok(Self {
             writer_tx,
-            reader: Reader::Shared(shared),
+            reader: shared,
         })
     }
 
     fn with_reader<T>(&self, f: impl FnOnce(&Connection) -> CoreResult<T>) -> CoreResult<T> {
-        match &self.reader {
-            Reader::File(path) => {
-                let conn = Connection::open(path).map_err(db_err)?;
-                configure_connection(&conn)?;
-                f(&conn)
-            }
-            Reader::Shared(shared) => {
-                let guard = shared.lock().unwrap();
-                f(&guard)
-            }
-        }
+        let guard = self.reader.lock().unwrap();
+        f(&guard)
     }
 
     pub fn vec_version(&self) -> CoreResult<String> {

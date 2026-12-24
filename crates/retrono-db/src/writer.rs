@@ -1,7 +1,7 @@
 use crate::schema::{db_err, format_rgb, normalize_key, version_folder_key};
 use retrono_core::{CoreError, CoreResult, ScannedFile, StorageRoot};
 use rusqlite::{Connection, OptionalExtension, params};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -20,6 +20,16 @@ pub enum WriteOp {
         version_id: i64,
         ack: flume::Sender<CoreResult<()>>,
     },
+}
+
+#[derive(Default)]
+struct BatchCaches {
+    people: HashMap<String, i64>,
+    albums: HashMap<(String, String), i64>,
+    albums_meta_updated: HashSet<i64>,
+    versions: HashMap<(i64, String), i64>,
+    genres: HashMap<String, i64>,
+    album_genres: HashSet<(i64, i64)>,
 }
 
 fn now_secs() -> i64 {
@@ -97,18 +107,20 @@ fn upsert_batch(conn: &mut Connection, batch: &[ScannedFile]) -> CoreResult<()> 
     }
     let tx = conn.transaction().map_err(db_err)?;
     let ts = now_secs();
+    let mut caches = BatchCaches::default();
 
     for item in batch {
-        let artist_id = upsert_person(&tx, &item.artist)?;
+        let artist_id = upsert_person(&tx, &mut caches, &item.artist)?;
         let album_artist_name = if item.album_artist.trim().is_empty() {
             item.artist.as_str()
         } else {
             item.album_artist.as_str()
         };
-        let album_artist_id = upsert_person(&tx, album_artist_name)?;
+        let album_artist_id = upsert_person(&tx, &mut caches, album_artist_name)?;
 
         let album_id = upsert_album(
             &tx,
+            &mut caches,
             &item.album,
             album_artist_id,
             album_artist_name,
@@ -121,26 +133,26 @@ fn upsert_batch(conn: &mut Connection, batch: &[ScannedFile]) -> CoreResult<()> 
         )?;
 
         let (folder_key, folder_label) = version_folder_key(&item.dir_path);
-        let version_id = upsert_version(&tx, album_id, &folder_key, &folder_label, &item.format_badge)?;
+        let version_id = upsert_version(
+            &tx,
+            &mut caches,
+            album_id,
+            &folder_key,
+            &folder_label,
+            &item.format_badge,
+        )?;
 
         if let Some(ref g) = item.genre {
             let trimmed = g.trim();
             if !trimmed.is_empty() {
-                tx.execute(
-                    "INSERT INTO genres (name) VALUES (?1) ON CONFLICT(name) DO NOTHING",
-                    params![trimmed],
-                )
-                .map_err(db_err)?;
-                if let Ok(genre_id) = tx.query_row(
-                    "SELECT id FROM genres WHERE name = ?1",
-                    params![trimmed],
-                    |r| r.get::<_, i64>(0),
-                ) {
-                    tx.execute(
+                let genre_id = upsert_genre(&tx, &mut caches, trimmed)?;
+                if caches.album_genres.insert((album_id, genre_id)) {
+                    tx.prepare_cached(
                         "INSERT INTO entity_genres (entity_type, entity_id, genre_id)
                          VALUES ('album', ?1, ?2) ON CONFLICT DO NOTHING",
-                        params![album_id, genre_id],
                     )
+                    .map_err(db_err)?
+                    .execute(params![album_id, genre_id])
                     .map_err(db_err)?;
                 }
             }
@@ -148,79 +160,78 @@ fn upsert_batch(conn: &mut Connection, batch: &[ScannedFile]) -> CoreResult<()> 
 
         let path_str = item.path.to_string_lossy().to_string();
         let dir_str = item.dir_path.to_string_lossy().to_string();
-        tx.execute(
-            "INSERT INTO files (root_id, path, dir_path, mtime_secs, size_bytes, codec, sample_rate, bit_depth, channels, format_badge, duration_secs, artwork_hash)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
-             ON CONFLICT(path) DO UPDATE SET
-               root_id = excluded.root_id,
-               dir_path = excluded.dir_path,
-               mtime_secs = excluded.mtime_secs,
-               size_bytes = excluded.size_bytes,
-               codec = excluded.codec,
-               sample_rate = excluded.sample_rate,
-               bit_depth = excluded.bit_depth,
-               channels = excluded.channels,
-               format_badge = excluded.format_badge,
-               duration_secs = excluded.duration_secs,
-               artwork_hash = COALESCE(excluded.artwork_hash, files.artwork_hash)",
-            params![
-                item.root_id,
-                path_str,
-                dir_str,
-                item.mtime_secs,
-                item.size_bytes as i64,
-                item.codec,
-                item.sample_rate as i64,
-                item.bit_depth as i64,
-                item.channels as i64,
-                item.format_badge,
-                item.duration_secs,
-                item.artwork_hash,
-            ],
-        )
-        .map_err(db_err)?;
-
         let file_id: i64 = tx
-            .query_row("SELECT id FROM files WHERE path = ?1", params![path_str], |r| {
-                r.get(0)
-            })
+            .prepare_cached(
+                "INSERT INTO files (root_id, path, dir_path, mtime_secs, size_bytes, codec, sample_rate, bit_depth, channels, format_badge, duration_secs, artwork_hash)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                 ON CONFLICT(path) DO UPDATE SET
+                   root_id = excluded.root_id,
+                   dir_path = excluded.dir_path,
+                   mtime_secs = excluded.mtime_secs,
+                   size_bytes = excluded.size_bytes,
+                   codec = excluded.codec,
+                   sample_rate = excluded.sample_rate,
+                   bit_depth = excluded.bit_depth,
+                   channels = excluded.channels,
+                   format_badge = excluded.format_badge,
+                   duration_secs = excluded.duration_secs,
+                   artwork_hash = COALESCE(excluded.artwork_hash, files.artwork_hash)
+                 RETURNING id",
+            )
+            .map_err(db_err)?
+            .query_row(
+                params![
+                    item.root_id,
+                    path_str,
+                    dir_str,
+                    item.mtime_secs,
+                    item.size_bytes as i64,
+                    item.codec,
+                    item.sample_rate as i64,
+                    item.bit_depth as i64,
+                    item.channels as i64,
+                    item.format_badge,
+                    item.duration_secs,
+                    item.artwork_hash,
+                ],
+                |r| r.get(0),
+            )
             .map_err(db_err)?;
 
-        tx.execute(
-            "INSERT INTO tracks (file_id, album_id, version_id, artist_id, title, artist_name, disc_no, track_no, genre, duration_secs, format_badge)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-             ON CONFLICT(file_id) DO UPDATE SET
-               album_id = excluded.album_id,
-               version_id = excluded.version_id,
-               artist_id = excluded.artist_id,
-               title = excluded.title,
-               artist_name = excluded.artist_name,
-               disc_no = excluded.disc_no,
-               track_no = excluded.track_no,
-               genre = excluded.genre,
-               duration_secs = excluded.duration_secs,
-               format_badge = excluded.format_badge",
-            params![
-                file_id,
-                album_id,
-                version_id,
-                artist_id,
-                item.title,
-                item.artist,
-                item.disc_no as i64,
-                item.track_no as i64,
-                item.genre,
-                item.duration_secs,
-                item.format_badge,
-            ],
-        )
-        .map_err(db_err)?;
-
-        let mut stmt = tx
-            .prepare_cached("SELECT id FROM tracks WHERE file_id = ?1")
-            .map_err(db_err)?;
-        let track_id: i64 = stmt
-            .query_row(params![file_id], |r| r.get(0))
+        let track_id: i64 = tx
+            .prepare_cached(
+                "INSERT INTO tracks (file_id, album_id, version_id, artist_id, title, artist_name, disc_no, track_no, genre, duration_secs, format_badge)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                 ON CONFLICT(file_id) DO UPDATE SET
+                   album_id = excluded.album_id,
+                   version_id = excluded.version_id,
+                   artist_id = excluded.artist_id,
+                   title = excluded.title,
+                   artist_name = excluded.artist_name,
+                   disc_no = excluded.disc_no,
+                   track_no = excluded.track_no,
+                   genre = excluded.genre,
+                   duration_secs = excluded.duration_secs,
+                   format_badge = excluded.format_badge
+                 RETURNING id",
+            )
+            .map_err(db_err)?
+            .query_row(
+                params![
+                    file_id,
+                    album_id,
+                    version_id,
+                    artist_id,
+                    item.title,
+                    item.artist,
+                    item.disc_no as i64,
+                    item.track_no as i64,
+                    item.genre,
+                    item.duration_secs,
+                    item.format_badge,
+                ],
+                |r| r.get(0),
+            )
             .map_err(db_err)?;
 
         upsert_fts_track(
@@ -234,36 +245,57 @@ fn upsert_batch(conn: &mut Connection, batch: &[ScannedFile]) -> CoreResult<()> 
     tx.commit().map_err(db_err)
 }
 
-fn upsert_person(tx: &Connection, name: &str) -> CoreResult<i64> {
+fn upsert_person(tx: &Connection, caches: &mut BatchCaches, name: &str) -> CoreResult<i64> {
     let display = if name.trim().is_empty() {
         "Unknown Artist"
     } else {
         name.trim()
     };
     let norm = normalize_key(display);
+    if let Some(&id) = caches.people.get(&norm) {
+        return Ok(id);
+    }
     if let Some(id) = tx
-        .query_row(
-            "SELECT id FROM people WHERE norm_name = ?1",
-            params![norm],
-            |r| r.get::<_, i64>(0),
-        )
+        .prepare_cached("SELECT id FROM people WHERE norm_name = ?1")
+        .map_err(db_err)?
+        .query_row(params![norm], |r| r.get::<_, i64>(0))
         .optional()
         .map_err(db_err)?
     {
+        caches.people.insert(norm, id);
         return Ok(id);
     }
-    let mut stmt = tx
-        .prepare_cached("INSERT INTO people (name, norm_name) VALUES (?1, ?2)")
+    tx.prepare_cached("INSERT INTO people (name, norm_name) VALUES (?1, ?2)")
+        .map_err(db_err)?
+        .execute(params![display, norm])
         .map_err(db_err)?;
-    stmt.execute(params![display, norm]).map_err(db_err)?;
     let id = tx.last_insert_rowid();
     upsert_fts_artist(tx, id, display)?;
+    caches.people.insert(norm, id);
+    Ok(id)
+}
+
+fn upsert_genre(tx: &Connection, caches: &mut BatchCaches, name: &str) -> CoreResult<i64> {
+    if let Some(&id) = caches.genres.get(name) {
+        return Ok(id);
+    }
+    tx.prepare_cached("INSERT INTO genres (name) VALUES (?1) ON CONFLICT(name) DO NOTHING")
+        .map_err(db_err)?
+        .execute(params![name])
+        .map_err(db_err)?;
+    let id: i64 = tx
+        .prepare_cached("SELECT id FROM genres WHERE name = ?1")
+        .map_err(db_err)?
+        .query_row(params![name], |r| r.get(0))
+        .map_err(db_err)?;
+    caches.genres.insert(name.to_string(), id);
     Ok(id)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn upsert_album(
     tx: &Connection,
+    caches: &mut BatchCaches,
     title: &str,
     artist_id: i64,
     artist_name: &str,
@@ -281,21 +313,16 @@ fn upsert_album(
     };
     let norm_title = normalize_key(display_title);
     let norm_artist = normalize_key(artist_name);
-    let sm = artwork_sm.map(|p| p.to_string_lossy().to_string());
-    let lg = artwork_lg.map(|p| p.to_string_lossy().to_string());
-    let rgb = dominant_rgb.map(format_rgb);
+    let key = (norm_title, norm_artist);
 
-    if let Some(id) = tx
-        .query_row(
-            "SELECT id FROM albums WHERE norm_title = ?1 AND norm_artist = ?2",
-            params![norm_title, norm_artist],
-            |r| r.get::<_, i64>(0),
-        )
-        .optional()
-        .map_err(db_err)?
-    {
-        if sm.is_some() || year.is_some() || genre.is_some() {
-            tx.execute(
+    if let Some(&id) = caches.albums.get(&key) {
+        if (artwork_sm.is_some() || year.is_some() || genre.is_some())
+            && caches.albums_meta_updated.insert(id)
+        {
+            let sm = artwork_sm.map(|p| p.to_string_lossy().to_string());
+            let lg = artwork_lg.map(|p| p.to_string_lossy().to_string());
+            let rgb = dominant_rgb.map(format_rgb);
+            tx.prepare_cached(
                 "UPDATE albums SET
                    year = COALESCE(year, ?1),
                    genre = COALESCE(genre, ?2),
@@ -303,25 +330,56 @@ fn upsert_album(
                    artwork_large_path = COALESCE(artwork_large_path, ?4),
                    dominant_rgb = COALESCE(dominant_rgb, ?5)
                  WHERE id = ?6",
-                params![year, genre, sm, lg, rgb, id],
             )
+            .map_err(db_err)?
+            .execute(params![year, genre, sm, lg, rgb, id])
             .map_err(db_err)?;
         }
         return Ok(id);
     }
 
-    let mut stmt = tx
-        .prepare_cached(
-            "INSERT INTO albums (title, norm_title, artist_id, artist_name, norm_artist, year, genre, artwork_path, artwork_large_path, dominant_rgb, added_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-        )
-        .map_err(db_err)?;
-    stmt.execute(params![
+    let sm = artwork_sm.map(|p| p.to_string_lossy().to_string());
+    let lg = artwork_lg.map(|p| p.to_string_lossy().to_string());
+    let rgb = dominant_rgb.map(format_rgb);
+
+    if let Some(id) = tx
+        .prepare_cached("SELECT id FROM albums WHERE norm_title = ?1 AND norm_artist = ?2")
+        .map_err(db_err)?
+        .query_row(params![key.0, key.1], |r| r.get::<_, i64>(0))
+        .optional()
+        .map_err(db_err)?
+    {
+        if (sm.is_some() || year.is_some() || genre.is_some())
+            && caches.albums_meta_updated.insert(id)
+        {
+            tx.prepare_cached(
+                "UPDATE albums SET
+                   year = COALESCE(year, ?1),
+                   genre = COALESCE(genre, ?2),
+                   artwork_path = COALESCE(artwork_path, ?3),
+                   artwork_large_path = COALESCE(artwork_large_path, ?4),
+                   dominant_rgb = COALESCE(dominant_rgb, ?5)
+                 WHERE id = ?6",
+            )
+            .map_err(db_err)?
+            .execute(params![year, genre, sm, lg, rgb, id])
+            .map_err(db_err)?;
+        }
+        caches.albums.insert(key, id);
+        return Ok(id);
+    }
+
+    tx.prepare_cached(
+        "INSERT INTO albums (title, norm_title, artist_id, artist_name, norm_artist, year, genre, artwork_path, artwork_large_path, dominant_rgb, added_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+    )
+    .map_err(db_err)?
+    .execute(params![
         display_title,
-        norm_title,
+        key.0,
         artist_id,
         artist_name,
-        norm_artist,
+        key.1,
         year,
         genre,
         sm,
@@ -332,41 +390,58 @@ fn upsert_album(
     .map_err(db_err)?;
     let id = tx.last_insert_rowid();
     upsert_fts_album(tx, id, display_title, artist_name)?;
+    caches.albums.insert(key, id);
+    if sm.is_some() {
+        caches.albums_meta_updated.insert(id);
+    }
     Ok(id)
 }
 
 fn upsert_version(
     tx: &Connection,
+    caches: &mut BatchCaches,
     album_id: i64,
     folder_key: &str,
     label: &str,
     format_badge: &str,
 ) -> CoreResult<i64> {
+    let key = (album_id, folder_key.to_string());
+    if let Some(&id) = caches.versions.get(&key) {
+        return Ok(id);
+    }
     if let Some(id) = tx
-        .query_row(
+        .prepare_cached(
             "SELECT id FROM album_versions WHERE album_id = ?1 AND folder_key = ?2",
-            params![album_id, folder_key],
-            |r| r.get::<_, i64>(0),
         )
+        .map_err(db_err)?
+        .query_row(params![album_id, key.1], |r| r.get::<_, i64>(0))
         .optional()
         .map_err(db_err)?
     {
+        caches.versions.insert(key, id);
         return Ok(id);
     }
     let has_primary: i64 = tx
-        .query_row(
-            "SELECT COUNT(*) FROM album_versions WHERE album_id = ?1 AND is_primary = 1",
-            params![album_id],
-            |r| r.get(0),
-        )
+        .prepare_cached("SELECT COUNT(*) FROM album_versions WHERE album_id = ?1 AND is_primary = 1")
+        .map_err(db_err)?
+        .query_row(params![album_id], |r| r.get(0))
         .map_err(db_err)?;
-    tx.execute(
+    tx.prepare_cached(
         "INSERT INTO album_versions (album_id, folder_key, label, format_badge, is_primary)
          VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![album_id, folder_key, label, format_badge, i64::from(has_primary == 0)],
     )
+    .map_err(db_err)?
+    .execute(params![
+        album_id,
+        key.1,
+        label,
+        format_badge,
+        i64::from(has_primary == 0)
+    ])
     .map_err(db_err)?;
-    Ok(tx.last_insert_rowid())
+    let id = tx.last_insert_rowid();
+    caches.versions.insert(key, id);
+    Ok(id)
 }
 
 fn upsert_fts_track(tx: &Connection, id: i64, title: &str, subtitle: &str) -> CoreResult<()> {

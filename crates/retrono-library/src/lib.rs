@@ -51,9 +51,13 @@ impl LibraryManager {
         let roots = self.db.list_roots()?;
         let mut total = 0u64;
         for root in &roots {
-            total += scanner::scan_root(root, &self.db, &self.artwork, &|n| {
-                on_progress(total + n);
-            })?;
+            total += scanner::scan_root(
+                root,
+                &self.db,
+                &self.artwork,
+                &|n, _| on_progress(total + n),
+                &|| {},
+            )?;
         }
         Ok(total)
     }

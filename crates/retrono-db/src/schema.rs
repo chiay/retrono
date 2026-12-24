@@ -26,6 +26,8 @@ pub fn configure_connection(conn: &Connection) -> CoreResult<()> {
          PRAGMA synchronous = NORMAL;
          PRAGMA foreign_keys = ON;
          PRAGMA mmap_size = 268435456;
+         PRAGMA cache_size = -64000;
+         PRAGMA temp_store = MEMORY;
          PRAGMA busy_timeout = 5000;",
     )
     .map_err(db_err)

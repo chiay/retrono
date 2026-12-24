@@ -55,6 +55,7 @@ pub enum CoreEvent {
     ScanProgress {
         scanning: bool,
         scanned_files: u64,
+        total_files: u64,
     },
     Error(String),
 }

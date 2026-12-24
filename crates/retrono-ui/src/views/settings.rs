@@ -6,6 +6,7 @@ pub fn render_settings(
     roots: &[StorageRoot],
     scanning: bool,
     scanned_files: u64,
+    scan_total: u64,
     palette: Palette,
     on_add_folder: impl Fn(&mut Window, &mut App) + 'static,
     on_remove_folder: impl Fn(i64, &mut Window, &mut App) + Clone + 'static,
@@ -132,7 +133,11 @@ pub fn render_settings(
                         .on_click(move |_, w, cx| on_rescan(w, cx))
                         .child(icon(IconName::Radio, 14.0, palette.text_primary))
                         .child(if scanning {
-                            format!("Scanning ({scanned_files})...")
+                            if scan_total > 0 {
+                                format!("Scanning ({scanned_files}/{scan_total})...")
+                            } else {
+                                "Scanning...".into()
+                            }
                         } else {
                             "Rescan Library".into()
                         }),

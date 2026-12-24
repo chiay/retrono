@@ -2,7 +2,7 @@ use image::{GenericImageView, imageops::FilterType};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone)]
 pub struct CachedArtwork {
@@ -14,7 +14,8 @@ pub struct CachedArtwork {
 
 pub struct ArtworkCache {
     dir: PathBuf,
-    colors: Mutex<HashMap<String, [u8; 3]>>,
+    cache: Mutex<HashMap<String, CachedArtwork>>,
+    in_flight: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
 const SIDECAR_NAMES: &[&str] = &[
@@ -38,46 +39,67 @@ impl ArtworkCache {
         let _ = std::fs::create_dir_all(&dir);
         Self {
             dir,
-            colors: Mutex::new(HashMap::new()),
+            cache: Mutex::new(HashMap::new()),
+            in_flight: Mutex::new(HashMap::new()),
         }
     }
 
     pub fn from_bytes(&self, bytes: &[u8]) -> Option<CachedArtwork> {
         let hash = sha256_hex(bytes);
+        if let Some(cached) = self.cache.lock().unwrap().get(&hash).cloned() {
+            return Some(cached);
+        }
+
+        // Coordinate identical concurrent hashes so we decode/encode once and avoid write races.
+        let lock = self
+            .in_flight
+            .lock()
+            .unwrap()
+            .entry(hash.clone())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone();
+        let _guard = lock.lock().unwrap();
+
+        if let Some(cached) = self.cache.lock().unwrap().get(&hash).cloned() {
+            return Some(cached);
+        }
+
         let path_sm = self.dir.join(format!("{hash}_256.webp"));
         let path_lg = self.dir.join(format!("{hash}_512.webp"));
 
         if path_sm.exists() && path_lg.exists() {
-            let rgb = self
-                .colors
-                .lock()
-                .unwrap()
-                .get(&hash)
-                .copied()
-                .unwrap_or_else(|| dominant_from_file(&path_sm).unwrap_or([38, 42, 52]));
-            return Some(CachedArtwork {
-                hash,
+            let rgb = dominant_from_file(&path_sm).unwrap_or([38, 42, 52]);
+            let art = CachedArtwork {
+                hash: hash.clone(),
                 path_sm,
                 path_lg,
                 dominant_rgb: rgb,
-            });
+            };
+            self.cache.lock().unwrap().insert(hash, art.clone());
+            return Some(art);
         }
 
         let img = image::load_from_memory(bytes).ok()?;
-        let rgb = compute_dominant_rgb(&img);
-
-        let sm = img.resize_to_fill(256, 256, FilterType::Triangle);
         let lg = img.resize_to_fill(512, 512, FilterType::Triangle);
-        let _ = sm.save(&path_sm);
-        let _ = lg.save(&path_lg);
+        let sm = lg.resize_to_fill(256, 256, FilterType::Triangle);
+        let rgb = compute_dominant_rgb(&sm);
 
-        self.colors.lock().unwrap().insert(hash.clone(), rgb);
-        Some(CachedArtwork {
-            hash,
+        save_atomic(&sm, &self.dir.join(format!("{hash}_256.tmp.webp")), &path_sm);
+        save_atomic(&lg, &self.dir.join(format!("{hash}_512.tmp.webp")), &path_lg);
+
+        let art = CachedArtwork {
+            hash: hash.clone(),
             path_sm,
             path_lg,
             dominant_rgb: rgb,
-        })
+        };
+        self.cache.lock().unwrap().insert(hash.clone(), art.clone());
+        drop(_guard);
+        let mut inflight = self.in_flight.lock().unwrap();
+        if inflight.get(&hash).is_some_and(|l| Arc::strong_count(l) == 1) {
+            inflight.remove(&hash);
+        }
+        Some(art)
     }
 
     pub fn find_sidecar(&self, dir: &Path) -> Option<CachedArtwork> {
@@ -92,6 +114,18 @@ impl ArtworkCache {
             }
         }
         None
+    }
+}
+
+fn save_atomic(img: &image::DynamicImage, tmp: &Path, dest: &Path) {
+    if img.save(tmp).is_ok() {
+        if std::fs::rename(tmp, dest).is_err() {
+            let _ = std::fs::remove_file(dest);
+            if std::fs::rename(tmp, dest).is_err() {
+                let _ = std::fs::remove_file(tmp);
+                let _ = img.save(dest);
+            }
+        }
     }
 }
 

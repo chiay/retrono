@@ -108,3 +108,38 @@ fn live_watcher_detects_added_and_deleted_files() {
     let _ = fs::remove_dir_all(&root);
     let _ = fs::remove_dir_all(&art);
 }
+
+#[test]
+fn scan_root_emits_incremental_progress_with_totals() {
+    let root = temp_dir("prog");
+    let art = temp_dir("prog_art");
+    let music = root.join("music");
+    for i in 0..20 {
+        write_wav(&music.join(format!("Album/{i:02} Track.wav")), 44_100, 256);
+    }
+    let db = SqliteStore::open(root.join("prog.db")).unwrap();
+    let storage_root = db.add_root(music).unwrap();
+    let cache = retrono_library::artwork::ArtworkCache::new(&art);
+
+    let events = std::sync::Mutex::new(Vec::<(u64, u64)>::new());
+    let written = retrono_library::scanner::scan_root(
+        &storage_root,
+        &db,
+        &cache,
+        &|done, total| {
+            events.lock().unwrap().push((done, total));
+        },
+        &|| {},
+    )
+    .unwrap();
+    assert_eq!(written, 20);
+
+    let log = events.into_inner().unwrap();
+    assert!(log.iter().any(|&(d, t)| d == 0 && t == 20));
+    assert!(log.iter().any(|&(d, t)| d == 20 && t == 20));
+    assert!(log.len() >= 3, "expected incremental progress, got {log:?}");
+
+    drop(db);
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&art);
+}

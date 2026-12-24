@@ -1,4 +1,5 @@
-use crate::artwork::ArtworkCache;
+use crate::artwork::{ArtworkCache, CachedArtwork};
+use lofty::config::ParseOptions;
 use lofty::file::{AudioFile, TaggedFileExt};
 use lofty::probe::Probe;
 use lofty::tag::{Accessor, ItemKey};
@@ -7,10 +8,12 @@ use retrono_core::{CoreResult, ScannedFile, StorageRoot};
 use retrono_db::{SqliteStore, schema::version_folder_key};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 use walkdir::WalkDir;
 
 const BATCH_SIZE: usize = 500;
+const PROGRESS_INTERVAL: u64 = 16;
 
 pub fn is_audio_file(path: &Path) -> bool {
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
@@ -18,7 +21,22 @@ pub fn is_audio_file(path: &Path) -> bool {
     };
     matches!(
         ext.to_ascii_lowercase().as_str(),
-        "flac" | "alac" | "m4a" | "wav" | "aiff" | "aif" | "mp3" | "ogg" | "opus" | "aac" | "dsf" | "dff"
+        "flac"
+            | "alac"
+            | "m4a"
+            | "mp4"
+            | "wav"
+            | "aiff"
+            | "aif"
+            | "aifc"
+            | "caf"
+            | "mp3"
+            | "ogg"
+            | "oga"
+            | "opus"
+            | "aac"
+            | "dsf"
+            | "dff"
     )
 }
 
@@ -26,11 +44,13 @@ pub fn scan_root(
     root: &StorageRoot,
     db: &SqliteStore,
     artwork: &ArtworkCache,
-    on_progress: &(impl Fn(u64) + Sync),
+    on_progress: &(impl Fn(u64, u64) + Sync),
+    on_batch: &(impl Fn() + Sync),
 ) -> CoreResult<u64> {
     let existing = db.existing_file_mtimes(root.id)?;
     let mut keep_paths = HashSet::new();
-    let mut to_parse = Vec::new();
+    let mut by_dir: HashMap<PathBuf, Vec<(PathBuf, i64, u64)>> = HashMap::new();
+    let mut total = 0u64;
 
     for entry in WalkDir::new(&root.path).follow_links(true).into_iter().flatten() {
         let path = entry.path();
@@ -52,38 +72,93 @@ pub fn scan_root(
         if existing.get(&path_str) == Some(&(mtime, size)) {
             continue;
         }
-        to_parse.push((path.to_path_buf(), mtime, size));
+        let dir = path.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
+        by_dir
+            .entry(dir)
+            .or_default()
+            .push((path.to_path_buf(), mtime, size));
+        total += 1;
     }
 
-    let sidecar_cache: HashMap<PathBuf, Option<crate::artwork::CachedArtwork>> = to_parse
-        .iter()
-        .filter_map(|(p, _, _)| p.parent().map(Path::to_path_buf))
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .map(|dir| {
-            let art = artwork.find_sidecar(&dir);
-            (dir, art)
-        })
-        .collect();
+    if total == 0 {
+        let _ = db.prune_missing(root.id, keep_paths)?;
+        on_progress(0, 0);
+        return Ok(0);
+    }
 
-    let total = to_parse.len() as u64;
-    let parsed: Vec<ScannedFile> = to_parse
-        .par_iter()
-        .filter_map(|(path, mtime, size)| {
-            let sidecar = path.parent().and_then(|d| sidecar_cache.get(d)).and_then(|o| o.as_ref());
-            parse_audio_file(root.id, path, *mtime, *size, artwork, sidecar)
-        })
-        .collect();
+    on_progress(0, total);
 
+    let dir_groups: Vec<(PathBuf, Vec<(PathBuf, i64, u64)>)> = by_dir.into_iter().collect();
+    let (tx, rx) = flume::bounded::<ScannedFile>(2048);
+    let done = AtomicU64::new(0);
     let mut written = 0u64;
-    for chunk in parsed.chunks(BATCH_SIZE) {
-        db.upsert_batch(chunk.to_vec())?;
-        written += chunk.len() as u64;
-        on_progress(written);
+    let mut write_err: Option<retrono_core::CoreError> = None;
+
+    std::thread::scope(|s| {
+        let tx_prod = tx.clone();
+        let done_ref = &done;
+        s.spawn(move || {
+            dir_groups.par_iter().for_each(|(dir, files)| {
+                let mut dir_art = artwork.find_sidecar(dir);
+                for (path, mtime, size) in files {
+                    let read_cover = dir_art.is_none();
+                    let (scanned, found_art) = parse_audio_file_with_art(
+                        root.id,
+                        path,
+                        *mtime,
+                        *size,
+                        artwork,
+                        dir_art.as_ref(),
+                        read_cover,
+                    );
+                    if dir_art.is_none() {
+                        dir_art = found_art;
+                    }
+                    if let Some(item) = scanned {
+                        let _ = tx_prod.send(item);
+                    }
+                    let n = done_ref.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n % PROGRESS_INTERVAL == 0 || n == total {
+                        on_progress(n, total);
+                    }
+                }
+            });
+            drop(tx_prod);
+        });
+        drop(tx);
+
+        let mut batch = Vec::with_capacity(BATCH_SIZE);
+        while let Ok(item) = rx.recv() {
+            batch.push(item);
+            if batch.len() >= BATCH_SIZE {
+                let chunk = std::mem::replace(&mut batch, Vec::with_capacity(BATCH_SIZE));
+                let len = chunk.len() as u64;
+                if let Err(e) = db.upsert_batch(chunk) {
+                    write_err = Some(e);
+                    break;
+                }
+                written += len;
+                on_batch();
+            }
+        }
+        if write_err.is_none() && !batch.is_empty() {
+            let len = batch.len() as u64;
+            match db.upsert_batch(batch) {
+                Ok(()) => {
+                    written += len;
+                    on_batch();
+                }
+                Err(e) => write_err = Some(e),
+            }
+        }
+    });
+
+    if let Some(err) = write_err {
+        return Err(err);
     }
 
     let _ = db.prune_missing(root.id, keep_paths)?;
-    on_progress(total);
+    on_progress(total, total);
     Ok(written)
 }
 
@@ -103,7 +178,17 @@ pub fn scan_single_file(
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
     let sidecar = path.parent().and_then(|d| artwork.find_sidecar(d));
-    parse_audio_file(root_id, path, mtime, meta.len(), artwork, sidecar.as_ref())
+    let read_cover = sidecar.is_none();
+    parse_audio_file_with_art(
+        root_id,
+        path,
+        mtime,
+        meta.len(),
+        artwork,
+        sidecar.as_ref(),
+        read_cover,
+    )
+    .0
 }
 
 fn format_badge(codec: &str, bit_depth: u8, sample_rate: u32) -> String {
@@ -132,11 +217,11 @@ fn codec_label(path: &Path) -> &'static str {
         .as_str()
     {
         "flac" => "FLAC",
-        "alac" | "m4a" => "ALAC",
+        "alac" | "m4a" | "mp4" => "ALAC",
         "wav" => "WAV",
-        "aiff" | "aif" => "AIFF",
+        "aiff" | "aif" | "aifc" | "caf" => "AIFF",
         "mp3" => "MP3",
-        "ogg" => "OGG",
+        "ogg" | "oga" => "OGG",
         "opus" => "OPUS",
         "aac" => "AAC",
         "dsf" | "dff" => "DSD",
@@ -144,14 +229,15 @@ fn codec_label(path: &Path) -> &'static str {
     }
 }
 
-fn parse_audio_file(
+fn parse_audio_file_with_art(
     root_id: i64,
     path: &Path,
     mtime_secs: i64,
     size_bytes: u64,
     artwork: &ArtworkCache,
-    sidecar: Option<&crate::artwork::CachedArtwork>,
-) -> Option<ScannedFile> {
+    dir_art: Option<&CachedArtwork>,
+    read_cover_art: bool,
+) -> (Option<ScannedFile>, Option<CachedArtwork>) {
     let dir_path = path.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
     let file_stem = path
         .file_stem()
@@ -162,7 +248,8 @@ fn parse_audio_file(
     let inferred_disc = infer_disc_from_dir(&dir_path);
     let codec = codec_label(path).to_string();
 
-    if let Ok(tagged) = Probe::open(path).and_then(|p| p.read()) {
+    let opts = ParseOptions::new().read_cover_art(read_cover_art);
+    if let Ok(tagged) = Probe::open(path).and_then(|p| p.options(opts).read()) {
         let props = tagged.properties();
         let duration_secs = props.duration().as_secs_f64();
         let sample_rate = props.sample_rate().unwrap_or(44_100);
@@ -193,13 +280,16 @@ fn parse_audio_file(
         let disc_no = tag.and_then(|t| t.disk()).or(inferred_disc).unwrap_or(1);
         let track_no = tag.and_then(|t| t.track()).unwrap_or(0);
 
-        let embedded_art = tag
-            .and_then(|t| t.pictures().first())
-            .and_then(|pic| artwork.from_bytes(pic.data()));
-        let art = embedded_art.as_ref().or(sidecar);
+        let embedded_art = if read_cover_art {
+            tag.and_then(|t| t.pictures().first())
+                .and_then(|pic| artwork.from_bytes(pic.data()))
+        } else {
+            None
+        };
+        let art = embedded_art.as_ref().or(dir_art);
 
         let badge = format_badge(&codec, bit_depth, sample_rate);
-        return Some(ScannedFile {
+        let file = ScannedFile {
             root_id,
             path: path.to_path_buf(),
             dir_path,
@@ -223,7 +313,8 @@ fn parse_audio_file(
             artwork_sm: art.map(|a| a.path_sm.clone()),
             artwork_lg: art.map(|a| a.path_lg.clone()),
             dominant_rgb: art.map(|a| a.dominant_rgb),
-        });
+        };
+        return (Some(file), embedded_art);
     }
 
     // Fallback for containers lofty cannot parse (e.g. DSF/DFF or minimal WAV headers)
@@ -232,7 +323,7 @@ fn parse_audio_file(
     } else {
         format_badge(&codec, 16, 44_100)
     };
-    Some(ScannedFile {
+    let file = ScannedFile {
         root_id,
         path: path.to_path_buf(),
         dir_path,
@@ -252,11 +343,12 @@ fn parse_audio_file(
         bit_depth: 16,
         channels: 2,
         format_badge: badge,
-        artwork_hash: sidecar.map(|a| a.hash.clone()),
-        artwork_sm: sidecar.map(|a| a.path_sm.clone()),
-        artwork_lg: sidecar.map(|a| a.path_lg.clone()),
-        dominant_rgb: sidecar.map(|a| a.dominant_rgb),
-    })
+        artwork_hash: dir_art.map(|a| a.hash.clone()),
+        artwork_sm: dir_art.map(|a| a.path_sm.clone()),
+        artwork_lg: dir_art.map(|a| a.path_lg.clone()),
+        dominant_rgb: dir_art.map(|a| a.dominant_rgb),
+    };
+    (Some(file), None)
 }
 
 fn infer_disc_from_dir(dir: &Path) -> Option<u32> {
