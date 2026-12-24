@@ -51,11 +51,14 @@ retrono/
 - [Product & UX Specification](docs/SPEC.md)
 - [Technical Architecture](docs/ARCHITECTURE.md)
 - [Phased Roadmap](docs/ROADMAP.md)
+- [Build & Optional Tools Guide](docs/TOOLS.md)
+- [Development Tools (Install & Uninstall Guide)](docs/DEV_TOOLS.md)
 
 ## Building & Running
 
 ### Prerequisites
 - Rust `1.100+` (`rust-toolchain.toml` pins `1.101.0`, required by `gpui-macros v0.3.0`).
+- For milestone-specific, optional-feature, and packaging tools (with install & uninstall guides), see [docs/DEV_TOOLS.md](docs/DEV_TOOLS.md).
 - **Linux system packages** (Debian/Ubuntu):
   ```bash
   sudo apt-get install -y \
