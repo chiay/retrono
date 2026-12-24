@@ -1,0 +1,39 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/retrono-core",
+    "crates/retrono-db",
+    "crates/retrono-audio",
+    "crates/retrono-dsp",
+    "crates/retrono-library",
+    "crates/retrono-metadata",
+    "crates/retrono-transport",
+    "crates/retrono-server",
+    "crates/retrono-ui",
+    "apps/retrono",
+    "apps/retrono-server",
+    "apps/retrono-bridge",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+gpui-kit = "1.1.0"
+flume = "0.12.0"
+serde = { version = "1.0", features = ["derive"] }
+thiserror = "2.0"
+tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "sync", "signal"] }
+
+retrono-core = { path = "crates/retrono-core" }
+retrono-db = { path = "crates/retrono-db" }
+retrono-audio = { path = "crates/retrono-audio" }
+retrono-dsp = { path = "crates/retrono-dsp" }
+retrono-library = { path = "crates/retrono-library" }
+retrono-metadata = { path = "crates/retrono-metadata" }
+retrono-transport = { path = "crates/retrono-transport" }
+retrono-server = { path = "crates/retrono-server" }
+retrono-ui = { path = "crates/retrono-ui" }

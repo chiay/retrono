@@ -1,0 +1,17 @@
+[package]
+name = "retrono-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+flume.workspace = true
+retrono-audio.workspace = true
+retrono-core.workspace = true
+retrono-db.workspace = true
+retrono-dsp.workspace = true
+retrono-library.workspace = true
+retrono-metadata.workspace = true
+retrono-transport.workspace = true
+tokio.workspace = true

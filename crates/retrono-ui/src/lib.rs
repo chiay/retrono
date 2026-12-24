@@ -1,0 +1,32 @@
+mod playbar;
+mod shell;
+mod sidebar;
+mod theme;
+
+use gpui_kit::{component::TitleBar, *};
+use retrono_server::CoreHandle;
+use shell::ShellView;
+
+pub fn run(core: CoreHandle) {
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::Assets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                    None,
+                    size(px(1280.0), px(800.0)),
+                    cx,
+                ))),
+                window_min_size: Some(size(px(960.0), px(640.0))),
+                ..TitleBar::window_options()
+            };
+
+            let core = core.clone();
+            gpui_kit::open_window(options, cx, move |window, cx| {
+                cx.new(|cx| ShellView::new(core, window, cx))
+            })
+            .detach_and_log_err(cx);
+        });
+}

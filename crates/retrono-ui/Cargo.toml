@@ -1,0 +1,12 @@
+[package]
+name = "retrono-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+flume.workspace = true
+gpui-kit.workspace = true
+retrono-core.workspace = true
+retrono-server.workspace = true

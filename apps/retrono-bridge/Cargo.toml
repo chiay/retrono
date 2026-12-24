@@ -1,0 +1,10 @@
+[package]
+name = "retrono-bridge"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+retrono-transport.workspace = true
+tokio.workspace = true

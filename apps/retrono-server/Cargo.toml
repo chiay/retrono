@@ -1,0 +1,14 @@
+[package]
+name = "retrono-server-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "retrono-server"
+path = "src/main.rs"
+
+[dependencies]
+retrono-server.workspace = true
+tokio.workspace = true
