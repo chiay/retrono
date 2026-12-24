@@ -434,53 +434,67 @@ impl Render for ShellView {
         let view_dev = view.clone();
         let view_sp_close = view.clone();
         let view_dev_close = view.clone();
+        let view_backdrop_close = view.clone();
         let view_dev_sel = view;
 
         let can_back = !self.back_stack.is_empty();
         let can_fwd = !self.forward_stack.is_empty();
         let main_content = self.render_content(palette, cx);
 
-        let popover_el = match self.popover {
+        let popover_card = match self.popover {
             ActivePopover::None => None,
             ActivePopover::SignalPath => Some(
-                div()
-                    .absolute()
-                    .right_4()
-                    .bottom(px(80.0))
-                    .child(render_signal_path_popover(
-                        &self.playback.signal_path,
-                        palette,
-                        move |_, cx| {
-                            let _ = view_sp_close.update(cx, |this, cx| {
-                                this.popover = ActivePopover::None;
-                                cx.notify();
-                            });
-                        },
-                    )),
+                render_signal_path_popover(
+                    &self.playback.signal_path,
+                    palette,
+                    move |_, cx| {
+                        let _ = view_sp_close.update(cx, |this, cx| {
+                            this.popover = ActivePopover::None;
+                            cx.notify();
+                        });
+                    },
+                )
+                .into_any_element(),
             ),
             ActivePopover::Devices => Some(
-                div()
-                    .absolute()
-                    .right_4()
-                    .bottom(px(80.0))
-                    .child(render_device_picker(
-                        &self.devices,
-                        &self.playback.output_config,
-                        palette,
-                        move |cfg, _, cx| {
-                            let _ = view_dev_sel.update(cx, |this, _| {
-                                this.send_cmd(CoreCommand::SelectDevice(cfg));
-                            });
-                        },
-                        move |_, cx| {
-                            let _ = view_dev_close.update(cx, |this, cx| {
-                                this.popover = ActivePopover::None;
-                                cx.notify();
-                            });
-                        },
-                    )),
+                render_device_picker(
+                    &self.devices,
+                    &self.playback.output_config,
+                    palette,
+                    move |cfg, _, cx| {
+                        let _ = view_dev_sel.update(cx, |this, _| {
+                            this.send_cmd(CoreCommand::SelectDevice(cfg));
+                        });
+                    },
+                    move |_, cx| {
+                        let _ = view_dev_close.update(cx, |this, cx| {
+                            this.popover = ActivePopover::None;
+                            cx.notify();
+                        });
+                    },
+                )
+                .into_any_element(),
             ),
         };
+
+        let popover_el = popover_card.map(|card| {
+            deferred(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .on_any_mouse_down(move |_, _, cx| {
+                        cx.stop_propagation();
+                        let _ = view_backdrop_close.update(cx, |this, cx| {
+                            this.popover = ActivePopover::None;
+                            cx.notify();
+                        });
+                    })
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
+                    .child(div().absolute().right_4().bottom(px(80.0)).child(card)),
+            )
+            .with_priority(1)
+        });
 
         div()
             .relative()
