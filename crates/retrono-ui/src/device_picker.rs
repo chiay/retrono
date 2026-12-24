@@ -11,7 +11,14 @@ pub fn render_device_picker(
     on_select: impl Fn(OutputConfig, &mut Window, &mut App) + Clone + 'static,
     on_close: impl Fn(&mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    let mut list = div().flex().flex_col().gap_1();
+    let mut list = div()
+        .id("dp-device-list")
+        .flex()
+        .flex_col()
+        .w_full()
+        .max_h(px(260.0))
+        .overflow_y_scroll()
+        .gap_1();
     if devices.is_empty() {
         list = list.child(
             div()
@@ -34,6 +41,9 @@ pub fn render_device_picker(
                     .flex()
                     .items_center()
                     .justify_between()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
                     .px_2p5()
                     .py_1p5()
                     .rounded_md()
@@ -45,9 +55,14 @@ pub fn render_device_picker(
                         div()
                             .flex()
                             .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
                             .child(
                                 div()
+                                    .w_full()
                                     .text_sm()
+                                    .truncate()
                                     .text_color(if active {
                                         palette.accent_primary
                                     } else {
@@ -57,7 +72,9 @@ pub fn render_device_picker(
                             )
                             .child(
                                 div()
+                                    .w_full()
                                     .text_xs()
+                                    .truncate()
                                     .text_color(palette.text_secondary)
                                     .child(dev.backend.clone()),
                             ),
@@ -77,7 +94,7 @@ pub fn render_device_picker(
     let cb_excl = on_select.clone();
     let cb_shared = on_select.clone();
 
-    let mut delay_row = div().flex().items_center().gap_1();
+    let mut delay_row = div().flex().items_center().flex_shrink_0().gap_1();
     for &ms in RESYNC_PRESETS_MS {
         let active = config.resync_delay_ms == ms;
         let next = OutputConfig {
@@ -105,7 +122,8 @@ pub fn render_device_picker(
     }
 
     div()
-        .w(px(320.0))
+        .w(px(360.0))
+        .overflow_hidden()
         .p_4()
         .rounded_lg()
         .bg(palette.bg_surface)
@@ -119,6 +137,8 @@ pub fn render_device_picker(
                 .flex()
                 .items_center()
                 .justify_between()
+                .w_full()
+                .gap_2()
                 .child(
                     div()
                         .text_sm()
@@ -129,6 +149,7 @@ pub fn render_device_picker(
                 .child(
                     div()
                         .id("dp-close")
+                        .flex_shrink_0()
                         .cursor_pointer()
                         .text_xs()
                         .text_color(palette.text_secondary)
@@ -146,10 +167,13 @@ pub fn render_device_picker(
                 .flex()
                 .items_center()
                 .justify_between()
+                .w_full()
+                .gap_2()
                 .child(div().text_xs().text_color(palette.text_secondary).child("Mode"))
                 .child(
                     div()
                         .flex()
+                        .flex_shrink_0()
                         .gap_1()
                         .child(mode_btn("mode-excl", "Exclusive", config.mode == OutputMode::Exclusive, palette, move |w, cx| {
                             cb_excl(excl_cfg.clone(), w, cx);
@@ -164,9 +188,12 @@ pub fn render_device_picker(
                 .flex()
                 .items_center()
                 .justify_between()
+                .w_full()
+                .gap_2()
                 .child(
                     div()
                         .text_xs()
+                        .flex_shrink_0()
                         .text_color(palette.text_secondary)
                         .child("Resync Delay"),
                 )

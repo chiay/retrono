@@ -41,18 +41,24 @@ pub fn render_signal_path_popover(
                         div()
                             .flex()
                             .flex_col()
+                            .flex_1()
+                            .min_w_0()
                             .gap_0p5()
                             .child(
                                 div()
+                                    .w_full()
                                     .text_sm()
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(palette.text_primary)
+                                    .truncate()
                                     .child(stage.name.clone()),
                             )
                             .child(
                                 div()
+                                    .w_full()
                                     .text_xs()
                                     .text_color(palette.text_secondary)
+                                    .truncate()
                                     .child(stage.detail.clone()),
                             ),
                     ),
@@ -61,7 +67,8 @@ pub fn render_signal_path_popover(
     }
 
     div()
-        .w(px(320.0))
+        .w(px(360.0))
+        .overflow_hidden()
         .p_4()
         .rounded_lg()
         .bg(palette.bg_surface)
