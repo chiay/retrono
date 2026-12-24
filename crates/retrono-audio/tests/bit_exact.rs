@@ -331,3 +331,104 @@ fn crossfade_transition_is_click_free() {
         "detected click/step spike: {max_step}"
     );
 }
+
+struct ChunkedBackpressureSink {
+    captured: Arc<std::sync::Mutex<Vec<i32>>>,
+    toggle: bool,
+}
+
+impl retrono_core::OutputBackend for ChunkedBackpressureSink {
+    fn name(&self) -> &'static str {
+        "ChunkedBackpressure"
+    }
+
+    fn list_devices(&self) -> retrono_core::CoreResult<Vec<retrono_core::DeviceInfo>> {
+        Ok(Vec::new())
+    }
+
+    fn open(
+        &mut self,
+        format: retrono_core::AudioFormat,
+        _config: &OutputConfig,
+    ) -> retrono_core::CoreResult<retrono_core::SignalStage> {
+        Ok(retrono_core::SignalStage {
+            name: "ChunkedBackpressure".into(),
+            detail: format.display_badge(),
+            quality: SignalQuality::Lossless,
+        })
+    }
+
+    fn write_i32(&mut self, samples: &[i32], channels: usize) -> retrono_core::CoreResult<usize> {
+        self.toggle = !self.toggle;
+        if self.toggle {
+            return Ok(0);
+        }
+        let ch = channels.max(1);
+        let in_frames = samples.len() / ch;
+        let accept = in_frames.min(257);
+        self.captured
+            .lock()
+            .unwrap()
+            .extend_from_slice(&samples[..accept * ch]);
+        Ok(accept)
+    }
+
+    fn drain(&mut self) {}
+    fn close(&mut self) {}
+}
+
+#[test]
+fn partial_write_backend_preserves_every_sample_bit_exact() {
+    for &bit_depth in &[16u16, 24u16] {
+        let frames = 4096usize;
+        let expected: Vec<i32> = (0..frames * 2)
+            .map(|i| {
+                let raw = ((i as i32).wrapping_mul(1103515245).wrapping_add(12345)) & 0x7FFF_FFFF;
+                let signed = raw - 0x4000_0000;
+                if bit_depth == 16 {
+                    signed & !0xFFFF
+                } else {
+                    signed & !0xFF
+                }
+            })
+            .collect();
+        let path = temp_path(&format!("bp_{bit_depth}.wav"));
+        write_wav_pcm(&path, 48_000, 2, bit_depth, &expected);
+
+        let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = ChunkedBackpressureSink {
+            captured: captured.clone(),
+            toggle: false,
+        };
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_c = done.clone();
+        let pipeline = ActivePipeline::spawn(
+            path.clone(),
+            VecDeque::new(),
+            OutputConfig {
+                mode: OutputMode::Exclusive,
+                ..Default::default()
+            },
+            Box::new(sink),
+            1.0,
+            false,
+            0.0,
+            0.0,
+            false,
+            Arc::new(move |st| {
+                if !st.playing && st.current_track.is_some() {
+                    done_c.store(true, std::sync::atomic::Ordering::Release);
+                }
+            }),
+        );
+        while !done.load(std::sync::atomic::Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        pipeline.stop();
+        let _ = fs::remove_file(&path);
+
+        let got = captured.lock().unwrap();
+        assert_eq!(got.len(), expected.len(), "frame drop under backpressure for {bit_depth}-bit");
+        assert_eq!(sha256_i32(&got), sha256_i32(&expected), "SHA-256 mismatch for {bit_depth}-bit");
+    }
+}

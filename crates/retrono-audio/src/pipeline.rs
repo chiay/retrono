@@ -15,8 +15,9 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-const RING_CAPACITY_SAMPLES: usize = 65_536;
-const CONSUME_BUF_SAMPLES: usize = 4096;
+const RING_CAPACITY_SAMPLES: usize = 131_072;
+const CONSUME_BUF_SAMPLES: usize = 32_768;
+const FLUSH_MIN_FRAMES: usize = 4096;
 
 #[derive(Debug)]
 pub enum EngineCtrl {
@@ -217,7 +218,7 @@ fn run_pipeline(
 
     let (mut prod, mut cons): (Producer<i32>, Consumer<i32>) =
         RingBuffer::new(RING_CAPACITY_SAMPLES);
-    let mut consume_buf = [0i32; CONSUME_BUF_SAMPLES];
+    let mut consume_buf = vec![0i32; CONSUME_BUF_SAMPLES];
     let mut scratch_pcm = Vec::with_capacity(8192);
     let mut dsp = DspChain::new();
     let mut dop_toggle = false;
@@ -366,19 +367,23 @@ fn run_pipeline(
                     }
                     EngineCtrl::Pause => {
                         paused.store(true, Ordering::Release);
+                        backend.pause();
                         let mut s = state.lock().unwrap();
                         s.playing = false;
                         on_update(s.clone());
                     }
                     EngineCtrl::Resume => {
                         paused.store(false, Ordering::Release);
+                        backend.resume();
                         let mut s = state.lock().unwrap();
                         s.playing = true;
                         on_update(s.clone());
                     }
                     EngineCtrl::Seek(pos) => {
                         if decoder.seek(pos).is_ok() {
-                            while cons.pop().is_ok() {}
+                            if let Ok(chunk) = cons.read_chunk(cons.slots()) {
+                                chunk.commit_all();
+                            }
                             let div = out_fmt.sample_rate as f64;
                             let target_frame = (pos.max(0.0) * div) as u64;
                             played_frames.store(target_frame, Ordering::Relaxed);
@@ -660,7 +665,7 @@ fn push_all(
     cons: &mut Consumer<i32>,
     backend: &mut dyn OutputBackend,
     channels: usize,
-    consume_buf: &mut [i32; CONSUME_BUF_SAMPLES],
+    consume_buf: &mut [i32],
     played_frames: &AtomicU64,
     volume_bits: &AtomicU32,
     muted: &AtomicBool,
@@ -685,7 +690,7 @@ fn push_all(
             let _ = prod.push(sample);
         }
         idx += n;
-        if cons.slots() >= channels * 256 {
+        if cons.slots() >= channels * FLUSH_MIN_FRAMES {
             flush_some(
                 cons,
                 backend,
@@ -700,39 +705,55 @@ fn push_all(
 }
 
 /// Zero-allocation transfer from lock-free ring buffer to the output backend.
+/// Commits only the frames actually accepted by the backend so partial/zero writes never drop audio.
 fn flush_some(
     cons: &mut Consumer<i32>,
     backend: &mut dyn OutputBackend,
     channels: usize,
-    consume_buf: &mut [i32; CONSUME_BUF_SAMPLES],
+    consume_buf: &mut [i32],
     played_frames: &AtomicU64,
     volume_bits: &AtomicU32,
     muted: &AtomicBool,
-) {
+) -> usize {
     let available = cons.slots();
     let max_samples = (consume_buf.len() / channels) * channels;
     let take = (available.min(max_samples) / channels) * channels;
     if take == 0 {
-        return;
+        return 0;
     }
+
+    let Ok(chunk) = cons.read_chunk(take) else {
+        return 0;
+    };
+    let (first, second) = chunk.as_slices();
 
     let is_muted = muted.load(Ordering::Relaxed);
     let vol = f32::from_bits(volume_bits.load(Ordering::Relaxed));
     let unity = !is_muted && (vol - 1.0).abs() < 1e-6;
 
-    for slot in &mut consume_buf[..take] {
-        let s = cons.pop().unwrap_or(0);
-        *slot = if is_muted {
+    let mut pos = 0;
+    for &s in first.iter().chain(second.iter()) {
+        consume_buf[pos] = if is_muted {
             0
         } else if unity {
             s
         } else {
             (s as f64 * vol as f64).clamp(i32::MIN as f64, i32::MAX as f64) as i32
         };
+        pos += 1;
     }
 
-    if let Ok(frames) = backend.write_i32(&consume_buf[..take], channels) {
-        played_frames.fetch_add(frames as u64, Ordering::Relaxed);
+    match backend.write_i32(&consume_buf[..take], channels) {
+        Ok(written_frames) => {
+            let consumed = (written_frames * channels).min(take);
+            chunk.commit(consumed);
+            played_frames.fetch_add(written_frames as u64, Ordering::Relaxed);
+            written_frames
+        }
+        Err(_) => {
+            chunk.commit(0);
+            0
+        }
     }
 }
 
@@ -740,14 +761,15 @@ fn drain_ring(
     cons: &mut Consumer<i32>,
     backend: &mut dyn OutputBackend,
     channels: usize,
-    consume_buf: &mut [i32; CONSUME_BUF_SAMPLES],
+    consume_buf: &mut [i32],
 ) {
     let ch = channels.max(1);
     let dummy_frames = AtomicU64::new(0);
     let dummy_vol = AtomicU32::new(1.0f32.to_bits());
     let dummy_muted = AtomicBool::new(false);
+    let mut stalled = 0u32;
     while cons.slots() >= ch {
-        flush_some(
+        let written = flush_some(
             cons,
             backend,
             ch,
@@ -756,5 +778,13 @@ fn drain_ring(
             &dummy_vol,
             &dummy_muted,
         );
+        if written == 0 {
+            stalled += 1;
+            if stalled > 50 {
+                break;
+            }
+        } else {
+            stalled = 0;
+        }
     }
 }

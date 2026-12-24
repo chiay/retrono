@@ -34,6 +34,8 @@ pub trait OutputBackend: Send {
     fn open(&mut self, format: AudioFormat, config: &OutputConfig) -> CoreResult<SignalStage>;
     /// Write interleaved MSB-aligned `i32` samples (returns frames written). Must not allocate on hot path.
     fn write_i32(&mut self, samples: &[i32], channels: usize) -> CoreResult<usize>;
+    fn pause(&mut self) {}
+    fn resume(&mut self) {}
     fn drain(&mut self);
     fn close(&mut self);
 }
