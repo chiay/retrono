@@ -97,6 +97,8 @@ pub fn render_search_results(
                     .id(("sr-track", idx))
                     .flex()
                     .items_center()
+                    .w_full()
+                    .min_w_0()
                     .h(px(36.0))
                     .px_3()
                     .gap_3()
@@ -105,8 +107,8 @@ pub fn render_search_results(
                     .hover(|s| s.bg(palette.bg_hover))
                     .on_click(move |_, w, cx| cb(q.clone(), idx, w, cx))
                     .child(div().flex_1().min_w_0().truncate().text_sm().text_color(palette.text_primary).child(t.title.clone()))
-                    .child(div().w(px(180.0)).min_w_0().truncate().text_xs().text_color(palette.text_secondary).child(t.artist_name.clone()))
-                    .child(div().text_xs().text_color(palette.text_secondary).child(fmt_duration(t.duration_secs))),
+                    .child(div().w(px(180.0)).flex_shrink_0().overflow_hidden().truncate().text_xs().text_color(palette.text_secondary).child(t.artist_name.clone()))
+                    .child(div().flex_shrink_0().text_xs().text_color(palette.text_secondary).child(fmt_duration(t.duration_secs))),
             );
         }
         content = content.child(

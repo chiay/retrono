@@ -55,7 +55,7 @@ pub fn render_albums(
                     .map(|row_idx| {
                         let start = row_idx * COLS;
                         let end = (start + COLS).min(data.len());
-                        let mut row = div().flex().gap_3().pb_3();
+                        let mut row = div().flex().w_full().gap_3().pb_3();
                         for i in start..end {
                             row = row.child(album_card(
                                 ("album", i).into(),
@@ -69,6 +69,7 @@ pub fn render_albums(
                     })
                     .collect()
             })
+            .w_full()
             .flex_1()
             .min_h_0(),
         )

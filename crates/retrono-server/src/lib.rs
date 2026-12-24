@@ -19,6 +19,7 @@ struct CoreRuntime {
     audio: AudioEngine,
     library: LibraryManager,
     scanning: Arc<AtomicBool>,
+    scan_pending: Arc<AtomicBool>,
     _enricher: Enricher,
     _transport: TransportManager,
     evt_tx: flume::Sender<CoreEvent>,
@@ -48,6 +49,7 @@ impl CoreRuntime {
             audio: AudioEngine::new(on_update),
             library,
             scanning: Arc::new(AtomicBool::new(false)),
+            scan_pending: Arc::new(AtomicBool::new(false)),
             _enricher: Enricher::new(),
             _transport: TransportManager::new(),
             evt_tx,
@@ -88,37 +90,52 @@ impl CoreRuntime {
 
     fn spawn_scan(&self) {
         if self.scanning.swap(true, Ordering::AcqRel) {
+            self.scan_pending.store(true, Ordering::Release);
             return;
         }
         let db = self.library.db().clone();
         let artwork = self.library.artwork();
         let tx = self.evt_tx.clone();
         let flag = self.scanning.clone();
+        let pending = self.scan_pending.clone();
 
         let _ = std::thread::Builder::new()
             .name("retrono-scan".into())
             .spawn(move || {
-                let _ = tx.send(CoreEvent::ScanProgress {
-                    scanning: true,
-                    scanned_files: 0,
-                });
-                let roots = db.list_roots().unwrap_or_default();
                 let mut total = 0u64;
-                for root in &roots {
-                    let res = retrono_library::scanner::scan_root(root, &db, &artwork, &|n| {
-                        let _ = tx.send(CoreEvent::ScanProgress {
-                            scanning: true,
-                            scanned_files: total + n,
-                        });
+                loop {
+                    pending.store(false, Ordering::Release);
+                    let _ = tx.send(CoreEvent::ScanProgress {
+                        scanning: true,
+                        scanned_files: total,
                     });
-                    match res {
-                        Ok(n) => total += n,
-                        Err(e) => {
-                            let _ = tx.send(CoreEvent::Error(e.to_string()));
+                    let roots = db.list_roots().unwrap_or_default();
+                    for root in &roots {
+                        let res = retrono_library::scanner::scan_root(root, &db, &artwork, &|n| {
+                            let _ = tx.send(CoreEvent::ScanProgress {
+                                scanning: true,
+                                scanned_files: total + n,
+                            });
+                        });
+                        match res {
+                            Ok(n) => total += n,
+                            Err(e) => {
+                                let _ = tx.send(CoreEvent::Error(e.to_string()));
+                            }
                         }
                     }
+                    if pending.swap(false, Ordering::AcqRel) {
+                        continue;
+                    }
+                    flag.store(false, Ordering::Release);
+                    // Re-check after releasing `flag` to avoid missing a concurrent trigger.
+                    if pending.swap(false, Ordering::AcqRel)
+                        && !flag.swap(true, Ordering::AcqRel)
+                    {
+                        continue;
+                    }
+                    break;
                 }
-                flag.store(false, Ordering::Release);
                 let _ = tx.send(CoreEvent::ScanProgress {
                     scanning: false,
                     scanned_files: total,
@@ -160,6 +177,22 @@ impl CoreRuntime {
                     let _ = self.evt_tx.send(CoreEvent::Error(e.to_string()));
                 }
             },
+            CoreCommand::AddWatchedFolders(paths) => {
+                let mut added_any = false;
+                for path in paths {
+                    match self.library.db().add_root(path) {
+                        Ok(_) => added_any = true,
+                        Err(e) => {
+                            let _ = self.evt_tx.send(CoreEvent::Error(e.to_string()));
+                        }
+                    }
+                }
+                if added_any {
+                    self.restart_watcher();
+                    self.emit_library();
+                    self.spawn_scan();
+                }
+            }
             CoreCommand::RemoveWatchedFolder(id) => match self.library.db().remove_root(id) {
                 Ok(()) => {
                     self.restart_watcher();
@@ -318,6 +351,84 @@ mod tests {
                 }
             }
         }
+        drop(handle);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn write_minimal_wav(path: &std::path::Path) {
+        let sample_rate: u32 = 44_100;
+        let channels: u16 = 2;
+        let bits: u16 = 16;
+        let frames: u32 = 441;
+        let data_bytes = frames * channels as u32 * (bits as u32 / 8);
+        let byte_rate = sample_rate * channels as u32 * (bits as u32 / 8);
+        let block_align = channels * (bits / 8);
+        let mut buf = Vec::with_capacity(44 + data_bytes as usize);
+        buf.extend_from_slice(b"RIFF");
+        buf.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        buf.extend_from_slice(b"WAVEfmt ");
+        buf.extend_from_slice(&16u32.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&channels.to_le_bytes());
+        buf.extend_from_slice(&sample_rate.to_le_bytes());
+        buf.extend_from_slice(&byte_rate.to_le_bytes());
+        buf.extend_from_slice(&block_align.to_le_bytes());
+        buf.extend_from_slice(&bits.to_le_bytes());
+        buf.extend_from_slice(b"data");
+        buf.extend_from_slice(&data_bytes.to_le_bytes());
+        buf.resize(44 + data_bytes as usize, 0);
+        std::fs::write(path, buf).unwrap();
+    }
+
+    #[test]
+    fn add_multiple_subfolders_indexes_all_roots() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("retrono_multi_root_{nanos}"));
+        let data_dir = dir.join("data");
+        let sub_a = dir.join("music").join("SubA");
+        let sub_b = dir.join("music").join("SubB");
+        std::fs::create_dir_all(&sub_a).unwrap();
+        std::fs::create_dir_all(&sub_b).unwrap();
+        write_minimal_wav(&sub_a.join("track_a.wav"));
+        write_minimal_wav(&sub_b.join("track_b.wav"));
+
+        let handle = start_embedded_in(data_dir);
+        handle
+            .cmd_tx
+            .send(CoreCommand::AddWatchedFolders(vec![sub_a, sub_b]))
+            .unwrap();
+
+        let mut scan_done = false;
+        let mut last_snapshot = None;
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            match handle.evt_rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(CoreEvent::ScanProgress { scanning: false, .. }) => {
+                    scan_done = true;
+                }
+                Ok(CoreEvent::LibraryUpdated(snap)) => {
+                    last_snapshot = Some(snap);
+                    if scan_done {
+                        break;
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    if scan_done && last_snapshot.is_some() {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let snap = last_snapshot.expect("expected LibraryUpdated snapshot");
+        assert!(scan_done, "scan did not finish in time");
+        assert_eq!(snap.roots.len(), 2);
+        assert_eq!(snap.tracks.len(), 2);
+
         drop(handle);
         let _ = std::fs::remove_dir_all(dir);
     }

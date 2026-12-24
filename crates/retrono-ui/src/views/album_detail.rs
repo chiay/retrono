@@ -106,6 +106,8 @@ pub fn render_album_detail(
                 .id(("ad-track", idx))
                 .flex()
                 .items_center()
+                .w_full()
+                .min_w_0()
                 .h(px(38.0))
                 .px_3()
                 .gap_3()
@@ -116,6 +118,7 @@ pub fn render_album_detail(
                 .child(
                     div()
                         .w(px(32.0))
+                        .flex_shrink_0()
                         .text_xs()
                         .text_color(palette.text_secondary)
                         .child(if t.track_no > 0 {
@@ -149,6 +152,7 @@ pub fn render_album_detail(
                 )
                 .child(
                     div()
+                        .flex_shrink_0()
                         .text_xs()
                         .text_color(palette.text_secondary)
                         .child(fmt_duration(t.duration_secs)),

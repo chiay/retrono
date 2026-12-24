@@ -32,6 +32,8 @@ pub fn render_artist_detail(
                 .id(("art-track", idx))
                 .flex()
                 .items_center()
+                .w_full()
+                .min_w_0()
                 .h(px(36.0))
                 .px_3()
                 .gap_3()
@@ -51,7 +53,8 @@ pub fn render_artist_detail(
                 .child(
                     div()
                         .w(px(200.0))
-                        .min_w_0()
+                        .flex_shrink_0()
+                        .overflow_hidden()
                         .truncate()
                         .text_xs()
                         .text_color(palette.text_secondary)
@@ -59,6 +62,7 @@ pub fn render_artist_detail(
                 )
                 .child(
                     div()
+                        .flex_shrink_0()
                         .text_xs()
                         .text_color(palette.text_secondary)
                         .child(fmt_duration(t.duration_secs)),

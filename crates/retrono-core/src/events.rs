@@ -23,6 +23,7 @@ pub enum CoreCommand {
     SelectDevice(OutputConfig),
     RefreshDevices,
     AddWatchedFolder(PathBuf),
+    AddWatchedFolders(Vec<PathBuf>),
     RemoveWatchedFolder(i64),
     RescanLibrary,
     LoadLibrary,

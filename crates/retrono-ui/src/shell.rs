@@ -209,14 +209,14 @@ impl ShellView {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
-            multiple: false,
-            prompt: Some("Select Music Folder".into()),
+            multiple: true,
+            prompt: Some("Select Music Folders".into()),
         });
         let cmd_tx = self.core.cmd_tx.clone();
         cx.spawn(async move |_, _| {
             if let Ok(Ok(Some(paths))) = rx.await {
-                if let Some(dir) = paths.into_iter().next() {
-                    let _ = cmd_tx.send(CoreCommand::AddWatchedFolder(dir));
+                if !paths.is_empty() {
+                    let _ = cmd_tx.send(CoreCommand::AddWatchedFolders(paths));
                 }
             }
         })

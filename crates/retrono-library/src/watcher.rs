@@ -25,7 +25,10 @@ impl LibraryWatcher {
         let mut watcher = notify::recommended_watcher(tx)
             .map_err(|e| retrono_core::CoreError::Backend(format!("watcher init: {e}")))?;
 
-        let root_map: Vec<(i64, PathBuf)> = roots.iter().map(|r| (r.id, r.path.clone())).collect();
+        let mut root_map: Vec<(i64, PathBuf)> =
+            roots.iter().map(|r| (r.id, r.path.clone())).collect();
+        // Match the most specific root when watched folders are nested.
+        root_map.sort_by_key(|(_, p)| std::cmp::Reverse(p.as_os_str().len()));
         for (_, root_path) in &root_map {
             if root_path.exists() {
                 let _ = watcher.watch(root_path, RecursiveMode::Recursive);

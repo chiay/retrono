@@ -119,6 +119,8 @@ pub fn render_folders(
                         .id(("fld-entry", idx))
                         .flex()
                         .items_center()
+                        .w_full()
+                        .min_w_0()
                         .gap_2p5()
                         .h(px(36.0))
                         .px_3()
@@ -139,6 +141,9 @@ pub fn render_folders(
                         .child(
                             div()
                                 .w(px(96.0))
+                                .flex_shrink_0()
+                                .overflow_hidden()
+                                .truncate()
                                 .text_xs()
                                 .text_color(palette.text_secondary)
                                 .child(entry.format_badge.clone().unwrap_or_default()),
@@ -146,6 +151,7 @@ pub fn render_folders(
                         .child(
                             div()
                                 .w(px(56.0))
+                                .flex_shrink_0()
                                 .text_right()
                                 .text_xs()
                                 .text_color(palette.text_secondary)
