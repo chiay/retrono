@@ -10,7 +10,7 @@
 flowchart LR
     M0["M0: Foundation & CI (Done)"] --> M1["M1: Bit-Perfect Audio\n& Signal Path (Done)"]
     M1 --> M2["M2: Library Engine\n& Core UI (Done)"]
-    M2 --> M3["M3: Analysis, Waveforms\n& Queue"]
+    M2 --> M3["M3: Analysis, Waveforms\n& Queue (Done)"]
     M3 --> M4["M4: Retrono DSP\n& OPRA"]
     M4 --> M5["M5: Graph Metadata,\nClassical & Focus"]
     M5 --> M6["M6: Multi-Room,\nORAT & SlimProto"]
@@ -64,7 +64,7 @@ flowchart LR
 
 ---
 
-## M3: Audio Analysis, Waveforms & Queue
+## M3: Audio Analysis, Waveforms & Queue *(Completed)*
 **Goal:** Complete everyday listening ergonomics with loudness analysis, interactive waveforms, full queue workflows, and OS integration.
 
 - **Scope & Deliverables:**

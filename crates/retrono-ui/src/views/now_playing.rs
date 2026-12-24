@@ -1,0 +1,413 @@
+use super::{artwork_box, fmt_duration};
+use crate::{icons::icon, theme::Palette, waveform::render_waveform_seekbar};
+use gpui_kit::{assets::IconName, prelude::FluentBuilder, *};
+use retrono_core::PlaybackState;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NowPlayingTab {
+    #[default]
+    AlbumArt,
+    Artist,
+    Lyrics,
+    Bio,
+    Credits,
+    Waveform,
+}
+
+impl NowPlayingTab {
+    pub const ALL: &'static [Self] = &[
+        Self::AlbumArt,
+        Self::Waveform,
+        Self::Artist,
+        Self::Lyrics,
+        Self::Bio,
+        Self::Credits,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::AlbumArt => "Album Art",
+            Self::Waveform => "Waveform",
+            Self::Artist => "Artist",
+            Self::Lyrics => "Lyrics",
+            Self::Bio => "Bio / Review",
+            Self::Credits => "Credits",
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_now_playing(
+    playback: &PlaybackState,
+    tab: NowPlayingTab,
+    hover_ratio: Option<f32>,
+    palette: Palette,
+    on_tab: impl Fn(NowPlayingTab, &mut Window, &mut App) + Clone + 'static,
+    on_display_mode: impl Fn(&mut Window, &mut App) + 'static,
+    on_seek: impl Fn(f64, &mut Window, &mut App) + 'static,
+    on_hover: impl Fn(Option<f32>, &mut Window, &mut App) + Clone + 'static,
+) -> impl IntoElement {
+    let Some(track) = playback.current_track.as_ref() else {
+        return super::empty_state(
+            "Nothing Playing",
+            "Play a track from your library to open the Now Playing stage.",
+            palette,
+        )
+        .into_any_element();
+    };
+
+    let mut tabs = div().flex().items_center().gap_1p5();
+    for (idx, &item) in NowPlayingTab::ALL.iter().enumerate() {
+        let active = item == tab;
+        let cb = on_tab.clone();
+        tabs = tabs.child(
+            div()
+                .id(("np-tab", idx))
+                .px_3()
+                .py_1()
+                .rounded_full()
+                .cursor_pointer()
+                .text_xs()
+                .when(active, |el| {
+                    el.bg(palette.accent_primary).text_color(rgb(0xFFFFFF))
+                })
+                .when(!active, |el| {
+                    el.bg(palette.bg_surface)
+                        .border_1()
+                        .border_color(palette.border_subtle)
+                        .text_color(palette.text_secondary)
+                        .hover(|s| s.bg(palette.bg_hover))
+                })
+                .on_click(move |_, w, cx| cb(item, w, cx))
+                .child(item.label()),
+        );
+    }
+
+    let stage = match tab {
+        NowPlayingTab::AlbumArt => div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_5()
+            .child(artwork_box(track.artwork_path.as_deref(), 320.0, false, palette))
+            .into_any_element(),
+        NowPlayingTab::Waveform => {
+            let metrics = div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .when_some(track.lufs, |el, v| {
+                    el.child(metric_pill("LUFS", format!("{v:.1}"), palette))
+                })
+                .when_some(track.true_peak_db, |el, v| {
+                    el.child(metric_pill("True Peak", format!("{v:.1} dBTP"), palette))
+                })
+                .when_some(track.dynamic_range, |el, v| {
+                    el.child(metric_pill("DR", format!("DR{}", v.round() as i32), palette))
+                });
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .w_full()
+                .max_w(px(820.0))
+                .gap_4()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .w_full()
+                        .gap_3()
+                        .text_xs()
+                        .text_color(palette.text_secondary)
+                        .child(fmt_duration(playback.position_secs))
+                        .child(render_waveform_seekbar(
+                            "np-waveform",
+                            &track.waveform,
+                            playback.position_secs,
+                            playback.duration_secs,
+                            110.0,
+                            palette,
+                            hover_ratio,
+                            on_seek,
+                            on_hover,
+                        ))
+                        .child(fmt_duration(playback.duration_secs)),
+                )
+                .child(metrics)
+                .into_any_element()
+        }
+        NowPlayingTab::Artist => info_panel(
+            "Artist",
+            track.artist.as_deref().unwrap_or("Unknown Artist"),
+            "Artist photography and graph relationships arrive with metadata enrichment in M5.",
+            palette,
+        )
+        .into_any_element(),
+        NowPlayingTab::Lyrics => info_panel(
+            "Lyrics",
+            &track.title,
+            "Time-synced lyrics (LRCLIB) arrive in M5.",
+            palette,
+        )
+        .into_any_element(),
+        NowPlayingTab::Bio => info_panel(
+            "Biography & Album Review",
+            track.album.as_deref().unwrap_or(&track.title),
+            "Wikipedia/Wikidata artist bios and reviews arrive in M5.",
+            palette,
+        )
+        .into_any_element(),
+        NowPlayingTab::Credits => info_panel(
+            "Credits",
+            &track.title,
+            "Hyperlinked contributor credits arrive in M5.",
+            palette,
+        )
+        .into_any_element(),
+    };
+
+    div()
+        .id("view-now-playing")
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .p_8()
+        .gap_6()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(tabs)
+                .child(
+                    div()
+                        .id("np-display-btn")
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .px_3()
+                        .py_1p5()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .bg(palette.bg_surface)
+                        .border_1()
+                        .border_color(palette.border_subtle)
+                        .text_xs()
+                        .text_color(palette.text_primary)
+                        .hover(|s| s.bg(palette.bg_hover))
+                        .on_click(move |_, w, cx| on_display_mode(w, cx))
+                        .child(icon(IconName::Monitor, 13.0, palette.text_primary))
+                        .child("Display Mode"),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .gap_5()
+                .child(stage)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_2xl()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(palette.text_primary)
+                                .child(track.title.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(palette.text_secondary)
+                                .child(format!(
+                                    "{} · {} · {}",
+                                    track.artist.as_deref().unwrap_or("Unknown Artist"),
+                                    track.album.as_deref().unwrap_or(""),
+                                    track.format.display_badge()
+                                )),
+                        ),
+                ),
+        )
+        .into_any_element()
+}
+
+pub fn render_display_mode(
+    playback: &PlaybackState,
+    hover_ratio: Option<f32>,
+    palette: Palette,
+    on_exit: impl Fn(&mut Window, &mut App) + 'static,
+    on_seek: impl Fn(f64, &mut Window, &mut App) + 'static,
+    on_hover: impl Fn(Option<f32>, &mut Window, &mut App) + Clone + 'static,
+) -> impl IntoElement {
+    let (title, artist, album, art, badge, wf) = match playback.current_track.as_ref() {
+        Some(t) => (
+            t.title.clone(),
+            t.artist.clone().unwrap_or_default(),
+            t.album.clone().unwrap_or_default(),
+            t.artwork_path.as_deref(),
+            t.format.display_badge(),
+            t.waveform.as_slice(),
+        ),
+        None => (
+            "Nothing Playing".into(),
+            String::new(),
+            String::new(),
+            None,
+            String::new(),
+            &[][..],
+        ),
+    };
+
+    div()
+        .flex()
+        .flex_col()
+        .size_full()
+        .bg(palette.bg_base)
+        .p_10()
+        .justify_between()
+        .child(
+            div()
+                .flex()
+                .justify_end()
+                .child(
+                    div()
+                        .id("dm-exit")
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .px_3()
+                        .py_1p5()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .bg(palette.bg_surface)
+                        .border_1()
+                        .border_color(palette.border_subtle)
+                        .text_xs()
+                        .text_color(palette.text_primary)
+                        .hover(|s| s.bg(palette.bg_hover))
+                        .on_click(move |_, w, cx| on_exit(w, cx))
+                        .child(icon(IconName::Minimize2, 13.0, palette.text_primary))
+                        .child("Exit Display"),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap_10()
+                .child(artwork_box(art, 340.0, false, palette))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .max_w(px(560.0))
+                        .child(
+                            div()
+                                .text_3xl()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(palette.text_primary)
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_xl()
+                                .text_color(palette.text_secondary)
+                                .child(artist),
+                        )
+                        .child(
+                            div()
+                                .text_base()
+                                .text_color(palette.text_secondary)
+                                .child(format!("{album} · {badge}")),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .w_full()
+                .gap_4()
+                .text_sm()
+                .text_color(palette.text_secondary)
+                .child(fmt_duration(playback.position_secs))
+                .child(render_waveform_seekbar(
+                    "dm-waveform",
+                    wf,
+                    playback.position_secs,
+                    playback.duration_secs,
+                    56.0,
+                    palette,
+                    hover_ratio,
+                    on_seek,
+                    on_hover,
+                ))
+                .child(fmt_duration(playback.duration_secs)),
+        )
+}
+
+fn metric_pill(label: &'static str, value: String, palette: Palette) -> impl IntoElement {
+    div()
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .px_3()
+        .py_1()
+        .rounded_full()
+        .bg(palette.bg_surface)
+        .border_1()
+        .border_color(palette.border_subtle)
+        .text_xs()
+        .child(div().text_color(palette.text_secondary).child(label))
+        .child(
+            div()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(palette.text_primary)
+                .child(value),
+        )
+}
+
+fn info_panel(
+    heading: &'static str,
+    title: &str,
+    note: &'static str,
+    palette: Palette,
+) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .max_w(px(560.0))
+        .p_6()
+        .gap_2()
+        .rounded_lg()
+        .bg(palette.bg_surface)
+        .border_1()
+        .border_color(palette.border_subtle)
+        .child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(palette.accent_primary)
+                .child(heading),
+        )
+        .child(
+            div()
+                .text_lg()
+                .font_weight(FontWeight::BOLD)
+                .text_color(palette.text_primary)
+                .child(title.to_string()),
+        )
+        .child(div().text_sm().text_color(palette.text_secondary).child(note))
+}

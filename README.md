@@ -16,7 +16,7 @@ An open-source, free, local-first audiophile music player and media library writ
 - [x] **M0: Foundation & CI** — Cargo workspace (9 crates, 3 binaries), core trait seams, `gpui-kit` desktop shell with Dark/Light themes, and GitHub Actions CI matrix.
 - [x] **M1: Bit-Perfect Playback & Signal Path** ([#1](https://github.com/chiay/retrono/issues/1)) — `symphonia` + DSF/DFF/DoP decoders, lock-free pipeline, exclusive OS backends, Signal Path UI.
 - [x] **M2: Library Engine & Core Browsing UI** ([#2](https://github.com/chiay/retrono/issues/2)) — SQLite/FTS5/`sqlite-vec` schema, `lofty` + `notify` scanner, artwork cache, virtualized views, global search.
-- [ ] **M3: Audio Analysis, Waveforms & Queue** ([#3](https://github.com/chiay/retrono/issues/3)) — `ebur128` + `bliss-audio` analysis, GPU waveform seekbar, Queue, Now Playing, profiles, OS media keys.
+- [x] **M3: Audio Analysis, Waveforms & Queue** ([#3](https://github.com/chiay/retrono/issues/3)) — `ebur128` + pure-Rust 23D acoustic vectors (`rustfft`), GPU waveform seekbar, Queue, Now Playing, Display Mode, profiles, OS media keys (`souvlaki`).
 - [ ] **M4: Retrono DSP Suite & OPRA** ([#4](https://github.com/chiay/retrono/issues/4)) — 64-bit DSP stages, interactive EQ plotter, OPRA catalog sync, convolution, live processing speed.
 - [ ] **M5: Graph Metadata, Classical & Focus** ([#5](https://github.com/chiay/retrono/issues/5)) — Open metadata enrichers, Credits, Compositions/Performances, Focus filters, Smart Playlists, Local Radio.
 - [ ] **M6: Multi-Room & Network Protocols** ([#6](https://github.com/chiay/retrono/issues/6)) — ORAT, SlimProto server, `retrono-server` / `retrono-bridge`, Zone Grouping & Transfer, WebSocket JSON-RPC API.

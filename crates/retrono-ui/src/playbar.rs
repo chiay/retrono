@@ -1,4 +1,4 @@
-use crate::{icons::icon, theme::Palette};
+use crate::{icons::icon, theme::Palette, waveform::render_waveform_seekbar};
 use gpui_kit::{assets::IconName, prelude::FluentBuilder, *};
 use retrono_core::PlaybackState;
 
@@ -11,9 +11,16 @@ fn fmt_time(secs: f64) -> String {
 pub fn render_playbar(
     playback: &PlaybackState,
     palette: Palette,
+    hover_ratio: Option<f32>,
+    queue_open: bool,
     on_toggle_play: impl Fn(&mut Window, &mut App) + 'static,
     on_prev: impl Fn(&mut Window, &mut App) + 'static,
     on_next: impl Fn(&mut Window, &mut App) + 'static,
+    on_seek: impl Fn(f64, &mut Window, &mut App) + 'static,
+    on_hover_wf: impl Fn(Option<f32>, &mut Window, &mut App) + Clone + 'static,
+    on_open_now_playing: impl Fn(&mut Window, &mut App) + 'static,
+    on_open_display: impl Fn(&mut Window, &mut App) + 'static,
+    on_toggle_queue: impl Fn(&mut Window, &mut App) + 'static,
     on_toggle_mute: impl Fn(&mut Window, &mut App) + 'static,
     on_toggle_signal_path: impl Fn(&mut Window, &mut App) + 'static,
     on_toggle_devices: impl Fn(&mut Window, &mut App) + 'static,
@@ -29,21 +36,31 @@ pub fn render_playbar(
         IconName::Volume2
     };
     let led_color = palette.signal_color(playback.signal_path.overall_quality());
-    let (title, subtitle, artwork_path) = match playback.current_track.as_ref() {
+    let (title, subtitle, artwork_path, waveform) = match playback.current_track.as_ref() {
         Some(track) => {
             let badge = track.format.display_badge();
-            let sub = match track.artist.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let sub = match track
+                .artist
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 Some(artist) => format!("{artist} · {badge}"),
                 None => badge,
             };
-            (track.title.clone(), sub, track.artwork_path.as_deref())
+            (
+                track.title.clone(),
+                sub,
+                track.artwork_path.as_deref(),
+                track.waveform.as_slice(),
+            )
         }
-        None => ("Nothing Playing".into(), "Open an audio file to begin".into(), None),
-    };
-    let ratio = if playback.duration_secs > 0.0 {
-        (playback.position_secs / playback.duration_secs).clamp(0.0, 1.0) as f32
-    } else {
-        0.0
+        None => (
+            "Nothing Playing".into(),
+            "Open an audio file to begin".into(),
+            None,
+            &[][..],
+        ),
     };
     let zone_label = playback
         .active_device
@@ -55,7 +72,7 @@ pub fn render_playbar(
         .items_center()
         .justify_between()
         .w_full()
-        .h(px(72.0))
+        .h(px(76.0))
         .flex_shrink_0()
         .px_4()
         .gap_4()
@@ -64,11 +81,17 @@ pub fn render_playbar(
         .border_color(palette.border_subtle)
         .child(
             div()
+                .id("pb-now-playing")
                 .flex()
                 .items_center()
                 .gap_3()
                 .w(px(280.0))
                 .min_w_0()
+                .rounded_md()
+                .p_1()
+                .cursor_pointer()
+                .hover(|s| s.bg(palette.bg_hover))
+                .on_click(move |_, w, cx| on_open_now_playing(w, cx))
                 .child(crate::views::artwork_box(artwork_path, 44.0, false, palette))
                 .child(
                     div()
@@ -99,8 +122,8 @@ pub fn render_playbar(
                 .flex_col()
                 .items_center()
                 .flex_1()
-                .max_w(px(560.0))
-                .gap_1p5()
+                .max_w(px(620.0))
+                .gap_1()
                 .child(
                     div()
                         .flex()
@@ -118,23 +141,19 @@ pub fn render_playbar(
                         .gap_2()
                         .text_xs()
                         .text_color(palette.text_secondary)
-                        .child(fmt_time(playback.position_secs))
-                        .child(
-                            div()
-                                .relative()
-                                .flex_1()
-                                .h(px(6.0))
-                                .rounded_full()
-                                .bg(palette.bg_surface)
-                                .overflow_hidden()
-                                .child(
-                                    div()
-                                        .h_full()
-                                        .w(relative(ratio))
-                                        .bg(palette.accent_primary),
-                                ),
-                        )
-                        .child(fmt_time(playback.duration_secs)),
+                        .child(div().w(px(36.0)).text_right().child(fmt_time(playback.position_secs)))
+                        .child(render_waveform_seekbar(
+                            "pb-waveform",
+                            waveform,
+                            playback.position_secs,
+                            playback.duration_secs,
+                            24.0,
+                            palette,
+                            hover_ratio,
+                            on_seek,
+                            on_hover_wf,
+                        ))
+                        .child(div().w(px(36.0)).child(fmt_time(playback.duration_secs))),
                 ),
         )
         .child(
@@ -162,8 +181,49 @@ pub fn render_playbar(
                         .child(div().size(px(8.0)).rounded_full().bg(led_color))
                         .child(icon(IconName::AudioWaveform, 14.0, palette.text_primary)),
                 )
-                .child(icon_pill("pb-queue", IconName::ListMusic, palette))
-                .child(icon_pill("pb-dsp", IconName::SlidersHorizontal, palette))
+                .child(
+                    div()
+                        .id("pb-queue")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(28.0))
+                        .rounded_md()
+                        .cursor_pointer()
+                        .when(queue_open, |el| el.bg(palette.accent_primary))
+                        .when(!queue_open, |el| {
+                            el.bg(palette.bg_surface)
+                                .border_1()
+                                .border_color(palette.border_subtle)
+                                .hover(|s| s.bg(palette.bg_hover))
+                        })
+                        .on_click(move |_, w, cx| on_toggle_queue(w, cx))
+                        .child(icon(
+                            IconName::ListMusic,
+                            14.0,
+                            if queue_open {
+                                rgb(0xFFFFFF)
+                            } else {
+                                palette.text_primary
+                            },
+                        )),
+                )
+                .child(
+                    div()
+                        .id("pb-display")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(28.0))
+                        .rounded_md()
+                        .cursor_pointer()
+                        .bg(palette.bg_surface)
+                        .border_1()
+                        .border_color(palette.border_subtle)
+                        .hover(|s| s.bg(palette.bg_hover))
+                        .on_click(move |_, w, cx| on_open_display(w, cx))
+                        .child(icon(IconName::Monitor, 14.0, palette.text_primary)),
+                )
                 .child(
                     div()
                         .id("pb-mute")
@@ -194,7 +254,7 @@ pub fn render_playbar(
                         .flex()
                         .items_center()
                         .gap_1p5()
-                        .max_w(px(124.0))
+                        .max_w(px(120.0))
                         .px_2()
                         .h(px(28.0))
                         .rounded_md()
@@ -242,18 +302,4 @@ fn transport_btn(
         })
         .on_click(move |_, window, cx| on_click(window, cx))
         .child(icon(name, icon_size, color))
-}
-
-fn icon_pill(id: &'static str, name: IconName, palette: Palette) -> impl IntoElement {
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .justify_center()
-        .size(px(28.0))
-        .rounded_md()
-        .bg(palette.bg_surface)
-        .border_1()
-        .border_color(palette.border_subtle)
-        .child(icon(name, 14.0, palette.text_secondary))
 }

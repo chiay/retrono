@@ -8,6 +8,26 @@ pub fn build_signal_path(
     processing_speed: Option<f32>,
     clipping: bool,
 ) -> SignalPath {
+    build_signal_path_with_leveling(
+        source,
+        dsd_strategy,
+        dsp_stages,
+        None,
+        output_stage,
+        processing_speed,
+        clipping,
+    )
+}
+
+pub fn build_signal_path_with_leveling(
+    source: AudioFormat,
+    dsd_strategy: DsdStrategy,
+    dsp_stages: &[String],
+    leveling_db: Option<f32>,
+    output_stage: SignalStage,
+    processing_speed: Option<f32>,
+    clipping: bool,
+) -> SignalPath {
     let source_quality = if source.is_lossy() {
         SignalQuality::LowQuality
     } else {
@@ -21,7 +41,8 @@ pub fn build_signal_path(
     }];
 
     let is_dsd = matches!(source.encoding, SampleEncoding::Dsd { .. });
-    let has_dsp = !dsp_stages.is_empty();
+    let has_leveling = leveling_db.is_some_and(|g| g.abs() > 0.01);
+    let has_dsp = !dsp_stages.is_empty() || has_leveling;
 
     if is_dsd {
         match (dsd_strategy, has_dsp) {
@@ -69,6 +90,14 @@ pub fn build_signal_path(
         stages.push(SignalStage {
             name: name.clone(),
             detail: "64-bit Float DSP".into(),
+            quality: SignalQuality::Enhanced,
+        });
+    }
+
+    if let Some(gain_db) = leveling_db.filter(|g| g.abs() > 0.01) {
+        stages.push(SignalStage {
+            name: "Volume Leveling".into(),
+            detail: format!("{gain_db:+.1} dB"),
             quality: SignalQuality::Enhanced,
         });
     }

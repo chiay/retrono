@@ -160,6 +160,16 @@ pub struct TrackMeta {
     pub album: Option<String>,
     #[serde(default)]
     pub artwork_path: Option<PathBuf>,
+    #[serde(default)]
+    pub track_id: Option<i64>,
+    #[serde(default)]
+    pub lufs: Option<f64>,
+    #[serde(default)]
+    pub true_peak_db: Option<f64>,
+    #[serde(default)]
+    pub dynamic_range: Option<f64>,
+    #[serde(default)]
+    pub waveform: Vec<u8>,
     pub format: AudioFormat,
     pub duration_secs: f64,
 }
@@ -173,6 +183,10 @@ pub struct PlaybackState {
     pub duration_secs: f64,
     pub volume: f32,
     pub muted: bool,
+    #[serde(default)]
+    pub volume_leveling_db: Option<f32>,
+    #[serde(default)]
+    pub crossfade_secs: f32,
     pub output_config: OutputConfig,
     pub active_device: Option<String>,
     pub signal_path: SignalPath,
@@ -188,6 +202,8 @@ impl Default for PlaybackState {
             duration_secs: 0.0,
             volume: 1.0,
             muted: false,
+            volume_leveling_db: None,
+            crossfade_secs: 0.0,
             output_config: OutputConfig::default(),
             active_device: None,
             signal_path: SignalPath::default(),

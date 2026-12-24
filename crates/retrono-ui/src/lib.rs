@@ -1,11 +1,14 @@
 mod device_picker;
 mod icons;
+mod media_controls;
 mod playbar;
+mod queue_panel;
 mod shell;
 mod sidebar;
 mod signal_path;
 mod theme;
 mod views;
+mod waveform;
 
 use gpui_kit::{component::TitleBar, *};
 use retrono_server::CoreHandle;

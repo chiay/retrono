@@ -1,8 +1,9 @@
 use crate::schema::{db_err, parse_rgb};
 use retrono_core::{
     AlbumDetail, AlbumSummary, AlbumVersionInfo, ArtistDetail, ArtistSummary, CoreError,
-    CoreResult, FolderEntry, GenreSummary, LibrarySnapshot, LibraryStats, SearchResults,
-    StorageRoot, TrackRow,
+    CoreResult, FolderEntry, GenreSummary, HistoryEntry, LibrarySnapshot, LibraryStats,
+    ListenLaterItem, PlayActionPrefs, PlaylistSummary, Profile, QueueEntry, SearchResults,
+    StorageRoot, TrackAnalysis, TrackRow, UserStateSnapshot,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::HashMap;
@@ -564,5 +565,268 @@ pub fn snapshot(conn: &Connection) -> CoreResult<LibrarySnapshot> {
         tracks: list_tracks(conn, 50_000)?,
         artists: list_artists(conn)?,
         genres: list_genres(conn)?,
+    })
+}
+
+pub fn track_analysis_by_path(conn: &Connection, path: &Path) -> CoreResult<Option<TrackAnalysis>> {
+    let path_str = path.to_string_lossy().to_string();
+    let row = conn
+        .query_row(
+            "SELECT a.track_id, a.lufs_integrated, a.album_lufs, a.true_peak_db, a.dynamic_range,
+                    a.silence_start_ms, a.silence_end_ms, a.waveform_blob
+             FROM files f
+             JOIN tracks t ON t.file_id = f.id
+             JOIN audio_analysis a ON a.track_id = t.id
+             WHERE f.path = ?1",
+            params![path_str],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, Option<f64>>(1)?.unwrap_or(-70.0),
+                    r.get::<_, Option<f64>>(2)?,
+                    r.get::<_, Option<f64>>(3)?.unwrap_or(-96.0),
+                    r.get::<_, Option<f64>>(4)?.unwrap_or(0.0),
+                    r.get::<_, Option<i64>>(5)?.unwrap_or(0) as u64,
+                    r.get::<_, Option<i64>>(6)?.unwrap_or(0) as u64,
+                    r.get::<_, Option<Vec<u8>>>(7)?.unwrap_or_default(),
+                ))
+            },
+        )
+        .optional()
+        .map_err(db_err)?;
+    Ok(row.map(
+        |(
+            track_id,
+            lufs_integrated,
+            album_lufs,
+            true_peak_db,
+            dynamic_range,
+            silence_start_ms,
+            silence_end_ms,
+            waveform,
+        )| TrackAnalysis {
+            track_id,
+            lufs_integrated,
+            album_lufs,
+            true_peak_db,
+            dynamic_range,
+            silence_start_ms,
+            silence_end_ms,
+            waveform,
+            embedding: Vec::new(),
+        },
+    ))
+}
+
+pub fn track_info_by_path(conn: &Connection, path: &Path) -> CoreResult<Option<QueueEntry>> {
+    let path_str = path.to_string_lossy().to_string();
+    conn.query_row(
+        "SELECT t.id, t.title, t.artist_name, a.title, a.artwork_path, t.duration_secs, t.format_badge
+         FROM files f
+         JOIN tracks t ON t.file_id = f.id
+         JOIN albums a ON a.id = t.album_id
+         WHERE f.path = ?1",
+        params![path_str],
+        |r| {
+            Ok(QueueEntry {
+                path: path.to_path_buf(),
+                track_id: Some(r.get(0)?),
+                title: r.get(1)?,
+                artist: r.get(2)?,
+                album: r.get(3)?,
+                artwork_path: r.get::<_, Option<String>>(4)?.map(PathBuf::from),
+                duration_secs: r.get(5)?,
+                format_badge: r.get(6)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(db_err)
+}
+
+pub fn list_unanalyzed_tracks(conn: &Connection, limit: usize) -> CoreResult<Vec<(i64, i64, PathBuf)>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT t.id, t.album_id, f.path
+             FROM tracks t
+             JOIN files f ON f.id = t.file_id
+             WHERE t.id NOT IN (SELECT track_id FROM audio_analysis)
+             ORDER BY t.id ASC
+             LIMIT ?1",
+        )
+        .map_err(db_err)?;
+    let rows = stmt
+        .query_map(params![limit as i64], |r| {
+            Ok((r.get(0)?, r.get(1)?, PathBuf::from(r.get::<_, String>(2)?)))
+        })
+        .map_err(db_err)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(db_err)
+}
+
+pub fn album_track_lufs(conn: &Connection, album_id: i64) -> CoreResult<Vec<f64>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT a.lufs_integrated
+             FROM audio_analysis a
+             JOIN tracks t ON t.id = a.track_id
+             WHERE t.album_id = ?1 AND a.lufs_integrated IS NOT NULL",
+        )
+        .map_err(db_err)?;
+    let rows = stmt
+        .query_map(params![album_id], |r| r.get::<_, f64>(0))
+        .map_err(db_err)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(db_err)
+}
+
+pub fn similar_tracks(conn: &Connection, track_id: i64, limit: usize) -> CoreResult<Vec<(i64, f32)>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT track_id, distance
+             FROM vec_tracks
+             WHERE embedding MATCH (SELECT embedding FROM vec_tracks WHERE track_id = ?1)
+               AND k = ?2",
+        )
+        .map_err(db_err)?;
+    let rows = stmt
+        .query_map(params![track_id, limit as i64], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, f32>(1)?))
+        })
+        .map_err(db_err)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(db_err)
+}
+
+pub fn playlist_paths(conn: &Connection, playlist_id: i64) -> CoreResult<Vec<PathBuf>> {
+    let mut stmt = conn
+        .prepare("SELECT path FROM playlist_items WHERE playlist_id = ?1 ORDER BY position ASC")
+        .map_err(db_err)?;
+    let rows = stmt
+        .query_map(params![playlist_id], |r| {
+            Ok(PathBuf::from(r.get::<_, String>(0)?))
+        })
+        .map_err(db_err)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(db_err)
+}
+
+pub fn get_pref(conn: &Connection, key: &str) -> CoreResult<Option<String>> {
+    conn.query_row(
+        "SELECT value FROM kv_prefs WHERE key = ?1",
+        params![key],
+        |r| r.get(0),
+    )
+    .optional()
+    .map_err(db_err)
+}
+
+pub fn user_state_snapshot(
+    conn: &Connection,
+    active_profile_id: i64,
+    play_actions: PlayActionPrefs,
+) -> CoreResult<UserStateSnapshot> {
+    let mut prof_stmt = conn
+        .prepare("SELECT id, name, created_at FROM profiles ORDER BY id ASC")
+        .map_err(db_err)?;
+    let profiles: Vec<Profile> = prof_stmt
+        .query_map([], |r| {
+            Ok(Profile {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                created_at: r.get(2)?,
+            })
+        })
+        .map_err(db_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(db_err)?;
+
+    let mut ll_stmt = conn
+        .prepare(
+            "SELECT l.id, l.profile_id, l.entity_type, l.entity_id, l.added_at,
+                    CASE WHEN l.entity_type = 'album' THEN COALESCE(a.title, 'Album')
+                         ELSE COALESCE(t.title, 'Track') END,
+                    CASE WHEN l.entity_type = 'album' THEN COALESCE(a.artist_name, '')
+                         ELSE COALESCE(t.artist_name, '') END,
+                    CASE WHEN l.entity_type = 'album' THEN a.artwork_path
+                         ELSE ta.artwork_path END
+             FROM listen_later l
+             LEFT JOIN albums a ON l.entity_type = 'album' AND a.id = l.entity_id
+             LEFT JOIN tracks t ON l.entity_type = 'track' AND t.id = l.entity_id
+             LEFT JOIN albums ta ON t.album_id = ta.id
+             WHERE l.profile_id = ?1
+             ORDER BY l.added_at DESC",
+        )
+        .map_err(db_err)?;
+    let listen_later: Vec<ListenLaterItem> = ll_stmt
+        .query_map(params![active_profile_id], |r| {
+            Ok(ListenLaterItem {
+                id: r.get(0)?,
+                profile_id: r.get(1)?,
+                entity_type: r.get(2)?,
+                entity_id: r.get(3)?,
+                added_at: r.get(4)?,
+                title: r.get(5)?,
+                subtitle: r.get(6)?,
+                artwork_path: r.get::<_, Option<String>>(7)?.map(PathBuf::from),
+            })
+        })
+        .map_err(db_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(db_err)?;
+
+    let mut h_stmt = conn
+        .prepare(
+            "SELECT id, profile_id, track_id, path, title, artist_name, album_title, artwork_path, duration_secs, played_at
+             FROM play_history
+             WHERE profile_id = ?1
+             ORDER BY played_at DESC, id DESC
+             LIMIT 200",
+        )
+        .map_err(db_err)?;
+    let history: Vec<HistoryEntry> = h_stmt
+        .query_map(params![active_profile_id], |r| {
+            Ok(HistoryEntry {
+                id: r.get(0)?,
+                profile_id: r.get(1)?,
+                track_id: r.get(2)?,
+                path: PathBuf::from(r.get::<_, String>(3)?),
+                title: r.get(4)?,
+                artist_name: r.get(5)?,
+                album_title: r.get(6)?,
+                artwork_path: r.get::<_, Option<String>>(7)?.map(PathBuf::from),
+                duration_secs: r.get(8)?,
+                played_at: r.get(9)?,
+            })
+        })
+        .map_err(db_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(db_err)?;
+
+    let mut pl_stmt = conn
+        .prepare(
+            "SELECT p.id, p.name, p.created_at,
+                    (SELECT COUNT(*) FROM playlist_items i WHERE i.playlist_id = p.id)
+             FROM playlists p
+             WHERE p.profile_id = ?1
+             ORDER BY p.created_at DESC",
+        )
+        .map_err(db_err)?;
+    let playlists: Vec<PlaylistSummary> = pl_stmt
+        .query_map(params![active_profile_id], |r| {
+            Ok(PlaylistSummary {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                created_at: r.get(2)?,
+                track_count: r.get::<_, i64>(3)? as u64,
+            })
+        })
+        .map_err(db_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(db_err)?;
+
+    Ok(UserStateSnapshot {
+        profiles,
+        active_profile_id,
+        listen_later,
+        history,
+        playlists,
+        play_actions,
     })
 }

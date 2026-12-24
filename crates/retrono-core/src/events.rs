@@ -1,3 +1,6 @@
+use crate::analysis::{
+    PlayActionPrefs, QueueSnapshot, UserStateSnapshot, VolumeLevelingConfig,
+};
 use crate::audio::{DeviceInfo, OutputConfig, PlaybackState};
 use crate::library::{
     AlbumDetail, ArtistDetail, FolderEntry, LibrarySnapshot, SearchResults,
@@ -38,6 +41,33 @@ pub enum CoreCommand {
     LoadArtistDetail(i64),
     LoadFolder(Option<PathBuf>),
     SearchLibrary(String),
+    QueuePlayNext(Vec<PathBuf>),
+    QueueAddEnd(Vec<PathBuf>),
+    QueueJumpTo(usize),
+    QueueRemove(usize),
+    QueueMove {
+        from: usize,
+        to: usize,
+    },
+    QueueClear,
+    ToggleShuffle,
+    CycleRepeat,
+    SaveQueueAsPlaylist(String),
+    PlayPlaylist(i64),
+    SetCrossfadeSecs(f32),
+    SetVolumeLeveling(VolumeLevelingConfig),
+    SetSleepTimer(Option<u64>),
+    AnalyzeLibrary,
+    AnalyzeTrack(PathBuf),
+    CreateProfile(String),
+    SwitchProfile(i64),
+    AddListenLater {
+        entity_type: String,
+        entity_id: i64,
+    },
+    RemoveListenLater(i64),
+    ClearHistory,
+    SetPlayActions(PlayActionPrefs),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -56,6 +86,13 @@ pub enum CoreEvent {
         scanning: bool,
         scanned_files: u64,
         total_files: u64,
+    },
+    QueueUpdated(QueueSnapshot),
+    UserStateUpdated(UserStateSnapshot),
+    AnalysisProgress {
+        analyzing: bool,
+        analyzed: u64,
+        total: u64,
     },
     Error(String),
 }

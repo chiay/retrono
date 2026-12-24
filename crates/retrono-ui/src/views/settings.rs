@@ -1,16 +1,45 @@
 use crate::{icons::icon, theme::Palette};
-use gpui_kit::{assets::IconName, *};
-use retrono_core::StorageRoot;
+use gpui_kit::{assets::IconName, prelude::FluentBuilder, *};
+use retrono_core::{
+    PlayAction, StorageRoot, UserStateSnapshot, VolumeLevelingConfig, VolumeLevelingMode,
+};
 
+const CROSSFADE_PRESETS: &[f32] = &[0.0, 2.0, 5.0, 8.0];
+const LEVELING_MODES: &[VolumeLevelingMode] = &[
+    VolumeLevelingMode::Off,
+    VolumeLevelingMode::Track,
+    VolumeLevelingMode::Album,
+    VolumeLevelingMode::Auto,
+];
+const PLAY_ACTIONS: &[PlayAction] = &[
+    PlayAction::PlayNow,
+    PlayAction::PlayNext,
+    PlayAction::AddToQueue,
+    PlayAction::Shuffle,
+];
+
+#[allow(clippy::too_many_arguments)]
 pub fn render_settings(
     roots: &[StorageRoot],
     scanning: bool,
     scanned_files: u64,
     scan_total: u64,
+    analyzing: bool,
+    analyzed_files: u64,
+    analysis_total: u64,
+    volume_leveling: &VolumeLevelingConfig,
+    crossfade_secs: f32,
+    user_state: &UserStateSnapshot,
     palette: Palette,
     on_add_folder: impl Fn(&mut Window, &mut App) + 'static,
     on_remove_folder: impl Fn(i64, &mut Window, &mut App) + Clone + 'static,
     on_rescan: impl Fn(&mut Window, &mut App) + 'static,
+    on_analyze: impl Fn(&mut Window, &mut App) + 'static,
+    on_set_leveling: impl Fn(VolumeLevelingMode, &mut Window, &mut App) + Clone + 'static,
+    on_set_crossfade: impl Fn(f32, &mut Window, &mut App) + Clone + 'static,
+    on_set_play_action: impl Fn(PlayAction, &mut Window, &mut App) + Clone + 'static,
+    on_switch_profile: impl Fn(i64, &mut Window, &mut App) + Clone + 'static,
+    on_create_profile: impl Fn(&mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let mut root_list = div().flex().flex_col().gap_2();
     if roots.is_empty() {
@@ -75,6 +104,84 @@ pub fn render_settings(
         }
     }
 
+    let mut leveling_row = div().flex().items_center().gap_1p5();
+    for (i, &mode) in LEVELING_MODES.iter().enumerate() {
+        let active = volume_leveling.mode == mode;
+        let cb = on_set_leveling.clone();
+        leveling_row = leveling_row.child(chip_btn(
+            ("lvl-mode", i).into(),
+            mode.label(),
+            active,
+            palette,
+            move |w, cx| cb(mode, w, cx),
+        ));
+    }
+
+    let mut crossfade_row = div().flex().items_center().gap_1p5();
+    for (i, &secs) in CROSSFADE_PRESETS.iter().enumerate() {
+        let active = (crossfade_secs - secs).abs() < 0.1;
+        let cb = on_set_crossfade.clone();
+        let label = if secs <= 0.0 {
+            "Off".into()
+        } else {
+            format!("{}s", secs as u32)
+        };
+        crossfade_row = crossfade_row.child(chip_btn(
+            ("xf-preset", i).into(),
+            label,
+            active,
+            palette,
+            move |w, cx| cb(secs, w, cx),
+        ));
+    }
+
+    let mut action_row = div().flex().items_center().gap_1p5();
+    for (i, &act) in PLAY_ACTIONS.iter().enumerate() {
+        let active = user_state.play_actions.album == act;
+        let cb = on_set_play_action.clone();
+        action_row = action_row.child(chip_btn(
+            ("pa-mode", i).into(),
+            act.label(),
+            active,
+            palette,
+            move |w, cx| cb(act, w, cx),
+        ));
+    }
+
+    let mut prof_row = div().flex().flex_wrap().items_center().gap_2();
+    for (i, p) in user_state.profiles.iter().enumerate() {
+        let active = p.id == user_state.active_profile_id;
+        let id = p.id;
+        let cb = on_switch_profile.clone();
+        prof_row = prof_row.child(chip_btn(
+            ("prof-btn", i).into(),
+            p.name.clone(),
+            active,
+            palette,
+            move |w, cx| cb(id, w, cx),
+        ));
+    }
+    prof_row = prof_row.child(
+        div()
+            .id("prof-new")
+            .flex()
+            .items_center()
+            .gap_1()
+            .px_2p5()
+            .py_1()
+            .rounded_md()
+            .cursor_pointer()
+            .bg(palette.bg_surface)
+            .border_1()
+            .border_color(palette.border_subtle)
+            .text_xs()
+            .text_color(palette.accent_primary)
+            .hover(|s| s.bg(palette.bg_hover))
+            .on_click(move |_, w, cx| on_create_profile(w, cx))
+            .child(icon(IconName::Plus, 13.0, palette.accent_primary))
+            .child("New Profile"),
+    );
+
     div()
         .id("view-settings")
         .flex()
@@ -89,59 +196,182 @@ pub fn render_settings(
                 .text_2xl()
                 .font_weight(FontWeight::BOLD)
                 .text_color(palette.text_primary)
-                .child("Settings · Storage"),
+                .child("Settings"),
         )
         .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(
-                    div()
-                        .id("set-add-folder")
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .px_3()
-                        .py_2()
-                        .rounded_md()
-                        .cursor_pointer()
-                        .bg(palette.accent_primary)
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(0xFFFFFF))
-                        .on_click(move |_, w, cx| on_add_folder(w, cx))
-                        .child(icon(IconName::FolderOpen, 14.0, rgb(0xFFFFFF)))
-                        .child("Add Watched Folder"),
-                )
-                .child(
-                    div()
-                        .id("set-rescan")
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .px_3()
-                        .py_2()
-                        .rounded_md()
-                        .cursor_pointer()
-                        .bg(palette.bg_surface)
-                        .border_1()
-                        .border_color(palette.border_subtle)
-                        .text_xs()
-                        .text_color(palette.text_primary)
-                        .hover(|s| s.bg(palette.bg_hover))
-                        .on_click(move |_, w, cx| on_rescan(w, cx))
-                        .child(icon(IconName::Radio, 14.0, palette.text_primary))
-                        .child(if scanning {
-                            if scan_total > 0 {
-                                format!("Scanning ({scanned_files}/{scan_total})...")
-                            } else {
-                                "Scanning...".into()
-                            }
-                        } else {
-                            "Rescan Library".into()
-                        }),
-                ),
+            section_card(
+                "Storage",
+                palette,
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("set-add-folder")
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .px_3()
+                                    .py_2()
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .bg(palette.accent_primary)
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(0xFFFFFF))
+                                    .on_click(move |_, w, cx| on_add_folder(w, cx))
+                                    .child(icon(IconName::FolderOpen, 14.0, rgb(0xFFFFFF)))
+                                    .child("Add Watched Folder"),
+                            )
+                            .child(
+                                div()
+                                    .id("set-rescan")
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .px_3()
+                                    .py_2()
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .bg(palette.bg_sidebar)
+                                    .border_1()
+                                    .border_color(palette.border_subtle)
+                                    .text_xs()
+                                    .text_color(palette.text_primary)
+                                    .hover(|s| s.bg(palette.bg_hover))
+                                    .on_click(move |_, w, cx| on_rescan(w, cx))
+                                    .child(icon(IconName::Radio, 14.0, palette.text_primary))
+                                    .child(if scanning {
+                                        if scan_total > 0 {
+                                            format!("Scanning ({scanned_files}/{scan_total})...")
+                                        } else {
+                                            "Scanning...".into()
+                                        }
+                                    } else {
+                                        "Rescan Library".into()
+                                    }),
+                            ),
+                    )
+                    .child(root_list),
+            ),
         )
-        .child(root_list)
+        .child(
+            section_card(
+                "Playback & Audio Analysis",
+                palette,
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(setting_row("Volume Leveling", leveling_row, palette))
+                    .child(setting_row("Crossfade", crossfade_row, palette))
+                    .child(setting_row("Default Play Action", action_row, palette))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_4()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(palette.text_secondary)
+                                    .child("Loudness, True Peak, DR, Waveforms & 23D Vectors"),
+                            )
+                            .child(
+                                div()
+                                    .id("set-analyze")
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .bg(palette.bg_sidebar)
+                                    .border_1()
+                                    .border_color(palette.border_subtle)
+                                    .text_xs()
+                                    .text_color(palette.text_primary)
+                                    .hover(|s| s.bg(palette.bg_hover))
+                                    .on_click(move |_, w, cx| on_analyze(w, cx))
+                                    .child(icon(IconName::AudioWaveform, 13.0, palette.text_primary))
+                                    .child(if analyzing {
+                                        if analysis_total > 0 {
+                                            format!("Analyzing ({analyzed_files}/{analysis_total})...")
+                                        } else {
+                                            "Analyzing...".into()
+                                        }
+                                    } else {
+                                        "Analyze Library".into()
+                                    }),
+                            ),
+                    ),
+            ),
+        )
+        .child(section_card("Local Profiles", palette, prof_row))
+}
+
+fn section_card(title: &'static str, palette: Palette, body: impl IntoElement) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .p_5()
+        .gap_3()
+        .rounded_lg()
+        .bg(palette.bg_surface)
+        .border_1()
+        .border_color(palette.border_subtle)
+        .child(
+            div()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(palette.text_primary)
+                .child(title),
+        )
+        .child(body)
+}
+
+fn setting_row(label: &'static str, control: impl IntoElement, palette: Palette) -> impl IntoElement {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_4()
+        .child(div().text_xs().text_color(palette.text_secondary).child(label))
+        .child(control)
+}
+
+fn chip_btn(
+    id: ElementId,
+    label: impl Into<SharedString>,
+    active: bool,
+    palette: Palette,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .px_2p5()
+        .py_1()
+        .rounded_md()
+        .cursor_pointer()
+        .text_xs()
+        .when(active, |el| {
+            el.bg(palette.accent_primary).text_color(rgb(0xFFFFFF))
+        })
+        .when(!active, |el| {
+            el.bg(palette.bg_sidebar)
+                .border_1()
+                .border_color(palette.border_subtle)
+                .text_color(palette.text_secondary)
+                .hover(|s| s.bg(palette.bg_hover))
+        })
+        .on_click(move |_, w, cx| on_click(w, cx))
+        .child(label.into())
 }

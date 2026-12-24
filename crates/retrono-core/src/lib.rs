@@ -1,8 +1,15 @@
+pub mod analysis;
 pub mod audio;
 pub mod events;
 pub mod library;
 pub mod nav;
 pub mod traits;
+
+pub use analysis::{
+    ACOUSTIC_DIMS, HistoryEntry, ListenLaterItem, PlayAction, PlayActionPrefs, PlaylistSummary,
+    Profile, QueueEntry, QueueSnapshot, RepeatMode, TrackAnalysis, UserStateSnapshot,
+    VolumeLevelingConfig, VolumeLevelingMode, WAVEFORM_BINS,
+};
 
 pub use audio::{
     AudioFormat, Codec, DeviceInfo, DsdStrategy, OutputConfig, OutputMode, PlaybackState,

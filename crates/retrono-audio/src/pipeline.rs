@@ -1,6 +1,6 @@
 use crate::decoder::dsd::{dsd_to_pcm_decimate, pack_dop_v11};
 use crate::decoder::open_decoder;
-use crate::signal_path::build_signal_path;
+use crate::signal_path::build_signal_path_with_leveling;
 use retrono_core::{
     AudioDecoder, AudioFormat, DecodedChunk, DsdStrategy, DspStage, OutputBackend, OutputConfig,
     PlaybackState, SampleEncoding, SignalPath, TrackMeta,
@@ -8,6 +8,7 @@ use retrono_core::{
 use retrono_dsp::DspChain;
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::collections::VecDeque;
+use std::f64::consts::FRAC_PI_2;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -26,6 +27,10 @@ pub enum EngineCtrl {
     SetVolume(f32),
     SetMuted(bool),
     QueueNext(PathBuf),
+    ReplaceQueue(VecDeque<PathBuf>),
+    SetRepeatOne(bool),
+    SetCrossfadeSecs(f32),
+    SetLevelingGainDb(f32),
 }
 
 pub struct ActivePipeline {
@@ -37,6 +42,7 @@ pub struct ActivePipeline {
 }
 
 impl ActivePipeline {
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn(
         initial_path: PathBuf,
         initial_queue: VecDeque<PathBuf>,
@@ -44,6 +50,9 @@ impl ActivePipeline {
         mut backend: Box<dyn OutputBackend>,
         initial_volume: f32,
         initial_muted: bool,
+        initial_crossfade_secs: f32,
+        initial_leveling_db: f32,
+        initial_repeat_one: bool,
         on_update: Arc<dyn Fn(PlaybackState) + Send + Sync>,
     ) -> Self {
         let (ctrl_tx, ctrl_rx) = flume::unbounded();
@@ -52,11 +61,20 @@ impl ActivePipeline {
         let played_frames = Arc::new(AtomicU64::new(0));
         let volume_bits = Arc::new(AtomicU32::new(initial_volume.to_bits()));
         let muted = Arc::new(AtomicBool::new(initial_muted));
+        let crossfade_bits = Arc::new(AtomicU32::new(initial_crossfade_secs.max(0.0).to_bits()));
+        let leveling_bits = Arc::new(AtomicU32::new(initial_leveling_db.to_bits()));
+        let repeat_one = Arc::new(AtomicBool::new(initial_repeat_one));
 
         let initial_state = PlaybackState {
             playing: true,
             volume: initial_volume,
             muted: initial_muted,
+            volume_leveling_db: if initial_leveling_db.abs() > 0.01 {
+                Some(initial_leveling_db)
+            } else {
+                None
+            },
+            crossfade_secs: initial_crossfade_secs.max(0.0),
             output_config: output_config.clone(),
             queue_len: initial_queue.len(),
             ..Default::default()
@@ -68,6 +86,9 @@ impl ActivePipeline {
         let played_c = played_frames.clone();
         let vol_c = volume_bits.clone();
         let muted_c = muted.clone();
+        let xf_c = crossfade_bits.clone();
+        let lvl_c = leveling_bits.clone();
+        let rep_c = repeat_one.clone();
         let state_c = state.clone();
 
         let join = std::thread::Builder::new()
@@ -84,6 +105,9 @@ impl ActivePipeline {
                     played_c,
                     vol_c,
                     muted_c,
+                    xf_c,
+                    lvl_c,
+                    rep_c,
                     state_c,
                     on_update,
                 );
@@ -160,6 +184,15 @@ fn stream_format_for_output(source: AudioFormat, dsd_strategy: DsdStrategy) -> A
     }
 }
 
+fn leveling_opt(bits: &AtomicU32) -> Option<f32> {
+    let g = f32::from_bits(bits.load(Ordering::Relaxed));
+    if g.is_finite() && g.abs() > 0.01 {
+        Some(g)
+    } else {
+        None
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_pipeline(
     first_path: PathBuf,
@@ -172,10 +205,14 @@ fn run_pipeline(
     played_frames: Arc<AtomicU64>,
     volume_bits: Arc<AtomicU32>,
     muted: Arc<AtomicBool>,
+    crossfade_bits: Arc<AtomicU32>,
+    leveling_bits: Arc<AtomicU32>,
+    repeat_one: Arc<AtomicBool>,
     state: Arc<Mutex<PlaybackState>>,
     on_update: Arc<dyn Fn(PlaybackState) + Send + Sync>,
 ) {
     let mut current_path = first_path;
+    let mut preopened: Option<(PathBuf, Box<dyn AudioDecoder>, Vec<i32>)> = None;
     let mut active_out_fmt: Option<AudioFormat> = None;
 
     let (mut prod, mut cons): (Producer<i32>, Consumer<i32>) =
@@ -190,16 +227,34 @@ fn run_pipeline(
             break;
         }
 
-        let mut decoder: Box<dyn AudioDecoder> = match open_decoder(&current_path) {
-            Ok(d) => d,
-            Err(_) => break,
+        let (mut decoder, mut decoded_frames, mut initial_tail): (
+            Box<dyn AudioDecoder>,
+            u64,
+            Vec<i32>,
+        ) = if let Some((p, d, tail)) = preopened.take() {
+            current_path = p;
+            (d, 0, tail)
+        } else {
+            match open_decoder(&current_path) {
+                Ok(d) => (d, 0, Vec::new()),
+                Err(_) => break,
+            }
         };
+
         let src_fmt = decoder.format();
         let out_fmt = stream_format_for_output(src_fmt, config.dsd_strategy);
+        let duration_secs = decoder.duration_secs();
+        let total_est_frames = (duration_secs * out_fmt.sample_rate as f64) as u64;
+        let is_dsd = matches!(src_fmt.encoding, SampleEncoding::Dsd { .. });
 
         // Only drain/reopen hardware when the format changes (same-format tracks splice gaplessly).
         if active_out_fmt != Some(out_fmt) {
-            drain_ring(&mut cons, backend, active_out_fmt.map(|f| f.channels as usize).unwrap_or(2), &mut consume_buf);
+            drain_ring(
+                &mut cons,
+                backend,
+                active_out_fmt.map(|f| f.channels as usize).unwrap_or(2),
+                &mut consume_buf,
+            );
             if active_out_fmt.is_some() && config.resync_delay_ms > 0 {
                 std::thread::sleep(Duration::from_millis(config.resync_delay_ms as u64));
             }
@@ -207,11 +262,16 @@ fn run_pipeline(
                 Ok(stage) => stage,
                 Err(_) => break,
             };
-            let dsp_names = if dsp.is_empty() { Vec::new() } else { vec!["Retrono DSP".into()] };
-            let path: SignalPath = build_signal_path(
+            let dsp_names = if dsp.is_empty() {
+                Vec::new()
+            } else {
+                vec!["Retrono DSP".into()]
+            };
+            let path: SignalPath = build_signal_path_with_leveling(
                 src_fmt,
                 config.dsd_strategy,
                 &dsp_names,
+                leveling_opt(&leveling_bits),
                 out_stage.clone(),
                 None,
                 false,
@@ -223,7 +283,11 @@ fn run_pipeline(
             }
             active_out_fmt = Some(out_fmt);
         } else {
-            let dsp_names = if dsp.is_empty() { Vec::new() } else { vec!["Retrono DSP".into()] };
+            let dsp_names = if dsp.is_empty() {
+                Vec::new()
+            } else {
+                vec!["Retrono DSP".into()]
+            };
             let mut s = state.lock().unwrap();
             let out_stage = s
                 .signal_path
@@ -235,36 +299,63 @@ fn run_pipeline(
                     detail: "Output".into(),
                     quality: retrono_core::SignalQuality::Lossless,
                 });
-            s.signal_path = build_signal_path(
+            s.signal_path = build_signal_path_with_leveling(
                 src_fmt,
                 config.dsd_strategy,
                 &dsp_names,
+                leveling_opt(&leveling_bits),
                 out_stage,
                 None,
                 false,
             );
         }
 
+        // Preserve crossfade-preloaded frames on transition when next track already started.
+        let mut fade_ctx: Option<CrossfadeState> = None;
+        let mut xf_handed_off = false;
+
         played_frames.store(0, Ordering::Relaxed);
         {
             let mut s = state.lock().unwrap();
             s.playing = !paused.load(Ordering::Relaxed);
-            s.duration_secs = decoder.duration_secs();
+            s.duration_secs = duration_secs;
             s.position_secs = 0.0;
             s.queue_len = queue.len();
+            s.volume_leveling_db = leveling_opt(&leveling_bits);
+            s.crossfade_secs = f32::from_bits(crossfade_bits.load(Ordering::Relaxed));
             s.current_track = Some(TrackMeta {
                 path: current_path.clone(),
                 title: title_from_path(&current_path),
                 artist: None,
                 album: None,
                 artwork_path: None,
+                track_id: None,
+                lufs: None,
+                true_peak_db: None,
+                dynamic_range: None,
+                waveform: Vec::new(),
                 format: src_fmt,
-                duration_secs: decoder.duration_secs(),
+                duration_secs,
             });
             on_update(s.clone());
         }
 
         let channels = out_fmt.channels.max(1) as usize;
+        if !initial_tail.is_empty() {
+            decoded_frames += (initial_tail.len() / channels) as u64;
+            push_all(
+                &mut prod,
+                &initial_tail,
+                &mut cons,
+                backend,
+                channels,
+                &mut consume_buf,
+                &played_frames,
+                &volume_bits,
+                &muted,
+            );
+            initial_tail.clear();
+        }
         let mut eof = false;
 
         while !eof && !stopped.load(Ordering::Acquire) {
@@ -289,7 +380,10 @@ fn run_pipeline(
                         if decoder.seek(pos).is_ok() {
                             while cons.pop().is_ok() {}
                             let div = out_fmt.sample_rate as f64;
-                            played_frames.store((pos.max(0.0) * div) as u64, Ordering::Relaxed);
+                            let target_frame = (pos.max(0.0) * div) as u64;
+                            played_frames.store(target_frame, Ordering::Relaxed);
+                            decoded_frames = target_frame;
+                            fade_ctx = None;
                             let mut s = state.lock().unwrap();
                             s.position_secs = pos.clamp(0.0, s.duration_secs);
                             on_update(s.clone());
@@ -314,12 +408,54 @@ fn run_pipeline(
                         s.queue_len = queue.len();
                         on_update(s.clone());
                     }
+                    EngineCtrl::ReplaceQueue(next_q) => {
+                        queue = next_q;
+                        fade_ctx = None;
+                        let mut s = state.lock().unwrap();
+                        s.queue_len = queue.len();
+                        on_update(s.clone());
+                    }
+                    EngineCtrl::SetRepeatOne(rep) => {
+                        repeat_one.store(rep, Ordering::Relaxed);
+                        if rep {
+                            fade_ctx = None;
+                        }
+                    }
+                    EngineCtrl::SetCrossfadeSecs(secs) => {
+                        let clamped = secs.max(0.0);
+                        crossfade_bits.store(clamped.to_bits(), Ordering::Relaxed);
+                        let mut s = state.lock().unwrap();
+                        s.crossfade_secs = clamped;
+                        on_update(s.clone());
+                    }
+                    EngineCtrl::SetLevelingGainDb(db) => {
+                        leveling_bits.store(db.to_bits(), Ordering::Relaxed);
+                        let mut s = state.lock().unwrap();
+                        s.volume_leveling_db = leveling_opt(&leveling_bits);
+                        if let Some(out_stage) = s.signal_path.stages.last().cloned() {
+                            let dsp_names = if dsp.is_empty() {
+                                Vec::new()
+                            } else {
+                                vec!["Retrono DSP".into()]
+                            };
+                            s.signal_path = build_signal_path_with_leveling(
+                                src_fmt,
+                                config.dsd_strategy,
+                                &dsp_names,
+                                s.volume_leveling_db,
+                                out_stage,
+                                None,
+                                false,
+                            );
+                        }
+                        on_update(s.clone());
+                    }
                 }
             }
             if stopped.load(Ordering::Acquire) {
                 break;
             }
-            if paused.load(Ordering::Acquire) {
+            if paused.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(10));
                 continue;
             }
@@ -346,29 +482,116 @@ fn run_pipeline(
                             }
                         };
 
-                        // Leave integer samples untouched when DSP is bypassed and volume is unity.
-                        if !dsp.is_empty() {
-                            let mut f64_buf: Vec<f64> =
-                                samples.iter().map(|&s| s as f64 / i32::MAX as f64).collect();
-                            dsp.process(&mut f64_buf, channels);
+                        let chunk_frames = (samples.len() / channels) as u64;
+                        let xf_secs = f32::from_bits(crossfade_bits.load(Ordering::Relaxed));
+                        if !is_dsd
+                            && fade_ctx.is_none()
+                            && xf_secs > 0.01
+                            && !repeat_one.load(Ordering::Relaxed)
+                            && !queue.is_empty()
+                            && duration_secs > (xf_secs as f64) * 1.5
+                            && total_est_frames > decoded_frames
+                        {
+                            let fade_frames = (xf_secs as f64 * out_fmt.sample_rate as f64) as u64;
+                            let rem = total_est_frames.saturating_sub(decoded_frames);
+                            // Trigger with one chunk of lookahead so coarse decoder buffers never skip the fade window.
+                            if rem <= fade_frames.saturating_add(chunk_frames) {
+                                if let Some(next_path) = queue.front().cloned() {
+                                    if let Ok(next_dec) = open_decoder(&next_path) {
+                                        let next_out = stream_format_for_output(
+                                            next_dec.format(),
+                                            config.dsd_strategy,
+                                        );
+                                        if next_out == out_fmt {
+                                            queue.pop_front();
+                                            fade_ctx = Some(CrossfadeState {
+                                                next_path,
+                                                decoder: next_dec,
+                                                pending: Vec::new(),
+                                                pending_pos: 0,
+                                                fade_frames: rem.max(1),
+                                                frames_mixed: 0,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if let Some(xf) = fade_ctx.as_mut() {
+                            xf.mix_equal_power(samples, channels);
+                        }
+
+                        decoded_frames += chunk_frames;
+
+                        // Leave integer samples untouched when DSP and volume leveling are bypassed.
+                        let lvl_gain_db = f32::from_bits(leveling_bits.load(Ordering::Relaxed));
+                        let apply_lvl = lvl_gain_db.is_finite() && lvl_gain_db.abs() > 0.01;
+                        if !dsp.is_empty() || apply_lvl {
+                            let mut f64_buf: Vec<f64> = samples
+                                .iter()
+                                .map(|&s| s as f64 / i32::MAX as f64)
+                                .collect();
+                            if !dsp.is_empty() {
+                                dsp.process(&mut f64_buf, channels);
+                            }
+                            if apply_lvl {
+                                let lin = 10_f64.powf(lvl_gain_db as f64 / 20.0);
+                                for s in &mut f64_buf {
+                                    *s *= lin;
+                                }
+                            }
                             for (dst, src) in samples.iter_mut().zip(f64_buf) {
                                 *dst = (src.clamp(-1.0, 1.0) * i32::MAX as f64) as i32;
                             }
                         }
 
-                        push_all(&mut prod, samples, &mut cons, backend, channels, &mut consume_buf, &played_frames, &volume_bits, &muted);
+                        push_all(
+                            &mut prod,
+                            samples,
+                            &mut cons,
+                            backend,
+                            channels,
+                            &mut consume_buf,
+                            &played_frames,
+                            &volume_bits,
+                            &muted,
+                        );
                     }
                     Ok(None) | Err(_) => {
+                        if let Some(xf) = fade_ctx.take() {
+                            let tail = if xf.pending_pos < xf.pending.len() {
+                                xf.pending[xf.pending_pos..].to_vec()
+                            } else {
+                                Vec::new()
+                            };
+                            preopened = Some((xf.next_path, xf.decoder, tail));
+                            xf_handed_off = true;
+                        }
                         eof = true;
                     }
                 }
             } else {
-                flush_some(&mut cons, backend, channels, &mut consume_buf, &played_frames, &volume_bits, &muted);
+                flush_some(
+                    &mut cons,
+                    backend,
+                    channels,
+                    &mut consume_buf,
+                    &played_frames,
+                    &volume_bits,
+                    &muted,
+                );
             }
         }
 
         if stopped.load(Ordering::Acquire) {
             break;
+        }
+        if xf_handed_off {
+            continue;
+        }
+        if repeat_one.load(Ordering::Relaxed) {
+            continue;
         }
         if let Some(next) = queue.pop_front() {
             current_path = next;
@@ -384,6 +607,50 @@ fn run_pipeline(
     s.playing = false;
     s.queue_len = queue.len();
     on_update(s.clone());
+}
+
+struct CrossfadeState {
+    next_path: PathBuf,
+    decoder: Box<dyn AudioDecoder>,
+    pending: Vec<i32>,
+    pending_pos: usize,
+    fade_frames: u64,
+    frames_mixed: u64,
+}
+
+impl CrossfadeState {
+    fn next_sample(&mut self) -> i32 {
+        while self.pending_pos >= self.pending.len() {
+            self.pending.clear();
+            self.pending_pos = 0;
+            match self.decoder.next_chunk() {
+                Ok(Some(DecodedChunk::PcmI32(pcm))) if !pcm.is_empty() => {
+                    self.pending = pcm;
+                }
+                _ => return 0,
+            }
+        }
+        let s = self.pending[self.pending_pos];
+        self.pending_pos += 1;
+        s
+    }
+
+    fn mix_equal_power(&mut self, samples: &mut [i32], channels: usize) {
+        let frames = samples.len() / channels;
+        for f in 0..frames {
+            let t = (self.frames_mixed as f64 / self.fade_frames as f64).clamp(0.0, 1.0);
+            let gain_a = (t * FRAC_PI_2).cos();
+            let gain_b = (t * FRAC_PI_2).sin();
+            let base = f * channels;
+            for ch in 0..channels {
+                let a = samples[base + ch] as f64;
+                let b = self.next_sample() as f64;
+                samples[base + ch] = (a * gain_a + b * gain_b)
+                    .clamp(i32::MIN as f64, i32::MAX as f64) as i32;
+            }
+            self.frames_mixed += 1;
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -402,7 +669,15 @@ fn push_all(
     while idx < samples.len() {
         let slots = prod.slots();
         if slots == 0 {
-            flush_some(cons, backend, channels, consume_buf, played_frames, volume_bits, muted);
+            flush_some(
+                cons,
+                backend,
+                channels,
+                consume_buf,
+                played_frames,
+                volume_bits,
+                muted,
+            );
             continue;
         }
         let n = slots.min(samples.len() - idx);
@@ -411,7 +686,15 @@ fn push_all(
         }
         idx += n;
         if cons.slots() >= channels * 256 {
-            flush_some(cons, backend, channels, consume_buf, played_frames, volume_bits, muted);
+            flush_some(
+                cons,
+                backend,
+                channels,
+                consume_buf,
+                played_frames,
+                volume_bits,
+                muted,
+            );
         }
     }
 }
@@ -426,47 +709,30 @@ fn flush_some(
     volume_bits: &AtomicU32,
     muted: &AtomicBool,
 ) {
-    let avail = cons.slots();
-    let aligned_max = (consume_buf.len() / channels) * channels;
-    let to_read = (avail.min(aligned_max) / channels) * channels;
-    if to_read == 0 {
-        return;
-    }
-    let mut read = 0;
-    while read < to_read {
-        match cons.pop() {
-            Ok(sample) => {
-                consume_buf[read] = sample;
-                read += 1;
-            }
-            Err(_) => break,
-        }
-    }
-    let frame_aligned = (read / channels) * channels;
-    if frame_aligned == 0 {
+    let available = cons.slots();
+    let max_samples = (consume_buf.len() / channels) * channels;
+    let take = (available.min(max_samples) / channels) * channels;
+    if take == 0 {
         return;
     }
 
     let is_muted = muted.load(Ordering::Relaxed);
     let vol = f32::from_bits(volume_bits.load(Ordering::Relaxed));
-    if is_muted {
-        consume_buf[..frame_aligned].fill(0);
-    } else if (vol - 1.0).abs() > f32::EPSILON {
-        for s in &mut consume_buf[..frame_aligned] {
-            *s = (*s as f32 * vol) as i32;
-        }
+    let unity = !is_muted && (vol - 1.0).abs() < 1e-6;
+
+    for slot in &mut consume_buf[..take] {
+        let s = cons.pop().unwrap_or(0);
+        *slot = if is_muted {
+            0
+        } else if unity {
+            s
+        } else {
+            (s as f64 * vol as f64).clamp(i32::MIN as f64, i32::MAX as f64) as i32
+        };
     }
 
-    let mut sent = 0;
-    while sent < frame_aligned {
-        match backend.write_i32(&consume_buf[sent..frame_aligned], channels) {
-            Ok(0) => std::thread::yield_now(),
-            Ok(frames) => {
-                sent += frames * channels;
-                played_frames.fetch_add(frames as u64, Ordering::Relaxed);
-            }
-            Err(_) => break,
-        }
+    if let Ok(frames) = backend.write_i32(&consume_buf[..take], channels) {
+        played_frames.fetch_add(frames as u64, Ordering::Relaxed);
     }
 }
 
@@ -477,29 +743,18 @@ fn drain_ring(
     consume_buf: &mut [i32; CONSUME_BUF_SAMPLES],
 ) {
     let ch = channels.max(1);
-    let max_aligned = (consume_buf.len() / ch) * ch;
-    loop {
-        let mut read = 0;
-        while read < max_aligned {
-            match cons.pop() {
-                Ok(s) => {
-                    consume_buf[read] = s;
-                    read += 1;
-                }
-                Err(_) => break,
-            }
-        }
-        let aligned = (read / ch) * ch;
-        if aligned == 0 {
-            break;
-        }
-        let mut sent = 0;
-        while sent < aligned {
-            match backend.write_i32(&consume_buf[sent..aligned], ch) {
-                Ok(0) => std::thread::yield_now(),
-                Ok(frames) => sent += frames * ch,
-                Err(_) => return,
-            }
-        }
+    let dummy_frames = AtomicU64::new(0);
+    let dummy_vol = AtomicU32::new(1.0f32.to_bits());
+    let dummy_muted = AtomicBool::new(false);
+    while cons.slots() >= ch {
+        flush_some(
+            cons,
+            backend,
+            ch,
+            consume_buf,
+            &dummy_frames,
+            &dummy_vol,
+            &dummy_muted,
+        );
     }
 }

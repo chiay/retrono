@@ -4,7 +4,8 @@ pub mod writer;
 
 use retrono_core::{
     AlbumDetail, ArtistDetail, CoreError, CoreResult, FolderEntry, LibrarySnapshot, LibraryStore,
-    ScannedFile, SearchResults, StorageRoot,
+    PlayActionPrefs, Profile, QueueEntry, ScannedFile, SearchResults, StorageRoot, TrackAnalysis,
+    UserStateSnapshot,
 };
 use rusqlite::Connection;
 use schema::{configure_connection, db_err, migrate, register_sqlite_vec};
@@ -187,6 +188,166 @@ impl SqliteStore {
     ) -> CoreResult<Option<(String, String, String, Option<PathBuf>)>> {
         self.with_reader(|c| queries::track_display_by_path(c, path))
     }
+
+    pub fn save_analysis(&self, analysis: TrackAnalysis) -> CoreResult<()> {
+        let (tx, rx) = flume::bounded(1);
+        self.writer_tx
+            .send(WriteOp::SaveAnalysis(analysis, tx))
+            .map_err(|e| CoreError::Backend(e.to_string()))?;
+        rx.recv().map_err(|e| CoreError::Backend(e.to_string()))?
+    }
+
+    pub fn update_album_lufs(&self, album_id: i64, album_lufs: f64) -> CoreResult<()> {
+        let (tx, rx) = flume::bounded(1);
+        self.writer_tx
+            .send(WriteOp::UpdateAlbumLufs {
+                album_id,
+                album_lufs,
+                ack: tx,
+            })
+            .map_err(|e| CoreError::Backend(e.to_string()))?;
+        rx.recv().map_err(|e| CoreError::Backend(e.to_string()))?
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_play(
+        &self,
+        profile_id: i64,
+        track_id: Option<i64>,
+        path: PathBuf,
+        title: String,
+        artist_name: String,
+        album_title: String,
+        artwork_path: Option<PathBuf>,
+        duration_secs: f64,
+    ) -> CoreResult<()> {
+        let (tx, rx) = flume::bounded(1);
+        self.writer_tx
+            .send(WriteOp::RecordPlay {
+                profile_id,
+                track_id,
+                path,
+                title,
+                artist_name,
+                album_title,
+                artwork_path,
+                duration_secs,
+                ack: tx,
+            })
+            .map_err(|e| CoreError::Backend(e.to_string()))?;
+        rx.recv().map_err(|e| CoreError::Backend(e.to_string()))?
+    }
+
+    pub fn clear_history(&self, profile_id: i64) -> CoreResult<()> {
+        let (tx, rx) = flume::bounded(1);
+        self.writer_tx
+            .send(WriteOp::ClearHistory {
+                profile_id,
+                ack: tx,
+            })
+            .map_err(|e| CoreError::Backend(e.to_string()))?;
+        rx.recv().map_err(|e| CoreError::Backend(e.to_string()))?
+    }
+
+    pub fn create_profile(&self, name: String) -> CoreResult<Profile> {
+        let (tx, rx) = flume::bounded(1);
+        self.writer_tx
+            .send(WriteOp::CreateProfile(name, tx))
+            .map_err(|e| CoreError::Backend(e.to_string()))?;
+        rx.recv().map_err(|e| CoreError::Backend(e.to_string()))?
+    }
+
+    pub fn add_listen_later(
+        &self,
+        profile_id: i64,
+        entity_type: String,
+        entity_id: i64,
+    ) -> CoreResult<()> {
+        let (tx, rx) = flume::bounded(1);
+        self.writer_tx
+            .send(WriteOp::AddListenLater {
+                profile_id,
+                entity_type,
+                entity_id,
+                ack: tx,
+            })
+            .map_err(|e| CoreError::Backend(e.to_string()))?;
+        rx.recv().map_err(|e| CoreError::Backend(e.to_string()))?
+    }
+
+    pub fn remove_listen_later(&self, id: i64) -> CoreResult<()> {
+        let (tx, rx) = flume::bounded(1);
+        self.writer_tx
+            .send(WriteOp::RemoveListenLater(id, tx))
+            .map_err(|e| CoreError::Backend(e.to_string()))?;
+        rx.recv().map_err(|e| CoreError::Backend(e.to_string()))?
+    }
+
+    pub fn create_playlist(
+        &self,
+        profile_id: i64,
+        name: String,
+        paths: Vec<(Option<i64>, PathBuf)>,
+    ) -> CoreResult<i64> {
+        let (tx, rx) = flume::bounded(1);
+        self.writer_tx
+            .send(WriteOp::CreatePlaylist {
+                profile_id,
+                name,
+                paths,
+                ack: tx,
+            })
+            .map_err(|e| CoreError::Backend(e.to_string()))?;
+        rx.recv().map_err(|e| CoreError::Backend(e.to_string()))?
+    }
+
+    pub fn set_pref(&self, key: String, value: String) -> CoreResult<()> {
+        let (tx, rx) = flume::bounded(1);
+        self.writer_tx
+            .send(WriteOp::SetPref {
+                key,
+                value,
+                ack: tx,
+            })
+            .map_err(|e| CoreError::Backend(e.to_string()))?;
+        rx.recv().map_err(|e| CoreError::Backend(e.to_string()))?
+    }
+
+    pub fn track_analysis_by_path(&self, path: &Path) -> CoreResult<Option<TrackAnalysis>> {
+        self.with_reader(|c| queries::track_analysis_by_path(c, path))
+    }
+
+    pub fn track_info_by_path(&self, path: &Path) -> CoreResult<Option<QueueEntry>> {
+        self.with_reader(|c| queries::track_info_by_path(c, path))
+    }
+
+    pub fn list_unanalyzed_tracks(&self, limit: usize) -> CoreResult<Vec<(i64, i64, PathBuf)>> {
+        self.with_reader(|c| queries::list_unanalyzed_tracks(c, limit))
+    }
+
+    pub fn album_track_lufs(&self, album_id: i64) -> CoreResult<Vec<f64>> {
+        self.with_reader(|c| queries::album_track_lufs(c, album_id))
+    }
+
+    pub fn similar_tracks(&self, track_id: i64, limit: usize) -> CoreResult<Vec<(i64, f32)>> {
+        self.with_reader(|c| queries::similar_tracks(c, track_id, limit))
+    }
+
+    pub fn playlist_paths(&self, playlist_id: i64) -> CoreResult<Vec<PathBuf>> {
+        self.with_reader(|c| queries::playlist_paths(c, playlist_id))
+    }
+
+    pub fn get_pref(&self, key: &str) -> CoreResult<Option<String>> {
+        self.with_reader(|c| queries::get_pref(c, key))
+    }
+
+    pub fn user_state_snapshot(
+        &self,
+        active_profile_id: i64,
+        play_actions: PlayActionPrefs,
+    ) -> CoreResult<UserStateSnapshot> {
+        self.with_reader(|c| queries::user_state_snapshot(c, active_profile_id, play_actions))
+    }
 }
 
 impl LibraryStore for SqliteStore {
@@ -301,5 +462,85 @@ mod tests {
         let elapsed = start.elapsed();
         assert_eq!(store.track_count().unwrap(), 25_000);
         assert!(elapsed.as_secs() < 30, "25k insert took {elapsed:?}");
+    }
+
+    #[test]
+    fn analysis_vectors_and_user_state_persist() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let root = store.add_root(PathBuf::from("/music")).unwrap();
+        store
+            .upsert_batch(vec![
+                sample_file(root.id, "/music/a", "01.flac", "Album A", "Artist A", 1, 1, "FLAC 16/44.1"),
+                sample_file(root.id, "/music/a", "02.flac", "Album A", "Artist A", 1, 2, "FLAC 16/44.1"),
+            ])
+            .unwrap();
+        let snap = store.snapshot().unwrap();
+        let t1 = snap.tracks[0].id;
+        let t2 = snap.tracks[1].id;
+        let album_id = snap.albums[0].id;
+
+        store
+            .save_analysis(TrackAnalysis {
+                track_id: t1,
+                lufs_integrated: -14.2,
+                album_lufs: None,
+                true_peak_db: -1.1,
+                dynamic_range: 8.5,
+                silence_start_ms: 10,
+                silence_end_ms: 179_500,
+                waveform: vec![128; 2048],
+                embedding: vec![0.5; retrono_core::ACOUSTIC_DIMS],
+            })
+            .unwrap();
+        let mut e2 = vec![0.5; retrono_core::ACOUSTIC_DIMS];
+        e2[0] = 0.55;
+        store
+            .save_analysis(TrackAnalysis {
+                track_id: t2,
+                lufs_integrated: -13.8,
+                album_lufs: None,
+                true_peak_db: -0.9,
+                dynamic_range: 7.9,
+                silence_start_ms: 0,
+                silence_end_ms: 180_000,
+                waveform: vec![64; 2048],
+                embedding: e2,
+            })
+            .unwrap();
+        store.update_album_lufs(album_id, -14.0).unwrap();
+
+        let sim = store.similar_tracks(t1, 2).unwrap();
+        assert_eq!(sim.len(), 2);
+        assert_eq!(sim[0].0, t1);
+        assert_eq!(sim[1].0, t2);
+
+        let prof = store.create_profile("Studio".into()).unwrap();
+        store.add_listen_later(prof.id, "album".into(), album_id).unwrap();
+        store
+            .record_play(
+                prof.id,
+                Some(t1),
+                PathBuf::from("/music/a/01.flac"),
+                "Track 1-1".into(),
+                "Artist A".into(),
+                "Album A".into(),
+                None,
+                180.0,
+            )
+            .unwrap();
+        let pl_id = store
+            .create_playlist(
+                prof.id,
+                "Favorites".into(),
+                vec![(Some(t1), PathBuf::from("/music/a/01.flac"))],
+            )
+            .unwrap();
+        assert_eq!(store.playlist_paths(pl_id).unwrap().len(), 1);
+
+        let us = store.user_state_snapshot(prof.id, PlayActionPrefs::default()).unwrap();
+        assert_eq!(us.profiles.len(), 2);
+        assert_eq!(us.listen_later.len(), 1);
+        assert_eq!(us.history.len(), 1);
+        assert_eq!(us.playlists.len(), 1);
     }
 }

@@ -86,6 +86,9 @@ fn wav_16bit_and_24bit_bit_exact_through_pipeline() {
             Box::new(sink),
             1.0,
             false,
+            0.0,
+            0.0,
+            false,
             Arc::new(move |st| {
                 if !st.playing && st.current_track.is_some() {
                     done_c.store(true, std::sync::atomic::Ordering::Release);
@@ -130,6 +133,9 @@ fn gapless_matching_wav_splice_has_zero_gap() {
         OutputConfig::default(),
         Box::new(sink),
         1.0,
+        false,
+        0.0,
+        0.0,
         false,
         Arc::new(move |st| {
             if !st.playing && st.queue_len == 0 && st.current_track.is_some() {
@@ -259,4 +265,69 @@ fn stress_192khz_24bit_lock_free_ring_buffer() {
     }
     let exp = writer.join().unwrap();
     assert_eq!(got_hash.finalize(), exp);
+}
+
+#[test]
+fn crossfade_transition_is_click_free() {
+    let sr = 44_100u32;
+    let frames = sr as usize / 4; // 250 ms each
+    let tone = |freq: f64, amp: f64| -> Vec<i32> {
+        let mut out = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let s = (2.0 * std::f64::consts::PI * freq * i as f64 / sr as f64).sin() * amp;
+            let q = ((s * 32767.0).round() as i32) << 16;
+            out.push(q);
+            out.push(q);
+        }
+        out
+    };
+    let a = tone(440.0, 0.5);
+    let b = tone(440.0, 0.5);
+    let pa = temp_path("xf_a.wav");
+    let pb = temp_path("xf_b.wav");
+    write_wav_pcm(&pa, sr, 2, 16, &a);
+    write_wav_pcm(&pb, sr, 2, 16, &b);
+
+    let (sink, captured) = LoopbackSink::new();
+    let mut queue = VecDeque::new();
+    queue.push_back(pb.clone());
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let done_c = done.clone();
+
+    let pipeline = ActivePipeline::spawn(
+        pa.clone(),
+        queue,
+        OutputConfig::default(),
+        Box::new(sink),
+        1.0,
+        false,
+        0.05,
+        0.0,
+        false,
+        Arc::new(move |st| {
+            if !st.playing && st.queue_len == 0 && st.current_track.is_some() {
+                done_c.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }),
+    );
+    while !done.load(std::sync::atomic::Ordering::Acquire) {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    pipeline.stop();
+    let _ = fs::remove_file(&pa);
+    let _ = fs::remove_file(&pb);
+
+    let out = captured.samples();
+    assert!(out.len() > frames * 2, "expected crossfaded combined output");
+    let mut max_step = 0i64;
+    for pair in out.chunks_exact(2).collect::<Vec<_>>().windows(2) {
+        let diff = (pair[1][0] as i64 - pair[0][0] as i64).abs();
+        if diff > max_step {
+            max_step = diff;
+        }
+    }
+    assert!(
+        max_step < (0.08 * i32::MAX as f64) as i64,
+        "detected click/step spike: {max_step}"
+    );
 }

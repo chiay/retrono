@@ -24,5 +24,7 @@ pub fn route_icon(route: Route) -> IconName {
         Route::AlbumDetail(_) => IconName::Disc3,
         Route::ArtistDetail(_) => IconName::Users,
         Route::Search => IconName::Search,
+        Route::NowPlaying => IconName::Maximize2,
+        Route::DisplayMode => IconName::Monitor,
     }
 }

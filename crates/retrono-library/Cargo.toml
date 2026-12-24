@@ -6,12 +6,15 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+ebur128.workspace = true
 flume.workspace = true
 image.workspace = true
 lofty.workspace = true
 notify.workspace = true
 rayon.workspace = true
+retrono-audio.workspace = true
 retrono-core.workspace = true
 retrono-db.workspace = true
+rustfft.workspace = true
 sha2.workspace = true
 walkdir.workspace = true

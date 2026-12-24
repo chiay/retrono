@@ -1,5 +1,5 @@
 use crate::schema::{db_err, format_rgb, normalize_key, version_folder_key};
-use retrono_core::{CoreError, CoreResult, ScannedFile, StorageRoot};
+use retrono_core::{CoreError, CoreResult, Profile, ScannedFile, StorageRoot, TrackAnalysis};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -18,6 +18,46 @@ pub enum WriteOp {
     SetPrimaryVersion {
         album_id: i64,
         version_id: i64,
+        ack: flume::Sender<CoreResult<()>>,
+    },
+    SaveAnalysis(TrackAnalysis, flume::Sender<CoreResult<()>>),
+    UpdateAlbumLufs {
+        album_id: i64,
+        album_lufs: f64,
+        ack: flume::Sender<CoreResult<()>>,
+    },
+    RecordPlay {
+        profile_id: i64,
+        track_id: Option<i64>,
+        path: PathBuf,
+        title: String,
+        artist_name: String,
+        album_title: String,
+        artwork_path: Option<PathBuf>,
+        duration_secs: f64,
+        ack: flume::Sender<CoreResult<()>>,
+    },
+    ClearHistory {
+        profile_id: i64,
+        ack: flume::Sender<CoreResult<()>>,
+    },
+    CreateProfile(String, flume::Sender<CoreResult<Profile>>),
+    AddListenLater {
+        profile_id: i64,
+        entity_type: String,
+        entity_id: i64,
+        ack: flume::Sender<CoreResult<()>>,
+    },
+    RemoveListenLater(i64, flume::Sender<CoreResult<()>>),
+    CreatePlaylist {
+        profile_id: i64,
+        name: String,
+        paths: Vec<(Option<i64>, PathBuf)>,
+        ack: flume::Sender<CoreResult<i64>>,
+    },
+    SetPref {
+        key: String,
+        value: String,
         ack: flume::Sender<CoreResult<()>>,
     },
 }
@@ -66,6 +106,67 @@ pub fn apply_op(conn: &mut Connection, op: WriteOp) {
             ack,
         } => {
             let _ = ack.send(set_primary_version(conn, album_id, version_id));
+        }
+        WriteOp::SaveAnalysis(analysis, ack) => {
+            let _ = ack.send(save_analysis(conn, &analysis));
+        }
+        WriteOp::UpdateAlbumLufs {
+            album_id,
+            album_lufs,
+            ack,
+        } => {
+            let _ = ack.send(update_album_lufs(conn, album_id, album_lufs));
+        }
+        WriteOp::RecordPlay {
+            profile_id,
+            track_id,
+            path,
+            title,
+            artist_name,
+            album_title,
+            artwork_path,
+            duration_secs,
+            ack,
+        } => {
+            let _ = ack.send(record_play(
+                conn,
+                profile_id,
+                track_id,
+                &path,
+                &title,
+                &artist_name,
+                &album_title,
+                artwork_path.as_deref(),
+                duration_secs,
+            ));
+        }
+        WriteOp::ClearHistory { profile_id, ack } => {
+            let _ = ack.send(clear_history(conn, profile_id));
+        }
+        WriteOp::CreateProfile(name, ack) => {
+            let _ = ack.send(create_profile(conn, &name));
+        }
+        WriteOp::AddListenLater {
+            profile_id,
+            entity_type,
+            entity_id,
+            ack,
+        } => {
+            let _ = ack.send(add_listen_later(conn, profile_id, &entity_type, entity_id));
+        }
+        WriteOp::RemoveListenLater(id, ack) => {
+            let _ = ack.send(remove_listen_later(conn, id));
+        }
+        WriteOp::CreatePlaylist {
+            profile_id,
+            name,
+            paths,
+            ack,
+        } => {
+            let _ = ack.send(create_playlist(conn, profile_id, &name, &paths));
+        }
+        WriteOp::SetPref { key, value, ack } => {
+            let _ = ack.send(set_pref(conn, &key, &value));
         }
     }
 }
@@ -583,6 +684,185 @@ fn cleanup_orphans(tx: &Connection) -> CoreResult<()> {
     tx.execute(
         "DELETE FROM genres WHERE id NOT IN (SELECT DISTINCT genre_id FROM entity_genres)",
         [],
+    )
+    .map_err(db_err)?;
+    Ok(())
+}
+
+fn save_analysis(conn: &mut Connection, a: &TrackAnalysis) -> CoreResult<()> {
+    let tx = conn.transaction().map_err(db_err)?;
+    tx.prepare_cached(
+        "INSERT INTO audio_analysis (track_id, lufs_integrated, album_lufs, true_peak_db, dynamic_range, silence_start_ms, silence_end_ms, waveform_blob)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(track_id) DO UPDATE SET
+           lufs_integrated = excluded.lufs_integrated,
+           album_lufs = COALESCE(excluded.album_lufs, audio_analysis.album_lufs),
+           true_peak_db = excluded.true_peak_db,
+           dynamic_range = excluded.dynamic_range,
+           silence_start_ms = excluded.silence_start_ms,
+           silence_end_ms = excluded.silence_end_ms,
+           waveform_blob = excluded.waveform_blob",
+    )
+    .map_err(db_err)?
+    .execute(params![
+        a.track_id,
+        a.lufs_integrated,
+        a.album_lufs,
+        a.true_peak_db,
+        a.dynamic_range,
+        a.silence_start_ms as i64,
+        a.silence_end_ms as i64,
+        a.waveform,
+    ])
+    .map_err(db_err)?;
+
+    if a.embedding.len() == retrono_core::ACOUSTIC_DIMS {
+        let mut bytes = Vec::with_capacity(a.embedding.len() * 4);
+        for &v in &a.embedding {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        tx.prepare_cached("DELETE FROM vec_tracks WHERE track_id = ?1")
+            .map_err(db_err)?
+            .execute(params![a.track_id])
+            .map_err(db_err)?;
+        tx.prepare_cached("INSERT INTO vec_tracks (track_id, embedding) VALUES (?1, ?2)")
+            .map_err(db_err)?
+            .execute(params![a.track_id, bytes])
+            .map_err(db_err)?;
+    }
+
+    tx.commit().map_err(db_err)
+}
+
+fn update_album_lufs(conn: &mut Connection, album_id: i64, album_lufs: f64) -> CoreResult<()> {
+    conn.execute(
+        "UPDATE audio_analysis SET album_lufs = ?1
+         WHERE track_id IN (SELECT id FROM tracks WHERE album_id = ?2)",
+        params![album_lufs, album_id],
+    )
+    .map_err(db_err)?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_play(
+    conn: &mut Connection,
+    profile_id: i64,
+    track_id: Option<i64>,
+    path: &std::path::Path,
+    title: &str,
+    artist_name: &str,
+    album_title: &str,
+    artwork_path: Option<&std::path::Path>,
+    duration_secs: f64,
+) -> CoreResult<()> {
+    let ts = now_secs();
+    let path_str = path.to_string_lossy().to_string();
+    let art_str = artwork_path.map(|p| p.to_string_lossy().to_string());
+    conn.execute(
+        "INSERT INTO play_history (profile_id, track_id, path, title, artist_name, album_title, artwork_path, duration_secs, played_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![profile_id, track_id, path_str, title, artist_name, album_title, art_str, duration_secs, ts],
+    )
+    .map_err(db_err)?;
+    Ok(())
+}
+
+fn clear_history(conn: &mut Connection, profile_id: i64) -> CoreResult<()> {
+    conn.execute("DELETE FROM play_history WHERE profile_id = ?1", params![profile_id])
+        .map_err(db_err)?;
+    Ok(())
+}
+
+fn create_profile(conn: &mut Connection, name: &str) -> CoreResult<Profile> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::Backend("profile name cannot be empty".into()));
+    }
+    let ts = now_secs();
+    conn.execute(
+        "INSERT INTO profiles (name, created_at) VALUES (?1, ?2) ON CONFLICT(name) DO NOTHING",
+        params![trimmed, ts],
+    )
+    .map_err(db_err)?;
+    conn.query_row(
+        "SELECT id, name, created_at FROM profiles WHERE name = ?1",
+        params![trimmed],
+        |r| {
+            Ok(Profile {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                created_at: r.get(2)?,
+            })
+        },
+    )
+    .map_err(db_err)
+}
+
+fn add_listen_later(
+    conn: &mut Connection,
+    profile_id: i64,
+    entity_type: &str,
+    entity_id: i64,
+) -> CoreResult<()> {
+    let ts = now_secs();
+    conn.execute(
+        "INSERT INTO listen_later (profile_id, entity_type, entity_id, added_at)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(profile_id, entity_type, entity_id) DO NOTHING",
+        params![profile_id, entity_type, entity_id, ts],
+    )
+    .map_err(db_err)?;
+    Ok(())
+}
+
+fn remove_listen_later(conn: &mut Connection, id: i64) -> CoreResult<()> {
+    conn.execute("DELETE FROM listen_later WHERE id = ?1", params![id])
+        .map_err(db_err)?;
+    Ok(())
+}
+
+fn create_playlist(
+    conn: &mut Connection,
+    profile_id: i64,
+    name: &str,
+    paths: &[(Option<i64>, PathBuf)],
+) -> CoreResult<i64> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::Backend("playlist name cannot be empty".into()));
+    }
+    let ts = now_secs();
+    let tx = conn.transaction().map_err(db_err)?;
+    tx.execute(
+        "INSERT INTO playlists (profile_id, name, created_at) VALUES (?1, ?2, ?3)",
+        params![profile_id, trimmed, ts],
+    )
+    .map_err(db_err)?;
+    let playlist_id = tx.last_insert_rowid();
+    for (pos, (track_id, path)) in paths.iter().enumerate() {
+        tx.prepare_cached(
+            "INSERT INTO playlist_items (playlist_id, position, track_id, path)
+             VALUES (?1, ?2, ?3, ?4)",
+        )
+        .map_err(db_err)?
+        .execute(params![
+            playlist_id,
+            pos as i64,
+            track_id,
+            path.to_string_lossy().to_string()
+        ])
+        .map_err(db_err)?;
+    }
+    tx.commit().map_err(db_err)?;
+    Ok(playlist_id)
+}
+
+fn set_pref(conn: &mut Connection, key: &str, value: &str) -> CoreResult<()> {
+    conn.execute(
+        "INSERT INTO kv_prefs (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![key, value],
     )
     .map_err(db_err)?;
     Ok(())

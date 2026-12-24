@@ -6,7 +6,7 @@ pub mod signal_path;
 use output::default_backend;
 use pipeline::{ActivePipeline, EngineCtrl};
 use retrono_core::{
-    CoreResult, DeviceInfo, OutputBackend, OutputConfig, PlaybackState,
+    CoreResult, DeviceInfo, OutputBackend, OutputConfig, PlaybackState, RepeatMode,
 };
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -17,7 +17,13 @@ pub type BackendFactory = Arc<dyn Fn() -> Box<dyn OutputBackend> + Send + Sync>;
 pub struct AudioEngine {
     pipeline: Option<ActivePipeline>,
     history: Vec<PathBuf>,
+    current_path: Option<PathBuf>,
     queue: VecDeque<PathBuf>,
+    unshuffled_queue: Option<VecDeque<PathBuf>>,
+    shuffle: bool,
+    repeat: RepeatMode,
+    crossfade_secs: f32,
+    leveling_gain_db: f32,
     config: OutputConfig,
     volume: f32,
     muted: bool,
@@ -43,7 +49,13 @@ impl AudioEngine {
         Self {
             pipeline: None,
             history: Vec::new(),
+            current_path: None,
             queue: VecDeque::new(),
+            unshuffled_queue: None,
+            shuffle: false,
+            repeat: RepeatMode::Off,
+            crossfade_secs: 0.0,
+            leveling_gain_db: 0.0,
             config: OutputConfig::default(),
             volume: 1.0,
             muted: false,
@@ -63,6 +75,12 @@ impl AudioEngine {
         };
         self.queue.clear();
         self.queue.extend(iter);
+        self.unshuffled_queue = None;
+        if self.shuffle {
+            let orig = self.queue.clone();
+            shuffle_deque(&mut self.queue);
+            self.unshuffled_queue = Some(orig);
+        }
         self.start_track(first);
     }
 
@@ -73,10 +91,136 @@ impl AudioEngine {
         }
     }
 
+    pub fn play_next(&mut self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        if self.current_path.is_none() {
+            self.open_files(paths);
+            return;
+        }
+        for p in paths.into_iter().rev() {
+            self.queue.push_front(p);
+        }
+        self.sync_pipeline_queue();
+    }
+
+    pub fn add_to_queue(&mut self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        if self.current_path.is_none() {
+            self.open_files(paths);
+            return;
+        }
+        self.queue.extend(paths);
+        self.sync_pipeline_queue();
+    }
+
+    pub fn jump_to(&mut self, idx: usize) {
+        if idx >= self.queue.len() {
+            return;
+        }
+        let target = self.queue[idx].clone();
+        for _ in 0..=idx {
+            self.queue.pop_front();
+        }
+        self.start_track(target);
+    }
+
+    pub fn remove_upcoming(&mut self, idx: usize) {
+        if idx < self.queue.len() {
+            self.queue.remove(idx);
+            self.sync_pipeline_queue();
+        }
+    }
+
+    pub fn move_upcoming(&mut self, from: usize, to: usize) {
+        if from >= self.queue.len() || to >= self.queue.len() || from == to {
+            return;
+        }
+        if let Some(item) = self.queue.remove(from) {
+            self.queue.insert(to, item);
+            self.sync_pipeline_queue();
+        }
+    }
+
+    pub fn clear_upcoming(&mut self) {
+        self.queue.clear();
+        self.unshuffled_queue = None;
+        self.sync_pipeline_queue();
+    }
+
+    pub fn toggle_shuffle(&mut self) -> bool {
+        self.shuffle = !self.shuffle;
+        if self.shuffle {
+            self.unshuffled_queue = Some(self.queue.clone());
+            shuffle_deque(&mut self.queue);
+        } else if let Some(orig) = self.unshuffled_queue.take() {
+            self.queue = orig;
+        }
+        self.sync_pipeline_queue();
+        self.shuffle
+    }
+
+    pub fn cycle_repeat(&mut self) -> RepeatMode {
+        self.repeat = self.repeat.next();
+        if let Some(pipeline) = &self.pipeline {
+            pipeline.send(EngineCtrl::SetRepeatOne(self.repeat == RepeatMode::One));
+        }
+        self.repeat
+    }
+
+    pub fn shuffle(&self) -> bool {
+        self.shuffle
+    }
+
+    pub fn repeat(&self) -> RepeatMode {
+        self.repeat
+    }
+
+    pub fn crossfade_secs(&self) -> f32 {
+        self.crossfade_secs
+    }
+
+    pub fn set_crossfade_secs(&mut self, secs: f32) {
+        self.crossfade_secs = secs.clamp(0.0, 12.0);
+        if let Some(pipeline) = &self.pipeline {
+            pipeline.send(EngineCtrl::SetCrossfadeSecs(self.crossfade_secs));
+        }
+    }
+
+    pub fn set_leveling_gain_db(&mut self, gain_db: f32) {
+        self.leveling_gain_db = gain_db.clamp(-24.0, 12.0);
+        if let Some(pipeline) = &self.pipeline {
+            pipeline.send(EngineCtrl::SetLevelingGainDb(self.leveling_gain_db));
+        }
+    }
+
+    pub fn queue_paths(&self) -> (Vec<PathBuf>, Option<PathBuf>, Vec<PathBuf>) {
+        let past = if let Some(cur) = self.current_path.as_ref() {
+            if self.history.last() == Some(cur) {
+                self.history[..self.history.len().saturating_sub(1)].to_vec()
+            } else {
+                self.history.clone()
+            }
+        } else {
+            self.history.clone()
+        };
+        (past, self.current_path.clone(), self.queue.iter().cloned().collect())
+    }
+
+    fn sync_pipeline_queue(&self) {
+        if let Some(pipeline) = &self.pipeline {
+            pipeline.send(EngineCtrl::ReplaceQueue(self.queue.clone()));
+        }
+    }
+
     fn start_track(&mut self, path: PathBuf) {
         if let Some(old) = self.pipeline.take() {
             old.stop();
         }
+        self.current_path = Some(path.clone());
         self.history.push(path.clone());
         let backend = (self.backend_factory)();
         self.pipeline = Some(ActivePipeline::spawn(
@@ -86,6 +230,9 @@ impl AudioEngine {
             backend,
             self.volume,
             self.muted,
+            self.crossfade_secs,
+            self.leveling_gain_db,
+            self.repeat == RepeatMode::One,
             self.on_update.clone(),
         ));
     }
@@ -107,6 +254,7 @@ impl AudioEngine {
         if let Some(pipeline) = self.pipeline.take() {
             pipeline.stop();
         }
+        self.current_path = None;
         (self.on_update)(self.state());
     }
 
@@ -119,6 +267,11 @@ impl AudioEngine {
     pub fn next_track(&mut self) {
         if let Some(next) = self.queue.pop_front() {
             self.start_track(next);
+        } else if self.repeat == RepeatMode::All && !self.history.is_empty() {
+            let mut all = std::mem::take(&mut self.history);
+            let first = all.remove(0);
+            self.queue.extend(all);
+            self.start_track(first);
         } else {
             self.stop();
         }
@@ -155,7 +308,7 @@ impl AudioEngine {
 
     pub fn set_output_config(&mut self, config: OutputConfig) {
         self.config = config;
-        if let Some(current) = self.history.last().cloned() {
+        if let Some(current) = self.current_path.clone() {
             self.start_track(current);
         } else {
             (self.on_update)(self.state());
@@ -169,10 +322,33 @@ impl AudioEngine {
             PlaybackState {
                 volume: self.volume,
                 muted: self.muted,
+                crossfade_secs: self.crossfade_secs,
+                volume_leveling_db: if self.leveling_gain_db.abs() > 0.01 {
+                    Some(self.leveling_gain_db)
+                } else {
+                    None
+                },
                 output_config: self.config.clone(),
                 queue_len: self.queue.len(),
                 ..Default::default()
             }
         }
+    }
+}
+
+fn shuffle_deque<T>(q: &mut VecDeque<T>) {
+    let n = q.len();
+    if n < 2 {
+        return;
+    }
+    let mut seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64
+        | 1;
+    for i in (1..n).rev() {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let j = (seed >> 33) as usize % (i + 1);
+        q.swap(i, j);
     }
 }

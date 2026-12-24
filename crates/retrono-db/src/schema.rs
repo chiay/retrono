@@ -37,10 +37,17 @@ pub fn migrate(conn: &Connection) -> CoreResult<()> {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(db_err)?;
-    if version >= 1 {
-        return Ok(());
-    }
 
+    if version < 1 {
+        migrate_v1(conn)?;
+    }
+    if version < 2 {
+        migrate_v2(conn)?;
+    }
+    Ok(())
+}
+
+fn migrate_v1(conn: &Connection) -> CoreResult<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS storage_roots (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -173,6 +180,82 @@ pub fn migrate(conn: &Connection) -> CoreResult<()> {
         CREATE INDEX IF NOT EXISTS idx_albums_added ON albums(added_at DESC);
 
         PRAGMA user_version = 1;",
+    )
+    .map_err(db_err)
+}
+
+fn migrate_v2(conn: &Connection) -> CoreResult<()> {
+    let has_album_lufs: bool = {
+        let mut stmt = conn
+            .prepare("PRAGMA table_info('audio_analysis')")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .map_err(db_err)?;
+        rows.filter_map(Result::ok).any(|name| name == "album_lufs")
+    };
+    if !has_album_lufs {
+        conn.execute(
+            "ALTER TABLE audio_analysis ADD COLUMN album_lufs REAL",
+            [],
+        )
+        .map_err(db_err)?;
+    }
+
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS profiles (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL UNIQUE,
+            created_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS play_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            profile_id INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+            track_id INTEGER REFERENCES tracks(id) ON DELETE SET NULL,
+            path TEXT NOT NULL,
+            title TEXT NOT NULL,
+            artist_name TEXT NOT NULL,
+            album_title TEXT NOT NULL,
+            artwork_path TEXT,
+            duration_secs REAL NOT NULL,
+            played_at INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_history_profile_time ON play_history(profile_id, played_at DESC);
+
+        CREATE TABLE IF NOT EXISTS listen_later (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            profile_id INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+            entity_type TEXT NOT NULL,
+            entity_id INTEGER NOT NULL,
+            added_at INTEGER NOT NULL,
+            UNIQUE(profile_id, entity_type, entity_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS playlists (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            profile_id INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+            name TEXT NOT NULL,
+            created_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS playlist_items (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            playlist_id INTEGER NOT NULL REFERENCES playlists(id) ON DELETE CASCADE,
+            position INTEGER NOT NULL,
+            track_id INTEGER REFERENCES tracks(id) ON DELETE SET NULL,
+            path TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS kv_prefs (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+
+        INSERT OR IGNORE INTO profiles (id, name, created_at) VALUES (1, 'Default', strftime('%s', 'now'));
+
+        PRAGMA user_version = 2;",
     )
     .map_err(db_err)
 }

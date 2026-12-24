@@ -20,6 +20,8 @@ pub enum Route {
     AlbumDetail(i64),
     ArtistDetail(i64),
     Search,
+    NowPlaying,
+    DisplayMode,
 }
 
 impl Route {
@@ -42,6 +44,8 @@ impl Route {
             Self::AlbumDetail(_) => "Album",
             Self::ArtistDetail(_) => "Artist",
             Self::Search => "Search",
+            Self::NowPlaying => "Now Playing",
+            Self::DisplayMode => "Display",
         }
     }
 
@@ -64,6 +68,8 @@ impl Route {
             Self::AlbumDetail(_) => 14,
             Self::ArtistDetail(_) => 15,
             Self::Search => 16,
+            Self::NowPlaying => 17,
+            Self::DisplayMode => 18,
         }
     }
 }

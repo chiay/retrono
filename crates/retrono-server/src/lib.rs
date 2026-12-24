@@ -1,20 +1,30 @@
 use retrono_audio::AudioEngine;
-use retrono_core::{CoreCommand, CoreEvent, PlaybackState};
+use retrono_core::{
+    CoreCommand, CoreEvent, PlayActionPrefs, PlaybackState, QueueEntry, QueueSnapshot,
+    VolumeLevelingConfig, VolumeLevelingMode,
+};
 use retrono_db::SqliteStore;
-use retrono_library::{LibraryManager, artwork::ArtworkCache};
+use retrono_library::{LibraryManager, analysis::compute_album_lufs, artwork::ArtworkCache};
 use retrono_metadata::Enricher;
 use retrono_transport::TransportManager;
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Clone)]
 struct ResolvedTrack {
+    track_id: Option<i64>,
     title: String,
     artist: Option<String>,
     album: Option<String>,
     artwork_path: Option<PathBuf>,
+    lufs: Option<f64>,
+    album_lufs: Option<f64>,
+    true_peak_db: Option<f64>,
+    dynamic_range: Option<f64>,
+    waveform: Vec<u8>,
 }
 
 #[derive(Clone)]
@@ -33,49 +43,107 @@ impl TrackMetaResolver {
         }
     }
 
-    fn enrich(&self, state: &mut PlaybackState) {
-        let Some(track) = state.current_track.as_mut() else {
-            return;
-        };
+    fn invalidate(&self, path: &Path) {
+        let mut guard = self.cache.lock().unwrap();
+        if guard.as_ref().is_some_and(|(p, _)| p == path) {
+            *guard = None;
+        }
+    }
+
+    fn resolve(&self, path: &Path, fallback_title: &str) -> ResolvedTrack {
         if let Some((cached_path, meta)) = self.cache.lock().unwrap().as_ref() {
-            if cached_path == &track.path {
-                track.title = meta.title.clone();
-                track.artist = meta.artist.clone();
-                track.album = meta.album.clone();
-                track.artwork_path = meta.artwork_path.clone();
-                return;
+            if cached_path == path {
+                return meta.clone();
             }
         }
 
-        let resolved = match self.db.track_display_by_path(&track.path) {
-            Ok(Some((title, artist, album, artwork_path))) => ResolvedTrack {
-                title,
-                artist: Some(artist),
-                album: Some(album),
-                artwork_path,
+        let analysis = self.db.track_analysis_by_path(path).ok().flatten();
+        let resolved = match self.db.track_info_by_path(path) {
+            Ok(Some(info)) => ResolvedTrack {
+                track_id: info.track_id,
+                title: info.title,
+                artist: Some(info.artist),
+                album: Some(info.album),
+                artwork_path: info.artwork_path,
+                lufs: analysis.as_ref().map(|a| a.lufs_integrated),
+                album_lufs: analysis.as_ref().and_then(|a| a.album_lufs),
+                true_peak_db: analysis.as_ref().map(|a| a.true_peak_db),
+                dynamic_range: analysis.as_ref().map(|a| a.dynamic_range),
+                waveform: analysis.map(|a| a.waveform).unwrap_or_default(),
             },
-            _ => match retrono_library::scanner::scan_single_file(0, &track.path, &self.artwork) {
+            _ => match retrono_library::scanner::scan_single_file(0, path, &self.artwork) {
                 Some(scanned) => ResolvedTrack {
+                    track_id: None,
                     title: scanned.title,
                     artist: Some(scanned.artist),
                     album: Some(scanned.album),
                     artwork_path: scanned.artwork_sm,
+                    lufs: analysis.as_ref().map(|a| a.lufs_integrated),
+                    album_lufs: analysis.as_ref().and_then(|a| a.album_lufs),
+                    true_peak_db: analysis.as_ref().map(|a| a.true_peak_db),
+                    dynamic_range: analysis.as_ref().map(|a| a.dynamic_range),
+                    waveform: analysis.map(|a| a.waveform).unwrap_or_default(),
                 },
                 None => ResolvedTrack {
-                    title: track.title.clone(),
-                    artist: track.artist.clone(),
-                    album: track.album.clone(),
-                    artwork_path: track.artwork_path.clone(),
+                    track_id: None,
+                    title: fallback_title.to_string(),
+                    artist: None,
+                    album: None,
+                    artwork_path: None,
+                    lufs: None,
+                    album_lufs: None,
+                    true_peak_db: None,
+                    dynamic_range: None,
+                    waveform: Vec::new(),
                 },
             },
         };
 
-        track.title = resolved.title.clone();
-        track.artist = resolved.artist.clone();
-        track.album = resolved.album.clone();
-        track.artwork_path = resolved.artwork_path.clone();
-        *self.cache.lock().unwrap() = Some((track.path.clone(), resolved));
+        *self.cache.lock().unwrap() = Some((path.to_path_buf(), resolved.clone()));
+        resolved
     }
+
+    fn enrich(&self, state: &mut PlaybackState) {
+        let Some(track) = state.current_track.as_mut() else {
+            return;
+        };
+        let resolved = self.resolve(&track.path, &track.title);
+        track.track_id = resolved.track_id;
+        track.title = resolved.title;
+        track.artist = resolved.artist;
+        track.album = resolved.album;
+        track.artwork_path = resolved.artwork_path;
+        track.lufs = resolved.lufs;
+        track.true_peak_db = resolved.true_peak_db;
+        track.dynamic_range = resolved.dynamic_range;
+        track.waveform = resolved.waveform;
+    }
+}
+
+fn compute_leveling_gain(meta: &ResolvedTrack, cfg: &VolumeLevelingConfig) -> f32 {
+    if cfg.mode == VolumeLevelingMode::Off {
+        return 0.0;
+    }
+    let active_lufs = match cfg.mode {
+        VolumeLevelingMode::Off => return 0.0,
+        VolumeLevelingMode::Track => meta.lufs,
+        VolumeLevelingMode::Album => meta.album_lufs.or(meta.lufs),
+        VolumeLevelingMode::Auto => meta.album_lufs.or(meta.lufs),
+    };
+    let Some(lufs) = active_lufs else {
+        return 0.0;
+    };
+    if lufs <= -69.0 || !lufs.is_finite() {
+        return 0.0;
+    }
+    let mut gain = cfg.target_lufs - lufs as f32;
+    if let Some(tp) = meta.true_peak_db {
+        let max_safe = (-tp as f32) - 0.5;
+        if gain > max_safe {
+            gain = max_safe;
+        }
+    }
+    gain.clamp(-24.0, 12.0)
 }
 
 #[derive(Clone)]
@@ -88,8 +156,14 @@ struct CoreRuntime {
     audio: AudioEngine,
     library: LibraryManager,
     meta_resolver: TrackMetaResolver,
+    active_profile_id: i64,
+    play_actions: PlayActionPrefs,
+    volume_leveling: VolumeLevelingConfig,
+    sleep_timer_end: Option<Instant>,
     scanning: Arc<AtomicBool>,
     scan_pending: Arc<AtomicBool>,
+    analyzing: Arc<AtomicBool>,
+    last_logged_path: Arc<Mutex<Option<PathBuf>>>,
     _enricher: Enricher,
     _transport: TransportManager,
     evt_tx: flume::Sender<CoreEvent>,
@@ -102,6 +176,38 @@ impl CoreRuntime {
             .unwrap_or_else(|_| SqliteStore::open_in_memory().expect("sqlite fallback"));
         let mut library = LibraryManager::new(db, data_dir.join("artwork"));
         let meta_resolver = TrackMetaResolver::new(library.db().clone(), library.artwork());
+
+        let active_profile_id = library
+            .db()
+            .get_pref("active_profile_id")
+            .ok()
+            .flatten()
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(1);
+        let play_actions = PlayActionPrefs::default();
+        let volume_leveling = library
+            .db()
+            .get_pref("volume_leveling_mode")
+            .ok()
+            .flatten()
+            .map(|s| match s.as_str() {
+                "track" => VolumeLevelingMode::Track,
+                "album" => VolumeLevelingMode::Album,
+                "auto" => VolumeLevelingMode::Auto,
+                _ => VolumeLevelingMode::Off,
+            })
+            .map(|mode| VolumeLevelingConfig {
+                mode,
+                ..Default::default()
+            })
+            .unwrap_or_default();
+        let crossfade_secs = library
+            .db()
+            .get_pref("crossfade_secs")
+            .ok()
+            .flatten()
+            .and_then(|s| s.parse::<f32>().ok())
+            .unwrap_or(0.0);
 
         let watch_db = library.db().clone();
         let watch_tx = evt_tx.clone();
@@ -118,12 +224,21 @@ impl CoreRuntime {
             let _ = cb_tx.send(CoreEvent::PlaybackUpdated(state));
         });
 
+        let mut audio = AudioEngine::new(on_update);
+        audio.set_crossfade_secs(crossfade_secs);
+
         Self {
-            audio: AudioEngine::new(on_update),
+            audio,
             library,
             meta_resolver,
+            active_profile_id,
+            play_actions,
+            volume_leveling,
+            sleep_timer_end: None,
             scanning: Arc::new(AtomicBool::new(false)),
             scan_pending: Arc::new(AtomicBool::new(false)),
+            analyzing: Arc::new(AtomicBool::new(false)),
+            last_logged_path: Arc::new(Mutex::new(None)),
             _enricher: Enricher::new(),
             _transport: TransportManager::new(),
             evt_tx,
@@ -152,6 +267,182 @@ impl CoreRuntime {
         }
     }
 
+    fn entry_for_path(&self, path: &Path) -> QueueEntry {
+        if let Ok(Some(entry)) = self.library.db().track_info_by_path(path) {
+            return entry;
+        }
+        let title = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Unknown Track")
+            .to_string();
+        QueueEntry {
+            path: path.to_path_buf(),
+            track_id: None,
+            title,
+            artist: String::new(),
+            album: String::new(),
+            artwork_path: None,
+            duration_secs: 0.0,
+            format_badge: String::new(),
+        }
+    }
+
+    fn emit_queue(&self) {
+        let (past, current, upcoming) = self.audio.queue_paths();
+        let sleep_rem = self
+            .sleep_timer_end
+            .and_then(|end| end.checked_duration_since(Instant::now()))
+            .map(|d| d.as_secs());
+        let snap = QueueSnapshot {
+            history: past.iter().rev().take(15).rev().map(|p| self.entry_for_path(p)).collect(),
+            current: current.as_deref().map(|p| self.entry_for_path(p)),
+            upcoming: upcoming.iter().map(|p| self.entry_for_path(p)).collect(),
+            shuffle: self.audio.shuffle(),
+            repeat: self.audio.repeat(),
+            sleep_timer_remaining_secs: sleep_rem,
+            crossfade_secs: self.audio.crossfade_secs(),
+            volume_leveling: self.volume_leveling.clone(),
+        };
+        let _ = self.evt_tx.send(CoreEvent::QueueUpdated(snap));
+    }
+
+    fn emit_user_state(&self) {
+        if let Ok(us) = self
+            .library
+            .db()
+            .user_state_snapshot(self.active_profile_id, self.play_actions)
+        {
+            let _ = self.evt_tx.send(CoreEvent::UserStateUpdated(us));
+        }
+    }
+
+    fn on_track_active(&mut self, state: &PlaybackState) {
+        let Some(track) = state.current_track.as_ref() else {
+            return;
+        };
+        let path = track.path.clone();
+        let is_new = {
+            let mut last = self.last_logged_path.lock().unwrap();
+            if last.as_ref() == Some(&path) {
+                false
+            } else {
+                *last = Some(path.clone());
+                true
+            }
+        };
+        if !is_new {
+            return;
+        }
+
+        let resolved = self.meta_resolver.resolve(&path, &track.title);
+        let gain = compute_leveling_gain(&resolved, &self.volume_leveling);
+        self.audio.set_leveling_gain_db(gain);
+
+        let _ = self.library.db().record_play(
+            self.active_profile_id,
+            resolved.track_id,
+            path.clone(),
+            resolved.title.clone(),
+            resolved.artist.clone().unwrap_or_default(),
+            resolved.album.clone().unwrap_or_default(),
+            resolved.artwork_path.clone(),
+            state.duration_secs,
+        );
+        self.emit_user_state();
+        self.emit_queue();
+
+        if resolved.waveform.is_empty() {
+            if let Some(tid) = resolved.track_id {
+                self.spawn_single_analysis(tid, path);
+            }
+        }
+    }
+
+    fn spawn_single_analysis(&self, track_id: i64, path: PathBuf) {
+        let db = self.library.db().clone();
+        let resolver = self.meta_resolver.clone();
+        let tx = self.evt_tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("retrono-analyze-one".into())
+            .spawn(move || {
+                if let Ok(a) = retrono_library::analysis::analyze_file(track_id, &path) {
+                    let _ = db.save_analysis(a);
+                    resolver.invalidate(&path);
+                    let _ = tx.send(CoreEvent::AnalysisProgress {
+                        analyzing: false,
+                        analyzed: 1,
+                        total: 1,
+                    });
+                }
+            });
+    }
+
+    fn spawn_analysis(&self) {
+        if self.analyzing.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let db = self.library.db().clone();
+        let resolver = self.meta_resolver.clone();
+        let tx = self.evt_tx.clone();
+        let flag = self.analyzing.clone();
+
+        let _ = std::thread::Builder::new()
+            .name("retrono-analyze".into())
+            .spawn(move || {
+                let pending = db.list_unanalyzed_tracks(500).unwrap_or_default();
+                let total = pending.len() as u64;
+                if total == 0 {
+                    flag.store(false, Ordering::Release);
+                    let _ = tx.send(CoreEvent::AnalysisProgress {
+                        analyzing: false,
+                        analyzed: 0,
+                        total: 0,
+                    });
+                    return;
+                }
+                let _ = tx.send(CoreEvent::AnalysisProgress {
+                    analyzing: true,
+                    analyzed: 0,
+                    total,
+                });
+
+                let mut touched_albums = HashSet::new();
+                let mut done = 0u64;
+                for (track_id, album_id, path) in pending {
+                    if let Ok(a) = retrono_library::analysis::analyze_file(track_id, &path) {
+                        if db.save_analysis(a).is_ok() {
+                            resolver.invalidate(&path);
+                            touched_albums.insert(album_id);
+                        }
+                    }
+                    done += 1;
+                    if done % 4 == 0 || done == total {
+                        let _ = tx.send(CoreEvent::AnalysisProgress {
+                            analyzing: true,
+                            analyzed: done,
+                            total,
+                        });
+                    }
+                }
+
+                for album_id in touched_albums {
+                    if let Ok(values) = db.album_track_lufs(album_id) {
+                        if let Some(album_lufs) = compute_album_lufs(&values) {
+                            let _ = db.update_album_lufs(album_id, album_lufs);
+                        }
+                    }
+                }
+
+                flag.store(false, Ordering::Release);
+                let _ = tx.send(CoreEvent::AnalysisProgress {
+                    analyzing: false,
+                    analyzed: done,
+                    total,
+                });
+            });
+    }
+
     fn restart_watcher(&mut self) {
         let watch_db = self.library.db().clone();
         let watch_tx = self.evt_tx.clone();
@@ -172,6 +463,8 @@ impl CoreRuntime {
         let tx = self.evt_tx.clone();
         let flag = self.scanning.clone();
         let pending = self.scan_pending.clone();
+        let analyzing = self.analyzing.clone();
+        let resolver = self.meta_resolver.clone();
 
         let _ = std::thread::Builder::new()
             .name("retrono-scan".into())
@@ -185,10 +478,8 @@ impl CoreRuntime {
                         scanned_files: base_done,
                         total_files: base_total,
                     });
-                    let last_emit = std::sync::Mutex::new(std::time::Instant::now());
-                    let last_snapshot = std::sync::Mutex::new(
-                        std::time::Instant::now() - Duration::from_secs(2),
-                    );
+                    let last_emit = Mutex::new(Instant::now());
+                    let last_snapshot = Mutex::new(Instant::now() - Duration::from_secs(2));
                     let roots = db.list_roots().unwrap_or_default();
                     for root in &roots {
                         let total_cell = std::sync::atomic::AtomicU64::new(0);
@@ -204,7 +495,7 @@ impl CoreRuntime {
                                         .lock()
                                         .map(|mut t| {
                                             if t.elapsed() >= Duration::from_millis(80) {
-                                                *t = std::time::Instant::now();
+                                                *t = Instant::now();
                                                 true
                                             } else {
                                                 false
@@ -224,7 +515,7 @@ impl CoreRuntime {
                                     .lock()
                                     .map(|mut t| {
                                         if t.elapsed() >= Duration::from_secs(1) {
-                                            *t = std::time::Instant::now();
+                                            *t = Instant::now();
                                             true
                                         } else {
                                             false
@@ -251,9 +542,7 @@ impl CoreRuntime {
                     }
                     flag.store(false, Ordering::Release);
                     // Re-check after releasing `flag` to avoid missing a concurrent trigger.
-                    if pending.swap(false, Ordering::AcqRel)
-                        && !flag.swap(true, Ordering::AcqRel)
-                    {
+                    if pending.swap(false, Ordering::AcqRel) && !flag.swap(true, Ordering::AcqRel) {
                         continue;
                     }
                     break;
@@ -266,27 +555,248 @@ impl CoreRuntime {
                 if let Ok(snap) = db.snapshot() {
                     let _ = tx.send(CoreEvent::LibraryUpdated(snap));
                 }
+
+                // Trigger background loudness/waveform analysis after scanning completes.
+                if !analyzing.swap(true, Ordering::AcqRel) {
+                    let items = db.list_unanalyzed_tracks(500).unwrap_or_default();
+                    let total = items.len() as u64;
+                    if total > 0 {
+                        let _ = tx.send(CoreEvent::AnalysisProgress {
+                            analyzing: true,
+                            analyzed: 0,
+                            total,
+                        });
+                        let mut touched = HashSet::new();
+                        let mut done = 0u64;
+                        for (tid, aid, p) in items {
+                            if let Ok(a) = retrono_library::analysis::analyze_file(tid, &p) {
+                                if db.save_analysis(a).is_ok() {
+                                    resolver.invalidate(&p);
+                                    touched.insert(aid);
+                                }
+                            }
+                            done += 1;
+                            if done % 4 == 0 || done == total {
+                                let _ = tx.send(CoreEvent::AnalysisProgress {
+                                    analyzing: true,
+                                    analyzed: done,
+                                    total,
+                                });
+                            }
+                        }
+                        for aid in touched {
+                            if let Ok(vals) = db.album_track_lufs(aid) {
+                                if let Some(al) = compute_album_lufs(&vals) {
+                                    let _ = db.update_album_lufs(aid, al);
+                                }
+                            }
+                        }
+                        let _ = tx.send(CoreEvent::AnalysisProgress {
+                            analyzing: false,
+                            analyzed: done,
+                            total,
+                        });
+                    }
+                    analyzing.store(false, Ordering::Release);
+                }
             });
+    }
+
+    fn apply_current_leveling(&mut self) {
+        let state = self.audio.state();
+        if let Some(track) = state.current_track.as_ref() {
+            let resolved = self.meta_resolver.resolve(&track.path, &track.title);
+            let gain = compute_leveling_gain(&resolved, &self.volume_leveling);
+            self.audio.set_leveling_gain_db(gain);
+        }
     }
 
     fn handle(&mut self, cmd: CoreCommand) {
         match cmd {
-            CoreCommand::OpenFiles(paths) => self.audio.open_files(paths),
-            CoreCommand::QueueNext(path) => self.audio.queue_next(path),
+            CoreCommand::OpenFiles(paths) => {
+                self.audio.open_files(paths);
+                self.emit_queue();
+            }
+            CoreCommand::QueueNext(path) => {
+                self.audio.queue_next(path);
+                self.emit_queue();
+            }
             CoreCommand::PlayTracks { paths, start_index } => {
                 if start_index < paths.len() {
                     self.audio.open_files(paths[start_index..].to_vec());
+                    self.emit_queue();
                 }
+            }
+            CoreCommand::QueuePlayNext(paths) => {
+                self.audio.play_next(paths);
+                self.emit_queue();
+            }
+            CoreCommand::QueueAddEnd(paths) => {
+                self.audio.add_to_queue(paths);
+                self.emit_queue();
+            }
+            CoreCommand::QueueJumpTo(idx) => {
+                self.audio.jump_to(idx);
+                self.emit_queue();
+            }
+            CoreCommand::QueueRemove(idx) => {
+                self.audio.remove_upcoming(idx);
+                self.emit_queue();
+            }
+            CoreCommand::QueueMove { from, to } => {
+                self.audio.move_upcoming(from, to);
+                self.emit_queue();
+            }
+            CoreCommand::QueueClear => {
+                self.audio.clear_upcoming();
+                self.emit_queue();
+            }
+            CoreCommand::ToggleShuffle => {
+                self.audio.toggle_shuffle();
+                self.emit_queue();
+            }
+            CoreCommand::CycleRepeat => {
+                self.audio.cycle_repeat();
+                self.emit_queue();
+            }
+            CoreCommand::SaveQueueAsPlaylist(name) => {
+                let (_, cur, up) = self.audio.queue_paths();
+                let mut paths = Vec::new();
+                if let Some(c) = cur {
+                    paths.push(c);
+                }
+                paths.extend(up);
+                let items: Vec<(Option<i64>, PathBuf)> = paths
+                    .into_iter()
+                    .map(|p| {
+                        let tid = self
+                            .library
+                            .db()
+                            .track_info_by_path(&p)
+                            .ok()
+                            .flatten()
+                            .and_then(|e| e.track_id);
+                        (tid, p)
+                    })
+                    .collect();
+                if let Err(e) = self
+                    .library
+                    .db()
+                    .create_playlist(self.active_profile_id, name, items)
+                {
+                    let _ = self.evt_tx.send(CoreEvent::Error(e.to_string()));
+                } else {
+                    self.emit_user_state();
+                }
+            }
+            CoreCommand::PlayPlaylist(id) => {
+                if let Ok(paths) = self.library.db().playlist_paths(id) {
+                    if !paths.is_empty() {
+                        self.audio.open_files(paths);
+                        self.emit_queue();
+                    }
+                }
+            }
+            CoreCommand::SetCrossfadeSecs(secs) => {
+                self.audio.set_crossfade_secs(secs);
+                let _ = self
+                    .library
+                    .db()
+                    .set_pref("crossfade_secs".into(), format!("{secs:.2}"));
+                self.emit_queue();
+            }
+            CoreCommand::SetVolumeLeveling(cfg) => {
+                let mode_str = match cfg.mode {
+                    VolumeLevelingMode::Off => "off",
+                    VolumeLevelingMode::Track => "track",
+                    VolumeLevelingMode::Album => "album",
+                    VolumeLevelingMode::Auto => "auto",
+                };
+                self.volume_leveling = cfg;
+                let _ = self
+                    .library
+                    .db()
+                    .set_pref("volume_leveling_mode".into(), mode_str.into());
+                self.apply_current_leveling();
+                self.emit_queue();
+            }
+            CoreCommand::SetSleepTimer(mins) => {
+                self.sleep_timer_end = mins.map(|m| Instant::now() + Duration::from_secs(m * 60));
+                self.emit_queue();
+            }
+            CoreCommand::AnalyzeLibrary => self.spawn_analysis(),
+            CoreCommand::AnalyzeTrack(path) => {
+                if let Ok(Some(entry)) = self.library.db().track_info_by_path(&path) {
+                    if let Some(tid) = entry.track_id {
+                        self.spawn_single_analysis(tid, path);
+                    }
+                }
+            }
+            CoreCommand::CreateProfile(name) => match self.library.db().create_profile(name) {
+                Ok(prof) => {
+                    self.active_profile_id = prof.id;
+                    let _ = self
+                        .library
+                        .db()
+                        .set_pref("active_profile_id".into(), prof.id.to_string());
+                    self.emit_user_state();
+                }
+                Err(e) => {
+                    let _ = self.evt_tx.send(CoreEvent::Error(e.to_string()));
+                }
+            },
+            CoreCommand::SwitchProfile(id) => {
+                self.active_profile_id = id;
+                let _ = self
+                    .library
+                    .db()
+                    .set_pref("active_profile_id".into(), id.to_string());
+                self.emit_user_state();
+            }
+            CoreCommand::AddListenLater {
+                entity_type,
+                entity_id,
+            } => {
+                if let Err(e) =
+                    self.library
+                        .db()
+                        .add_listen_later(self.active_profile_id, entity_type, entity_id)
+                {
+                    let _ = self.evt_tx.send(CoreEvent::Error(e.to_string()));
+                } else {
+                    self.emit_user_state();
+                }
+            }
+            CoreCommand::RemoveListenLater(id) => {
+                let _ = self.library.db().remove_listen_later(id);
+                self.emit_user_state();
+            }
+            CoreCommand::ClearHistory => {
+                let _ = self.library.db().clear_history(self.active_profile_id);
+                self.emit_user_state();
+            }
+            CoreCommand::SetPlayActions(prefs) => {
+                self.play_actions = prefs;
+                self.emit_user_state();
             }
             CoreCommand::TogglePlayPause => {
                 let mut state = self.audio.toggle_play_pause();
                 self.meta_resolver.enrich(&mut state);
                 let _ = self.evt_tx.send(CoreEvent::PlaybackUpdated(state));
             }
-            CoreCommand::Stop => self.audio.stop(),
+            CoreCommand::Stop => {
+                self.audio.stop();
+                self.emit_queue();
+            }
             CoreCommand::Seek(secs) => self.audio.seek(secs),
-            CoreCommand::NextTrack => self.audio.next_track(),
-            CoreCommand::PrevTrack => self.audio.prev_track(),
+            CoreCommand::NextTrack => {
+                self.audio.next_track();
+                self.emit_queue();
+            }
+            CoreCommand::PrevTrack => {
+                self.audio.prev_track();
+                self.emit_queue();
+            }
             CoreCommand::SetVolume(vol) => self.audio.set_volume(vol),
             CoreCommand::ToggleMute => self.audio.toggle_mute(),
             CoreCommand::SelectDevice(cfg) => self.audio.set_output_config(cfg),
@@ -412,6 +922,8 @@ pub fn start_embedded_in(data_dir: PathBuf) -> CoreHandle {
                 let mut core = CoreRuntime::new(data_dir, evt_tx.clone());
                 core.emit_devices();
                 core.emit_library();
+                core.emit_queue();
+                core.emit_user_state();
                 let mut init_state = core.audio.state();
                 core.meta_resolver.enrich(&mut init_state);
                 let _ = evt_tx.send(CoreEvent::PlaybackUpdated(init_state));
@@ -424,8 +936,19 @@ pub fn start_embedded_in(data_dir: PathBuf) -> CoreHandle {
                             Err(_) => break,
                         },
                         _ = tick.tick() => {
+                            if let Some(end) = core.sleep_timer_end {
+                                if Instant::now() >= end {
+                                    core.sleep_timer_end = None;
+                                    let state = core.audio.state();
+                                    if state.playing {
+                                        let _ = core.audio.toggle_play_pause();
+                                    }
+                                    core.emit_queue();
+                                }
+                            }
                             let mut state = core.audio.state();
                             if state.playing {
+                                core.on_track_active(&state);
                                 core.meta_resolver.enrich(&mut state);
                                 if evt_tx.send(CoreEvent::PlaybackUpdated(state)).is_err() {
                                     break;
@@ -456,11 +979,10 @@ mod tests {
         let handle = start_embedded_in(dir.clone());
         let mut saw_playback = false;
         let mut saw_library = false;
-        for _ in 0..6 {
+        for _ in 0..10 {
             match handle.evt_rx.recv().unwrap() {
                 CoreEvent::PlaybackUpdated(_) => saw_playback = true,
                 CoreEvent::LibraryUpdated(_) => saw_library = true,
-                CoreEvent::DevicesUpdated(_) | CoreEvent::Error(_) => {}
                 _ => {}
             }
             if saw_playback && saw_library {
@@ -530,8 +1052,8 @@ mod tests {
 
         let mut scan_done = false;
         let mut last_snapshot = None;
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while std::time::Instant::now() < deadline {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
             match handle.evt_rx.recv_timeout(Duration::from_millis(200)) {
                 Ok(CoreEvent::ScanProgress { scanning: false, .. }) => {
                     scan_done = true;
@@ -562,7 +1084,6 @@ mod tests {
 
     #[test]
     fn meta_resolver_enriches_indexed_and_unindexed_tracks() {
-        // Minimal valid 1x1 red PNG
         const PNG_1X1: &[u8] = &[
             0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
             0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
@@ -631,6 +1152,11 @@ mod tests {
                 artist: None,
                 album: None,
                 artwork_path: None,
+                track_id: None,
+                lufs: None,
+                true_peak_db: None,
+                dynamic_range: None,
+                waveform: Vec::new(),
                 format: fmt,
                 duration_secs: 10.0,
             }),
@@ -649,6 +1175,11 @@ mod tests {
                 artist: None,
                 album: None,
                 artwork_path: None,
+                track_id: None,
+                lufs: None,
+                true_peak_db: None,
+                dynamic_range: None,
+                waveform: Vec::new(),
                 format: fmt,
                 duration_secs: 1.0,
             }),
@@ -659,6 +1190,48 @@ mod tests {
         assert!(t2.artwork_path.as_ref().is_some_and(|p| p.exists()));
         assert_eq!(t2.artist.as_deref(), Some("Unknown Artist"));
 
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn queue_and_profile_commands_roundtrip() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("retrono_m3_srv_{nanos}"));
+        let handle = start_embedded_in(dir.clone());
+
+        handle
+            .cmd_tx
+            .send(CoreCommand::CreateProfile("Listening Room".into()))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_profile = false;
+        while Instant::now() < deadline {
+            if let Ok(CoreEvent::UserStateUpdated(us)) = handle.evt_rx.recv_timeout(Duration::from_millis(100)) {
+                if us.profiles.iter().any(|p| p.name == "Listening Room") {
+                    saw_profile = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_profile);
+
+        handle.cmd_tx.send(CoreCommand::CycleRepeat).unwrap();
+        handle.cmd_tx.send(CoreCommand::SetCrossfadeSecs(5.0)).unwrap();
+        let mut saw_queue = false;
+        while Instant::now() < deadline {
+            if let Ok(CoreEvent::QueueUpdated(q)) = handle.evt_rx.recv_timeout(Duration::from_millis(100)) {
+                if q.repeat == retrono_core::RepeatMode::All && (q.crossfade_secs - 5.0).abs() < 0.01 {
+                    saw_queue = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_queue);
+
+        drop(handle);
         let _ = std::fs::remove_dir_all(dir);
     }
 }
