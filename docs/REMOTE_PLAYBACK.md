@@ -150,12 +150,34 @@ If a firewall is active between devices on your LAN, allow the following ports:
 
 ---
 
-## 8. Raspberry Pi & Linux Notes (`v0.1.1-alpha`)
+## 8. Raspberry Pi & Linux Notes
 
-### Building `retrono-bridge` on ARM64 (`aarch64`)
-Prebuilt Linux release artifacts in `v0.1.1-alpha` currently target `x86_64` / `amd64` only. Prebuilt `aarch64` binaries for Raspberry Pi are tracked in [Issue #9](https://github.com/chiay/retrono/issues/9).
+### Installing Prebuilt ARM64 (`aarch64`) Packages
+Releases after `v0.1.1-alpha` include native Linux ARM64 headless packages (`retrono-bridge` and `retrono-server`, verified with checksums in `SHA256SUMS.txt`):
 
-Until then, `retrono-bridge` compiles cleanly on a 64-bit Raspberry Pi without any GUI or Vulkan dependencies:
+**Option A — Debian / Raspberry Pi OS (`.deb`, includes `systemd` units):**
+```bash
+sudo apt-get install ./retrono-headless_<version>_arm64.deb
+
+# Auto-start the audio bridge on boot:
+sudo systemctl enable --now retrono-bridge
+
+# Or run the headless Core server instead:
+sudo systemctl enable --now retrono-server
+```
+
+**Option B — Standalone `.tar.gz` archives:**
+```bash
+tar -xzf retrono-bridge-<version>-linux-arm64.tar.gz
+sudo install -m755 retrono-bridge-<version>-linux-arm64/retrono-bridge /usr/local/bin/
+sudo install -m644 retrono-bridge-<version>-linux-arm64/retrono-bridge.service /etc/systemd/system/
+# Edit ExecStart in /etc/systemd/system/retrono-bridge.service if using /usr/local/bin or --device
+sudo systemctl daemon-reload
+sudo systemctl enable --now retrono-bridge
+```
+
+### Building `retrono-bridge` from Source (Optional Fallback)
+`retrono-bridge` compiles cleanly on a 64-bit Raspberry Pi without any GUI or Vulkan dependencies:
 
 ```bash
 sudo apt-get update

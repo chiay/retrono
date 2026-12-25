@@ -1,0 +1,15 @@
+[Unit]
+Description=Retrono Bridge Audio Endpoint
+After=network-online.target sound.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+SupplementaryGroups=audio
+ExecStart=/usr/bin/retrono-bridge --name "Retrono Bridge"
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

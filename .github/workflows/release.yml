@@ -154,8 +154,54 @@ jobs:
             dist/retrono_*_amd64.deb
             dist/Retrono-*-x86_64.AppImage
 
+  package-linux-arm64:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Checkout repository (SHA-256)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          AUTH=$(printf "x-access-token:%s" "$GH_TOKEN" | base64 | tr -d '\n')
+          git -c "http.${GITHUB_SERVER_URL}/.extraheader=AUTHORIZATION: basic ${AUTH}" \
+            fetch --no-tags --prune --depth=1 origin "${GITHUB_SHA}" \
+            || git -c "http.${GITHUB_SERVER_URL}/.extraheader=AUTHORIZATION: basic ${AUTH}" \
+            fetch --no-tags --prune --depth=1 origin "${GITHUB_REF}"
+          git checkout --detach FETCH_HEAD
+
+      - name: Install Linux ARM64 headless dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            libasound2-dev \
+            pkg-config \
+            file
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.101.0
+          components: rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-arm64-headless
+
+      - name: Build ARM64 headless tarballs and DEB
+        run: bash packaging/linux/build-linux-arm64.sh "$VERSION"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-arm64-artifacts
+          path: |
+            dist/retrono-bridge-*-linux-arm64.tar.gz
+            dist/retrono-server-*-linux-arm64.tar.gz
+            dist/retrono-headless_*_arm64.deb
+
   publish:
-    needs: [package-windows, package-macos, package-linux]
+    needs: [package-windows, package-macos, package-linux, package-linux-arm64]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:

@@ -1,0 +1,16 @@
+[Unit]
+Description=Retrono Headless Core Server
+After=network-online.target sound.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+SupplementaryGroups=audio
+StateDirectory=retrono
+ExecStart=/usr/bin/retrono-server --data-dir /var/lib/retrono
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
