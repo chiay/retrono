@@ -297,6 +297,15 @@ impl OutputBackend for OratOutputBackend {
                     )
                     .await;
 
+                    let (in_tx, mut in_rx) = mpsc::channel::<OratControlMsg>(128);
+                    let reader_task = tokio::spawn(async move {
+                        while let Ok(Some(msg)) = read_frame::<_, OratControlMsg>(&mut reader).await {
+                            if in_tx.send(msg).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+
                     loop {
                         if !shared.running.load(Ordering::Acquire) {
                             break;
@@ -307,8 +316,8 @@ impl OutputBackend for OratOutputBackend {
                                     break;
                                 }
                             }
-                            res = read_frame::<_, OratControlMsg>(&mut reader) => {
-                                let Ok(Some(msg)) = res else {
+                            msg_opt = in_rx.recv() => {
+                                let Some(msg) = msg_opt else {
                                     break;
                                 };
                                 match msg {
@@ -371,6 +380,7 @@ impl OutputBackend for OratOutputBackend {
                             }
                         }
                     }
+                    reader_task.abort();
                     if !opened_notified {
                         let _ = open_ack_tx.send(Err(CoreError::Backend("ORAT control closed".into())));
                     }

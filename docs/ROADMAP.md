@@ -149,10 +149,13 @@ flowchart LR
 - **Scope & Deliverables:**
   - Full Settings suite completion: atomic DB Backup & Restore (`VACUUM INTO`), Library Cleanup, in-app tag editor & album identifier, remappable Keyboard Shortcuts.
   - Cross-platform packaging & installers:
-    - **Windows:** `.msi` / `.exe` installer
+    - **Windows Installer (`.msi` / `.exe`):** Installs binaries cleanly under Program Files with a stable `UpgradeCode` / in-place upgrade flow that **never** overwrites, resets, or affects existing user library files, database, artwork cache, or configuration (`%LOCALAPPDATA%\retrono\`).
+    - **Windows Portable (`.zip`):** Self-contained single-folder distribution (activated via `portable.marker` or `--portable`) where **every file** (`retrono.exe`, `retrono-server.exe`, `retrono-bridge.exe`, `data/library.db`, artwork cache, OPRA cache, config, logs, and temp files) sits strictly inside that one folder — zero writes to `%APPDATA%`, `%LOCALAPPDATA%`, `%TEMP%`, or the Windows Registry.
     - **macOS:** Universal `.dmg` (Apple Silicon + Intel)
     - **Linux:** `.AppImage`, `.deb`, and Flatpak manifest
   - Accessibility pass (keyboard navigation, focus rings, contrast audit across Dark/Light themes) and final performance/memory audit.
 - **Verification & Exit Criteria:**
   - Clean install and playback verified on Windows 11, macOS (Apple Silicon & Intel), and Linux (Wayland & X11).
+  - Windows Portable mode verified to keep 100% of files inside its single folder with zero external writes.
+  - Windows Installer upgrade path verified to preserve existing library database, artwork cache, and user config untouched across updates.
   - Database backup → wipe → restore round-trip verified lossless.

@@ -108,7 +108,7 @@ Every sample travelling from disk to DAC is tracked in real time. Open the **Sig
   </tr>
 </table>
 
-> **Coming Next (M7):** Atomic database backup/restore (`VACUUM INTO`), library cleanup, in-app tag editor & album identifier, remappable keyboard shortcuts, and cross-platform installers (Windows `.msi`/`.exe`, macOS Universal `.dmg`, Linux `.AppImage`/`.deb`/Flatpak).
+> **Coming Next (M7):** Atomic database backup/restore (`VACUUM INTO`), library cleanup, in-app tag editor & album identifier, remappable keyboard shortcuts, and cross-platform packaging (upgrade-safe Windows `.msi`/`.exe` installer + single-folder Portable `.zip`, macOS Universal `.dmg`, Linux `.AppImage`/`.deb`/Flatpak).
 
 ---
 
@@ -148,7 +148,7 @@ Retrono is structured as a modular Cargo workspace with strict trait boundaries 
 | **M4: Retrono DSP Suite, OPRA & Windows ASIO** | 64-bit `f64` DSP (8 stages), GPU EQ canvas, OPRA sync, `realfft` convolution, `rubato` SRC, pure-Rust COM ASIO (PCM + Native DSD/DoP). | Done | [#4](https://github.com/chiay/retrono/issues/4) |
 | **M5: Graph Metadata, Classical & Focus** | Offline-first open enrichers, Credits, Composers/Compositions/Performances, sub-15 ms Focus, Bookmarks, Tags, Smart Playlists, Local Radio. | Done | [#5](https://github.com/chiay/retrono/issues/5) |
 | **M6: Multi-Room & Network Protocols** | ORAT, SlimProto server, headless `retrono-server` / `retrono-bridge` (`8.22 MB` RSS), `--remote` UI, Zone Grouping (`14 µs` skew) & Transfer, WebSocket JSON-RPC API, feature-gated AirPlay/Chromecast/UPnP. | Done | [#6](https://github.com/chiay/retrono/issues/6) |
-| **M7: Polish, Packaging & Release** | Atomic DB backup/restore, tag editor, keybindings, Windows/macOS/Linux installers, accessibility & QA audit. | Planned | [#7](https://github.com/chiay/retrono/issues/7) |
+| **M7: Polish, Packaging & Release** | Atomic DB backup/restore, tag editor, keybindings, Windows `.msi`/`.exe` (upgrade-safe) + single-folder Portable `.zip`, macOS Universal `.dmg`, Linux `.AppImage`/`.deb`/Flatpak, accessibility & QA audit. | Planned | [#7](https://github.com/chiay/retrono/issues/7) |
 
 ---
 

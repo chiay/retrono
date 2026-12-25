@@ -272,6 +272,14 @@ async fn handle_client(
 ) -> CoreResult<()> {
     let _ = stream.set_nodelay(true);
     let (mut reader, mut writer) = stream.into_split();
+    let (in_tx, mut in_rx) = mpsc::channel::<OratControlMsg>(128);
+    let reader_task = tokio::spawn(async move {
+        while let Ok(Some(msg)) = read_frame::<_, OratControlMsg>(&mut reader).await {
+            if in_tx.send(msg).await.is_err() {
+                break;
+            }
+        }
+    });
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<OratControlMsg>(128);
 
     let writer_task = tokio::spawn(async move {
@@ -301,8 +309,8 @@ async fn handle_client(
             break;
         }
         tokio::select! {
-            msg_res = read_frame::<_, OratControlMsg>(&mut reader) => {
-                let Ok(Some(msg)) = msg_res else {
+            msg_opt = in_rx.recv() => {
+                let Some(msg) = msg_opt else {
                     break;
                 };
                 match msg {
@@ -470,6 +478,7 @@ async fn handle_client(
     if let Some(mut s) = active.take() {
         s.backend.close();
     }
+    reader_task.abort();
     drop(ctrl_tx);
     let _ = writer_task.await;
     Ok(())
