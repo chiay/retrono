@@ -49,13 +49,29 @@ impl LibraryWatcher {
                         continue;
                     }
 
+                    // Expand newly created directories so files written before inotify attaches are caught.
+                    let mut candidates = HashSet::new();
+                    for path in touched {
+                        if path.is_dir() {
+                            for entry in walkdir::WalkDir::new(&path)
+                                .follow_links(false)
+                                .into_iter()
+                                .filter_map(Result::ok)
+                            {
+                                let p = entry.into_path();
+                                if is_audio_file(&p) {
+                                    candidates.insert(p);
+                                }
+                            }
+                        } else if is_audio_file(&path) {
+                            candidates.insert(path);
+                        }
+                    }
+
                     let mut changed = false;
                     let mut upserts = Vec::new();
                     let mut deletes = Vec::new();
-                    for path in touched {
-                        if !is_audio_file(&path) {
-                            continue;
-                        }
+                    for path in candidates {
                         if path.is_file() {
                             if let Some((root_id, _)) = root_map
                                 .iter()
