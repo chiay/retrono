@@ -113,10 +113,8 @@ fn clock_sync_and_drift_compensator_converge() {
 async fn orat_multi_room_sync_under_1ms_and_bit_exact() {
     let (sink_a, handle_a) = LoopbackSink::new();
     let (sink_b, handle_b) = LoopbackSink::new();
-    let sink_a_opt = std::sync::Arc::new(std::sync::Mutex::new(Some(sink_a)));
-    let sink_b_opt = std::sync::Arc::new(std::sync::Mutex::new(Some(sink_b)));
 
-    let a_factory = sink_a_opt.clone();
+    let a_sink = sink_a.clone();
     let ep_a = OratEndpointServer::start(
         OratEndpointConfig {
             id: "ep-a".into(),
@@ -127,20 +125,14 @@ async fn orat_multi_room_sync_under_1ms_and_bit_exact() {
             enable_mdns: false,
             jitter_target_ms: 40,
             max_jitter_packets: 512,
+            ..Default::default()
         },
-        Arc::new(move || {
-            let s = a_factory
-                .lock()
-                .unwrap()
-                .take()
-                .unwrap_or_else(|| LoopbackSink::new().0);
-            Box::new(s)
-        }),
+        Arc::new(move || Box::new(a_sink.clone())),
     )
     .await
     .unwrap();
 
-    let b_factory = sink_b_opt.clone();
+    let b_sink = sink_b.clone();
     let ep_b = OratEndpointServer::start(
         OratEndpointConfig {
             id: "ep-b".into(),
@@ -151,15 +143,9 @@ async fn orat_multi_room_sync_under_1ms_and_bit_exact() {
             enable_mdns: false,
             jitter_target_ms: 40,
             max_jitter_packets: 512,
+            ..Default::default()
         },
-        Arc::new(move || {
-            let s = b_factory
-                .lock()
-                .unwrap()
-                .take()
-                .unwrap_or_else(|| LoopbackSink::new().0);
-            Box::new(s)
-        }),
+        Arc::new(move || Box::new(b_sink.clone())),
     )
     .await
     .unwrap();
@@ -248,8 +234,6 @@ async fn orat_multi_room_sync_under_1ms_and_bit_exact() {
 
     // Verify NACK recovery on a dropped UDP packet.
     let (sink_n, handle_n) = LoopbackSink::new();
-    let n_opt = Arc::new(std::sync::Mutex::new(Some(sink_n)));
-    let n_factory = n_opt.clone();
     let ep_n = OratEndpointServer::start(
         OratEndpointConfig {
             id: "ep-n".into(),
@@ -260,15 +244,9 @@ async fn orat_multi_room_sync_under_1ms_and_bit_exact() {
             enable_mdns: false,
             jitter_target_ms: 40,
             max_jitter_packets: 512,
+            ..Default::default()
         },
-        Arc::new(move || {
-            let s = n_factory
-                .lock()
-                .unwrap()
-                .take()
-                .unwrap_or_else(|| LoopbackSink::new().0);
-            Box::new(s)
-        }),
+        Arc::new(move || Box::new(sink_n.clone())),
     )
     .await
     .unwrap();
@@ -458,4 +436,205 @@ fn optional_third_party_plugins_compile_and_format_frames() {
     assert_eq!(upnp::UpnpTransport.protocol(), "UPnP/DLNA");
     assert!(upnp::build_ssdp_msearch().contains("MediaRenderer:1"));
     assert!(upnp::build_soap_set_uri("http://127.0.0.1:9000/s.wav").contains("SetAVTransportURI"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn orat_bridge_device_routing_advertisement_and_fallback() {
+    use retrono_core::{CoreError, DeviceInfo, OutputMode, SignalQuality, SignalStage};
+    use std::sync::Mutex;
+
+    struct RecordingBackend {
+        opened: Arc<Mutex<Vec<OutputConfig>>>,
+        captured: Arc<Mutex<Vec<i32>>>,
+    }
+
+    impl OutputBackend for RecordingBackend {
+        fn name(&self) -> &'static str {
+            "Recording"
+        }
+
+        fn list_devices(&self) -> retrono_core::CoreResult<Vec<DeviceInfo>> {
+            Ok(vec![
+                DeviceInfo {
+                    id: "hw:0,0".into(),
+                    name: "Onboard HDMI (hw:0,0)".into(),
+                    is_default: false,
+                    backend: "ALSA".into(),
+                    supports_exclusive: true,
+                    supports_control_panel: false,
+                },
+                DeviceInfo {
+                    id: "hw:1,0".into(),
+                    name: "USB DAC (hw:1,0)".into(),
+                    is_default: false,
+                    backend: "ALSA".into(),
+                    supports_exclusive: true,
+                    supports_control_panel: false,
+                },
+                DeviceInfo {
+                    id: "default".into(),
+                    name: "ALSA Default".into(),
+                    is_default: true,
+                    backend: "ALSA".into(),
+                    supports_exclusive: false,
+                    supports_control_panel: false,
+                },
+            ])
+        }
+
+        fn open(
+            &mut self,
+            format: AudioFormat,
+            config: &OutputConfig,
+        ) -> retrono_core::CoreResult<SignalStage> {
+            self.opened.lock().unwrap().push(config.clone());
+            if config.device_id.as_deref() == Some("missing-dac") {
+                return Err(CoreError::Backend("device not found".into()));
+            }
+            Ok(SignalStage {
+                name: "Recording".into(),
+                detail: format!("{} · {:?}", format.display_badge(), config.device_id),
+                quality: SignalQuality::Lossless,
+            })
+        }
+
+        fn write_i32(&mut self, samples: &[i32], channels: usize) -> retrono_core::CoreResult<usize> {
+            self.captured.lock().unwrap().extend_from_slice(samples);
+            Ok(samples.len() / channels.max(1))
+        }
+
+        fn drain(&mut self) {}
+        fn close(&mut self) {}
+    }
+
+    let opened = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let opened_f = opened.clone();
+    let captured_f = captured.clone();
+
+    let ep = OratEndpointServer::start(
+        OratEndpointConfig {
+            id: "pi-bridge".into(),
+            name: "Pi DAC".into(),
+            control_bind: "127.0.0.1:0".parse().unwrap(),
+            audio_bind: "127.0.0.1:0".parse().unwrap(),
+            enable_mdns: false,
+            jitter_target_ms: 40,
+            device_id: Some("hw:1,0".into()),
+            output_mode: OutputMode::Exclusive,
+            ..Default::default()
+        },
+        Arc::new(move || {
+            Box::new(RecordingBackend {
+                opened: opened_f.clone(),
+                captured: captured_f.clone(),
+            })
+        }),
+    )
+    .await
+    .unwrap();
+    let ep_addr = ep.control_addr().to_string();
+
+    // 1. Bridge advertises its real outputs and marks its configured device as default.
+    let ep_addr_list = ep_addr.clone();
+    let listed = tokio::task::spawn_blocking(move || {
+        OratOutputBackend::new("pi-bridge".into(), "Pi DAC".into(), ep_addr_list)
+            .list_devices()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(listed.len(), 3);
+    assert!(listed.iter().any(|d| d.id == "hw:1,0" && d.is_default));
+    assert!(listed.iter().any(|d| d.id == "default" && !d.is_default));
+
+    // 2. Opening with no explicit device uses bridge's configured device ("hw:1,0").
+    let ep_addr_def = ep_addr.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut c = OratOutputBackend::new("pi-bridge".into(), "Pi DAC".into(), ep_addr_def);
+        c.open(pcm_format(48_000, 24), &OutputConfig::default())
+            .unwrap();
+        c.close();
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        opened.lock().unwrap().last().and_then(|c| c.device_id.as_deref()),
+        Some("hw:1,0")
+    );
+
+    // 3. Explicit device override from Core forwards "hw:0,0" and mode.
+    let ep_addr_ov = ep_addr.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut c = OratOutputBackend::new("pi-bridge".into(), "Pi DAC".into(), ep_addr_ov);
+        c.open(
+            pcm_format(48_000, 24),
+            &OutputConfig {
+                device_id: Some("hw:0,0".into()),
+                mode: OutputMode::Shared,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        c.close();
+    })
+    .await
+    .unwrap();
+    {
+        let hist = opened.lock().unwrap();
+        let last = hist.last().unwrap();
+        assert_eq!(last.device_id.as_deref(), Some("hw:0,0"));
+        assert_eq!(last.mode, OutputMode::Shared);
+    }
+    ep.shutdown();
+
+    // 4. Bridge configured with missing device automatically falls back to default (None) bit-exact.
+    let opened_fb = Arc::new(Mutex::new(Vec::new()));
+    let captured_fb = Arc::new(Mutex::new(Vec::new()));
+    let opened_fbf = opened_fb.clone();
+    let captured_fbf = captured_fb.clone();
+    let ep_fb = OratEndpointServer::start(
+        OratEndpointConfig {
+            id: "pi-fb".into(),
+            name: "Pi Fallback".into(),
+            control_bind: "127.0.0.1:0".parse().unwrap(),
+            audio_bind: "127.0.0.1:0".parse().unwrap(),
+            enable_mdns: false,
+            jitter_target_ms: 40,
+            device_id: Some("missing-dac".into()),
+            ..Default::default()
+        },
+        Arc::new(move || {
+            Box::new(RecordingBackend {
+                opened: opened_fbf.clone(),
+                captured: captured_fbf.clone(),
+            })
+        }),
+    )
+    .await
+    .unwrap();
+    let samples: Vec<i32> = (0..256).map(|i| (i * 12_345) << 8).collect();
+    let expected_hash = sha256_i32(&samples);
+    let samples_tx = samples.clone();
+    let ep_fb_addr = ep_fb.control_addr().to_string();
+    tokio::task::spawn_blocking(move || {
+        let mut c = OratOutputBackend::new("pi-fb".into(), "Pi Fallback".into(), ep_fb_addr);
+        c.open(pcm_format(44_100, 24), &OutputConfig::default())
+            .unwrap();
+        c.write_i32(&samples_tx, 2).unwrap();
+        std::thread::sleep(Duration::from_millis(120));
+        c.drain();
+        c.close();
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    {
+        let hist = opened_fb.lock().unwrap();
+        assert_eq!(hist.len(), 2);
+        assert_eq!(hist[0].device_id.as_deref(), Some("missing-dac"));
+        assert_eq!(hist[1].device_id, None);
+    }
+    assert_eq!(sha256_i32(&captured_fb.lock().unwrap()), expected_hash);
+    ep_fb.shutdown();
 }

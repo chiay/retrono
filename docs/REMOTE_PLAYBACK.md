@@ -126,7 +126,11 @@ Toggle SlimProto on or off in **Settings → Network, Multi-Room & Extensions**.
 | `--port <port>` | `9410` | ORAT endpoint TCP control port. |
 | `--audio-port <port>` | `9411` | ORAT endpoint UDP audio port. |
 | `--clock-priority <0-255>` | `50` | Group sync clock election priority (higher wins). |
+| `-d, --device <id>` | *(auto)* | Target a specific output device id (e.g. `hw:1,0` or `plughw:1,0`). |
+| `--mode <exclusive\|shared>` | `exclusive` | Default output mode when a client does not override it. |
+| `-l, --list-devices` | — | List available output devices on this machine and exit. |
 | `--no-mdns` | off | Disable mDNS advertisement. |
+| `-h, --help` | — | Show CLI usage and exit. |
 
 ---
 
@@ -166,14 +170,19 @@ cargo build --release -p retrono-bridge
 ```
 
 ### Selecting a USB DAC in ALSA
-In `v0.1.1-alpha`, the ALSA backend opens `hw:0,0` in Exclusive mode (falling back to ALSA `default`), and `retrono-bridge` does not yet have a `--device` flag. Dynamic ALSA hardware enumeration and `--device` support are tracked in [Issue #8](https://github.com/chiay/retrono/issues/8).
+List all detected ALSA playback hardware devices (`hw:<card>,<dev>`) and `default`:
 
-If your Pi assigns onboard HDMI/headphone audio to card `0` and your USB DAC to card `1` (`aplay -l`), set your USB DAC as the default ALSA card via `/etc/asound.conf` (replace `1` with your DAC's card number):
-
-```conf
-defaults.pcm.card 1
-defaults.ctl.card 1
+```bash
+retrono-bridge --list-devices
 ```
+
+Then start the bridge pointing directly at your USB DAC (e.g. `hw:1,0`):
+
+```bash
+retrono-bridge --name "Pi DAC" --device hw:1,0
+```
+
+When opening an ALSA `hw:` device fails (for example, format mismatch or missing card), Retrono automatically falls back in order: `hw:<card>,<dev>` → `plughw:<card>,<dev>` → `default`. You can also switch between the bridge's advertised outputs remotely from the Core's **Audio Output Zone** picker.
 
 ### Auto-Starting `retrono-bridge` with `systemd`
 Save the following unit to `/etc/systemd/system/retrono-bridge.service` (adjust `User` and `ExecStart` path):

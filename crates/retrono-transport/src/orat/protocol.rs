@@ -1,4 +1,4 @@
-use retrono_core::{AudioFormat, CoreCommand, CoreEvent, EndpointCapabilities};
+use retrono_core::{AudioFormat, CoreCommand, CoreEvent, DeviceInfo, EndpointCapabilities, OutputMode};
 use serde::{Deserialize, Serialize};
 
 pub const ORAT_MAGIC: [u8; 2] = *b"OR";
@@ -19,6 +19,8 @@ pub enum OratControlMsg {
         endpoint_name: String,
         audio_port: u16,
         capabilities: EndpointCapabilities,
+        devices: Vec<DeviceInfo>,
+        active_device_id: Option<String>,
     },
     OpenStream {
         stream_id: u32,
@@ -27,6 +29,8 @@ pub enum OratControlMsg {
         play_at_ns: Option<u64>,
         is_group_slave: bool,
         jitter_target_ms: u32,
+        device_id: Option<String>,
+        mode: OutputMode,
     },
     StreamOpened {
         stream_id: u32,

@@ -1,4 +1,4 @@
-use crate::framing::{read_frame, write_frame};
+use crate::framing::{read_frame, read_frame_sync, write_frame, write_frame_sync};
 use crate::orat::clock::{ClockSyncEstimator, monotonic_ns};
 use crate::orat::protocol::{
     FLAG_DSD, FLAG_PCM_I32, FLAG_RETX, ORAT_MAX_PAYLOAD, OratAudioPacket, OratControlMsg,
@@ -171,6 +171,43 @@ impl OutputBackend for OratOutputBackend {
     }
 
     fn list_devices(&self) -> CoreResult<Vec<DeviceInfo>> {
+        use std::net::ToSocketAddrs;
+        let timeout = Duration::from_millis(350);
+        if let Ok(mut addrs) = self.control_addr.to_socket_addrs() {
+            if let Some(addr) = addrs.next() {
+                if let Ok(mut tcp) = std::net::TcpStream::connect_timeout(&addr, timeout) {
+                    let _ = tcp.set_read_timeout(Some(timeout));
+                    let _ = tcp.set_write_timeout(Some(timeout));
+                    let _ = tcp.set_nodelay(true);
+                    if write_frame_sync(
+                        &mut tcp,
+                        &OratControlMsg::Hello {
+                            client_name: "Retrono Core".into(),
+                        },
+                    )
+                    .is_ok()
+                    {
+                        if let Ok(Some(OratControlMsg::HelloAck {
+                            mut devices,
+                            active_device_id,
+                            ..
+                        })) = read_frame_sync::<_, OratControlMsg>(&mut tcp)
+                        {
+                            if !devices.is_empty() {
+                                if let Some(active) = active_device_id.as_deref() {
+                                    if devices.iter().any(|d| d.id == active) {
+                                        for d in &mut devices {
+                                            d.is_default = d.id == active;
+                                        }
+                                    }
+                                }
+                                return Ok(devices);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         Ok(vec![DeviceInfo {
             id: self.endpoint_id.clone(),
             name: self.endpoint_name.clone(),
@@ -181,13 +218,18 @@ impl OutputBackend for OratOutputBackend {
         }])
     }
 
-    fn open(&mut self, format: AudioFormat, _config: &OutputConfig) -> CoreResult<SignalStage> {
+    fn open(&mut self, format: AudioFormat, config: &OutputConfig) -> CoreResult<SignalStage> {
         self.disconnect();
         self.channels = format.channels.max(1) as usize;
         self.seq = 0;
         self.frame_offset = 0;
         self.shared.drop_every_n.store(self.drop_every_n, Ordering::Relaxed);
         self.shared.retx_ring.lock().unwrap().clear();
+        let req_device_id = config
+            .device_id
+            .clone()
+            .filter(|id| !id.trim().is_empty() && id != &self.endpoint_id);
+        let req_mode = config.mode;
 
         let std_tcp = std::net::TcpStream::connect(&self.control_addr)
             .map_err(|e| CoreError::Backend(format!("ORAT connect {} failed: {e}", self.control_addr)))?;
@@ -293,6 +335,8 @@ impl OutputBackend for OratOutputBackend {
                             play_at_ns: mapped_play_at,
                             is_group_slave,
                             jitter_target_ms: 80,
+                            device_id: req_device_id,
+                            mode: req_mode,
                         },
                     )
                     .await;

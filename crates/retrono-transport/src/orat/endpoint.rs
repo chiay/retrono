@@ -25,6 +25,8 @@ pub struct OratEndpointConfig {
     pub enable_mdns: bool,
     pub jitter_target_ms: u32,
     pub max_jitter_packets: usize,
+    pub device_id: Option<String>,
+    pub output_mode: OutputMode,
 }
 
 impl Default for OratEndpointConfig {
@@ -38,8 +40,18 @@ impl Default for OratEndpointConfig {
             enable_mdns: true,
             jitter_target_ms: 80,
             max_jitter_packets: 512,
+            device_id: None,
+            output_mode: OutputMode::Exclusive,
         }
     }
+}
+
+pub fn resolve_endpoint_device(requested: Option<&str>, configured: Option<&str>) -> Option<String> {
+    requested
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| configured.map(str::trim).filter(|s| !s.is_empty()))
+        .map(str::to_string)
 }
 
 #[derive(Debug, Default)]
@@ -315,11 +327,14 @@ async fn handle_client(
                 };
                 match msg {
                     OratControlMsg::Hello { .. } => {
+                        let devices = (backend_factory)().list_devices().unwrap_or_default();
                         let _ = ctrl_tx.send(OratControlMsg::HelloAck {
                             endpoint_id: cfg.id.clone(),
                             endpoint_name: cfg.name.clone(),
                             audio_port: udp.local_addr()?.port(),
                             capabilities: caps.clone(),
+                            devices,
+                            active_device_id: cfg.device_id.clone(),
                         }).await;
                     }
                     OratControlMsg::ClockPing { seq, t1_ns } => {
@@ -339,16 +354,45 @@ async fn handle_client(
                         play_at_ns,
                         is_group_slave,
                         jitter_target_ms,
+                        device_id,
+                        mode,
                     } => {
                         if let Some(mut prev) = active.take() {
                             prev.backend.close();
                         }
                         let mut backend = (backend_factory)();
+                        let chosen_device =
+                            resolve_endpoint_device(device_id.as_deref(), cfg.device_id.as_deref());
+                        let effective_mode = if device_id
+                            .as_deref()
+                            .is_some_and(|s| !s.trim().is_empty())
+                        {
+                            mode
+                        } else {
+                            cfg.output_mode
+                        };
                         let out_cfg = OutputConfig {
-                            mode: OutputMode::Exclusive,
+                            device_id: chosen_device,
+                            mode: effective_mode,
                             ..Default::default()
                         };
-                        match backend.open(format, &out_cfg) {
+                        let open_res = match backend.open(format, &out_cfg) {
+                            Ok(stage) => Ok(stage),
+                            Err(first_err) if out_cfg.device_id.is_some() => {
+                                eprintln!(
+                                    "retrono-bridge: failed to open device {:?} ({first_err}); falling back to default",
+                                    out_cfg.device_id
+                                );
+                                let fallback_cfg = OutputConfig {
+                                    device_id: None,
+                                    mode: effective_mode,
+                                    ..Default::default()
+                                };
+                                backend.open(format, &fallback_cfg)
+                            }
+                            Err(e) => Err(e),
+                        };
+                        match open_res {
                             Ok(_) => {
                                 let target_frames = (format.sample_rate as u64 * jitter_target_ms as u64) / 1000;
                                 active = Some(ActiveStream {

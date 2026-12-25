@@ -567,6 +567,7 @@ impl CoreRuntime {
         self.emit(CoreEvent::PlaybackUpdated(st));
         self.emit_queue();
         self.emit_zones();
+        self.emit_devices();
     }
 
     fn transfer_zone(&mut self, from_zone_id: &str, to_zone_id: &str) {
@@ -597,6 +598,7 @@ impl CoreRuntime {
         self.emit(CoreEvent::PlaybackUpdated(st));
         self.emit_queue();
         self.emit_zones();
+        self.emit_devices();
     }
 
     fn group_zones(&mut self, master_id: &str, member_ids: Vec<String>) {

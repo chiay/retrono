@@ -1,8 +1,11 @@
+use super::{AlsaHwEntry, alsa_open_candidates, build_alsa_device_list};
+use alsa::card::Iter as CardIter;
+use alsa::ctl::{Ctl, PcmDeviceIter};
 use alsa::pcm::{Access, Format, HwParams, PCM};
 use alsa::{Direction, ValueOr};
 use retrono_core::{
-    AudioFormat, CoreError, CoreResult, DeviceInfo, OutputBackend, OutputConfig, OutputMode,
-    SignalQuality, SignalStage,
+    AudioFormat, CoreError, CoreResult, DeviceInfo, OutputBackend, OutputConfig, SignalQuality,
+    SignalStage,
 };
 
 pub struct AlsaBackend {
@@ -25,78 +28,97 @@ impl AlsaBackend {
     }
 }
 
+fn enumerate_hw_playback_devices() -> Vec<AlsaHwEntry> {
+    let mut entries = Vec::new();
+    for card_res in CardIter::new() {
+        let Ok(card) = card_res else {
+            continue;
+        };
+        let card_index = card.get_index();
+        let card_name = card.get_name().unwrap_or_default();
+        let Ok(ctl) = Ctl::from_card(&card, false) else {
+            continue;
+        };
+        for dev_res in PcmDeviceIter::new(&ctl) {
+            let Ok(device_index) = dev_res else {
+                break;
+            };
+            let Ok(info) = ctl.pcm_info(device_index, 0, Direction::Playback) else {
+                continue;
+            };
+            let pcm_name = info.get_name().unwrap_or_default().to_string();
+            entries.push(AlsaHwEntry {
+                card_index,
+                device_index,
+                card_name: card_name.clone(),
+                pcm_name,
+            });
+        }
+    }
+    entries
+}
+
+fn try_open_pcm(device_id: &str, format: AudioFormat) -> CoreResult<PCM> {
+    let pcm = PCM::new(device_id, Direction::Playback, false)
+        .map_err(|e| CoreError::Backend(format!("ALSA open {device_id}: {e}")))?;
+    let hwp = HwParams::any(&pcm)
+        .map_err(|e| CoreError::Backend(format!("ALSA HwParams ({device_id}): {e}")))?;
+    hwp.set_channels(format.channels as u32)
+        .map_err(|e| CoreError::Backend(format!("ALSA channels ({device_id}): {e}")))?;
+    hwp.set_rate(format.sample_rate, ValueOr::Nearest)
+        .map_err(|e| CoreError::Backend(format!("ALSA rate ({device_id}): {e}")))?;
+    hwp.set_format(Format::s32())
+        .map_err(|e| CoreError::Backend(format!("ALSA format ({device_id}): {e}")))?;
+    hwp.set_access(Access::RWInterleaved)
+        .map_err(|e| CoreError::Backend(format!("ALSA access ({device_id}): {e}")))?;
+    pcm.hw_params(&hwp)
+        .map_err(|e| CoreError::Backend(format!("ALSA apply hw_params ({device_id}): {e}")))?;
+    Ok(pcm)
+}
+
 impl OutputBackend for AlsaBackend {
     fn name(&self) -> &'static str {
         "ALSA"
     }
 
     fn list_devices(&self) -> CoreResult<Vec<DeviceInfo>> {
-        Ok(vec![
-            DeviceInfo {
-                id: "hw:0,0".into(),
-                name: "ALSA Hardware (hw:0,0)".into(),
-                is_default: false,
-                backend: "ALSA".into(),
-                supports_exclusive: true,
-                supports_control_panel: false,
-            },
-            DeviceInfo {
-                id: "default".into(),
-                name: "ALSA Default".into(),
-                is_default: true,
-                backend: "ALSA".into(),
-                supports_exclusive: false,
-                supports_control_panel: false,
-            },
-        ])
+        Ok(build_alsa_device_list(&enumerate_hw_playback_devices()))
     }
 
     fn open(&mut self, format: AudioFormat, config: &OutputConfig) -> CoreResult<SignalStage> {
         self.close();
-        let requested = config.device_id.as_deref().unwrap_or(if config.mode == OutputMode::Exclusive {
-            "hw:0,0"
-        } else {
-            "default"
-        });
-        let (pcm, used_id) = match PCM::new(requested, Direction::Playback, false) {
-            Ok(p) => (p, requested),
-            Err(_) if requested != "default" => (
-                PCM::new("default", Direction::Playback, false)
-                    .map_err(|e| CoreError::Backend(format!("ALSA open default: {e}")))?,
-                "default",
-            ),
-            Err(e) => return Err(CoreError::Backend(format!("ALSA open {requested}: {e}"))),
-        };
+        let enumerated = self.list_devices().unwrap_or_default();
+        let candidates = alsa_open_candidates(config.device_id.as_deref(), config.mode, &enumerated);
+        let mut last_err: Option<CoreError> = None;
+        let mut opened: Option<(PCM, String)> = None;
 
-        {
-            let hwp = HwParams::any(&pcm)
-                .map_err(|e| CoreError::Backend(format!("ALSA HwParams: {e}")))?;
-            hwp.set_channels(format.channels as u32)
-                .map_err(|e| CoreError::Backend(format!("ALSA channels: {e}")))?;
-            hwp.set_rate(format.sample_rate, ValueOr::Nearest)
-                .map_err(|e| CoreError::Backend(format!("ALSA rate: {e}")))?;
-            hwp.set_format(Format::s32())
-                .map_err(|e| CoreError::Backend(format!("ALSA format: {e}")))?;
-            hwp.set_access(Access::RWInterleaved)
-                .map_err(|e| CoreError::Backend(format!("ALSA access: {e}")))?;
-            pcm.hw_params(&hwp)
-                .map_err(|e| CoreError::Backend(format!("ALSA apply hw_params: {e}")))?;
+        for id in candidates {
+            match try_open_pcm(&id, format) {
+                Ok(pcm) => {
+                    opened = Some((pcm, id));
+                    break;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                }
+            }
         }
+
+        let (pcm, used_id) = opened
+            .ok_or_else(|| last_err.unwrap_or_else(|| CoreError::Backend("ALSA open failed".into())))?;
         self.pcm = Some(pcm);
 
-        let is_excl = used_id.starts_with("hw:");
+        let (stage_name, quality) = if used_id.starts_with("hw:") {
+            ("ALSA Direct (hw:)", SignalQuality::Lossless)
+        } else if used_id.starts_with("plughw:") {
+            ("ALSA Plug (plughw:)", SignalQuality::HighQuality)
+        } else {
+            ("ALSA Shared / PipeWire", SignalQuality::HighQuality)
+        };
         Ok(SignalStage {
-            name: if is_excl {
-                "ALSA Direct (hw:)".into()
-            } else {
-                "ALSA Shared / PipeWire".into()
-            },
+            name: stage_name.into(),
             detail: format!("{used_id} · 32-bit/{} Hz", format.sample_rate),
-            quality: if is_excl {
-                SignalQuality::Lossless
-            } else {
-                SignalQuality::HighQuality
-            },
+            quality,
         })
     }
 
@@ -143,5 +165,16 @@ impl OutputBackend for AlsaBackend {
 
     fn close(&mut self) {
         self.pcm = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alsa_list_devices_always_includes_default() {
+        let devices = AlsaBackend::new().list_devices().unwrap();
+        assert!(devices.iter().any(|d| d.id == "default" && d.is_default));
     }
 }
