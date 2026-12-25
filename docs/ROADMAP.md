@@ -15,6 +15,7 @@ flowchart LR
     M4 --> M5["M5: Graph Metadata,\nClassical & Focus (Done)"]
     M5 --> M6["M6: Multi-Room,\nORAT & SlimProto (Done)"]
     M6 --> M7["M7: Polish, Packaging\n& Release (Done)"]
+    M7 --> M8["M8: Android Local-to-Remote\nStreaming App (Planned)"]
 ```
 
 ---
@@ -159,3 +160,20 @@ flowchart LR
   - Windows Portable mode verified to keep 100% of files inside its single folder with zero external writes.
   - Windows Installer upgrade path verified to preserve existing library database, artwork cache, and user config untouched across updates.
   - Database backup → wipe → restore round-trip verified lossless.
+
+---
+
+## M8: Android Local-to-Remote Streaming App *(Planned — Future)*
+> *Implementation deferred — existing implemented milestones (M0–M7) remain the active focus.*
+
+**Goal:** Deliver a standalone Android app dedicated exclusively to playing local on-device music storage remotely by streaming bit-perfect PCM/DSD over LAN to a remote Retrono DAC endpoint (`retrono-bridge` or `retrono-server` with an embedded ORAT endpoint), without depending on a remote Core's library.
+
+- **Scope & Deliverables:**
+  - **Core & endpoint prep:** Seekable `MediaSource` / raw file-descriptor (`open_fd`) decoder input in `retrono-audio` for Android Scoped Storage, plus an optional `--enable-endpoint` flag on `retrono-server` to embed `OratEndpointServer` directly.
+  - **`crates/retrono-mobile-ffi`:** Thin UniFFI (`cdylib` via `cargo-ndk`, `arm64-v8a` / `x86_64`) bridge reusing `retrono-core`, `retrono-audio`, `retrono-dsp`, and `retrono-transport` (`OratOutputBackend`).
+  - **`apps/retrono-android`:** Kotlin + Jetpack Compose UI indexing local on-device storage only (`MediaStore` / Storage Access Framework), native Android `NsdManager` discovery for `_retrono-endpoint._tcp.` (+ manual `host:port` fallback), remote DAC & Exclusive/Shared mode selection, Now Playing + Signal Path, Media3 `MediaSession` Foreground Service, `WakeLock` + `WifiLock` Doze resilience, and Wi-Fi-tuned ORAT jitter buffer (`150–250 ms`).
+  - *Nice-to-have (post-MVP):* Remote folder browsing via SMB, SFTP/SSH, and UPnP/DLNA over the same seekable decoder stream; optional lossless FLAC-over-ORAT wire compression; optional local phone/USB-DAC output (`oboe`).
+- **Verification & Exit Criteria:**
+  - Local FLAC/WAV/DSF files from Android Scoped Storage stream cleanly over LAN/Wi-Fi to a remote `retrono-bridge` DAC with zero dropouts while screen-off (Doze).
+  - Library strictly recognizes local device storage (does not sync or require a remote Core library).
+  - Remote DAC listing, Exclusive/Shared switching, transport controls, and Signal Path reporting match desktop ORAT behavior.

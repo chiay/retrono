@@ -131,7 +131,7 @@ Every sample travelling from disk to DAC is tracked in real time. Open the **Sig
 - **Single-Board Computers & Streamers:** 64-bit ARM Linux devices (Raspberry Pi Zero 2 W, Pi 3B+, Pi 4, Pi 5, and other `aarch64` Linux SBCs) via `retrono-bridge` (`.deb` / `.tar.gz` with systemd service) + USB or HAT DACs.
 - **Network Players:** Any `retrono-bridge` ORAT endpoint, **SlimProto** players (**Squeezelite**, **WiiM**, Squeezebox hardware), and optional feature-gated AirPlay 2 / Chromecast / UPnP-DLNA receivers.
 - **Network:** Local LAN (wired Ethernet recommended for 192 kHz+ PCM, DSD, or `< 1 ms` multi-room sync; 5 GHz Wi-Fi works for standard lossless playback).
-- **Not Currently Supported:** 32-bit OS/CPUs (`x86`, `armv7`), iOS/Android mobile apps, and pre-Metal / pre-Vulkan GPUs for the desktop GUI (headless `retrono-server` and `retrono-bridge` run without a GPU).
+- **Not Currently Supported:** 32-bit OS/CPUs (`x86`, `armv7`), iOS/Android mobile apps (Android local-to-remote streaming app planned in M8), and pre-Metal / pre-Vulkan GPUs for the desktop GUI (headless `retrono-server` and `retrono-bridge` run without a GPU).
 
 ---
 
@@ -172,6 +172,7 @@ Retrono is structured as a modular Cargo workspace with strict trait boundaries 
 | **M5: Graph Metadata, Classical & Focus** | Offline-first open enrichers, Credits, Composers/Compositions/Performances, sub-15 ms Focus, Bookmarks, Tags, Smart Playlists, Local Radio. | Done | [#5](https://github.com/chiay/retrono/issues/5) |
 | **M6: Multi-Room & Network Protocols** | ORAT, SlimProto server, headless `retrono-server` / `retrono-bridge` (`8.22 MB` RSS), `--remote` UI, Zone Grouping (`14 µs` skew) & Transfer, WebSocket JSON-RPC API, feature-gated AirPlay/Chromecast/UPnP. | Done | [#6](https://github.com/chiay/retrono/issues/6) |
 | **M7: Polish, Packaging & Release** | `v0.1.0-alpha`, atomic DB backup/restore (`VACUUM INTO`), Library Cleanup, `lofty` tag editor & MusicBrainz album identifier, remappable keyboard shortcuts, **About Retrono** (trademark notice & disclaimers), upgrade-safe Windows `.msi`/`.exe` + single-folder Portable `.zip`, macOS Universal `.dmg`, Linux `.deb`/`.AppImage`/Flatpak, release workflow. | Done | [#7](https://github.com/chiay/retrono/issues/7) |
+| **M8: Android Local-to-Remote Streaming App** | Standalone Android client (Kotlin/Compose + UniFFI Rust core) indexing local device storage only and streaming PCM/DSD over ORAT to a remote DAC (`retrono-bridge` / `retrono-server`); optional SMB/SFTP/UPnP remote folders post-MVP. | Planned | — |
 
 ---
 
