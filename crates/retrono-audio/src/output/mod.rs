@@ -123,6 +123,59 @@ pub fn alsa_open_candidates(
     out
 }
 
+/// Minimal metadata describing a macOS CoreAudio output device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoreAudioDeviceEntry {
+    pub device_id: u32,
+    pub name: String,
+    pub is_default: bool,
+}
+
+/// Parses a `coreaudio:<id>` or bare numeric CoreAudio device id string.
+pub fn parse_coreaudio_device_id(raw: Option<&str>) -> Option<u32> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+        return None;
+    }
+    let id_part = trimmed.strip_prefix("coreaudio:").unwrap_or(trimmed);
+    id_part.parse::<u32>().ok()
+}
+
+/// Converts enumerated CoreAudio output devices into `DeviceInfo` rows.
+pub fn build_coreaudio_device_list(entries: &[CoreAudioDeviceEntry]) -> Vec<DeviceInfo> {
+    let mut devices = Vec::with_capacity(entries.len().max(1));
+    for entry in entries {
+        let id = format!("coreaudio:{}", entry.device_id);
+        if devices.iter().any(|d: &DeviceInfo| d.id == id) {
+            continue;
+        }
+        let name = entry.name.trim();
+        devices.push(DeviceInfo {
+            id,
+            name: if name.is_empty() {
+                format!("CoreAudio Device {}", entry.device_id)
+            } else {
+                name.to_string()
+            },
+            is_default: entry.is_default,
+            backend: "CoreAudio".into(),
+            supports_exclusive: true,
+            supports_control_panel: false,
+        });
+    }
+    if devices.is_empty() {
+        devices.push(DeviceInfo {
+            id: "default".into(),
+            name: "System Default Output".into(),
+            is_default: true,
+            backend: "CoreAudio".into(),
+            supports_exclusive: true,
+            supports_control_panel: false,
+        });
+    }
+    devices
+}
+
 /// In-memory capture backend for bit-exact SHA-256 verification tests.
 #[derive(Clone)]
 pub struct LoopbackSink {
@@ -269,5 +322,45 @@ mod tests {
             alsa_open_candidates(None, OutputMode::Shared, &enumerated),
             vec!["default"]
         );
+    }
+
+    #[test]
+    fn parse_and_build_coreaudio_device_list() {
+        assert_eq!(parse_coreaudio_device_id(Some("coreaudio:42")), Some(42));
+        assert_eq!(parse_coreaudio_device_id(Some("42")), Some(42));
+        assert_eq!(parse_coreaudio_device_id(Some("default")), None);
+        assert_eq!(parse_coreaudio_device_id(Some("   ")), None);
+        assert_eq!(parse_coreaudio_device_id(Some("bad")), None);
+        assert_eq!(parse_coreaudio_device_id(None), None);
+
+        let entries = vec![
+            CoreAudioDeviceEntry {
+                device_id: 10,
+                name: "MacBook Pro Speakers".into(),
+                is_default: true,
+            },
+            CoreAudioDeviceEntry {
+                device_id: 24,
+                name: "USB DAC".into(),
+                is_default: false,
+            },
+            CoreAudioDeviceEntry {
+                device_id: 24,
+                name: "Duplicate USB DAC".into(),
+                is_default: false,
+            },
+        ];
+        let list = build_coreaudio_device_list(&entries);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].id, "coreaudio:10");
+        assert!(list[0].is_default);
+        assert_eq!(list[1].id, "coreaudio:24");
+        assert_eq!(list[1].name, "USB DAC");
+        assert!(!list[1].is_default);
+
+        let empty = build_coreaudio_device_list(&[]);
+        assert_eq!(empty.len(), 1);
+        assert_eq!(empty[0].id, "default");
+        assert!(empty[0].is_default);
     }
 }

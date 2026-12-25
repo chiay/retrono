@@ -46,6 +46,21 @@ cp "$ICONSET/icon_512x512.png" "$ICONSET/icon_256x256@2x.png"
 iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/retrono.icns"
 rm -rf "$ICONSET"
 
+if [ "$UNIVERSAL" = "universal" ]; then
+  lipo -info "$APP/Contents/MacOS/retrono"
+fi
+
+# Sign app bundle (ad-hoc by default so Apple Silicon arm64 Mach-O binaries launch cleanly).
+SIGN_IDENTITY="${MACOS_SIGN_IDENTITY:--}"
+if [ "$SIGN_IDENTITY" = "-" ]; then
+  echo "Ad-hoc signing $APP for Apple Silicon / macOS launch compatibility..."
+  codesign --force --deep --sign - "$APP"
+else
+  echo "Signing $APP with identity: $SIGN_IDENTITY"
+  codesign --force --deep --options runtime --timestamp --sign "$SIGN_IDENTITY" "$APP"
+fi
+codesign --verify --deep --strict --verbose=2 "$APP"
+
 DMG="dist/Retrono-${VERSION}-macos-${ARCH}.dmg"
 rm -f "$DMG"
 hdiutil create -volname "Retrono ${VERSION}" -srcfolder "$APP" -ov -format UDZO "$DMG"
