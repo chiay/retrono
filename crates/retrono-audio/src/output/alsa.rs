@@ -61,18 +61,20 @@ fn enumerate_hw_playback_devices() -> Vec<AlsaHwEntry> {
 fn try_open_pcm(device_id: &str, format: AudioFormat) -> CoreResult<PCM> {
     let pcm = PCM::new(device_id, Direction::Playback, false)
         .map_err(|e| CoreError::Backend(format!("ALSA open {device_id}: {e}")))?;
-    let hwp = HwParams::any(&pcm)
-        .map_err(|e| CoreError::Backend(format!("ALSA HwParams ({device_id}): {e}")))?;
-    hwp.set_channels(format.channels as u32)
-        .map_err(|e| CoreError::Backend(format!("ALSA channels ({device_id}): {e}")))?;
-    hwp.set_rate(format.sample_rate, ValueOr::Nearest)
-        .map_err(|e| CoreError::Backend(format!("ALSA rate ({device_id}): {e}")))?;
-    hwp.set_format(Format::s32())
-        .map_err(|e| CoreError::Backend(format!("ALSA format ({device_id}): {e}")))?;
-    hwp.set_access(Access::RWInterleaved)
-        .map_err(|e| CoreError::Backend(format!("ALSA access ({device_id}): {e}")))?;
-    pcm.hw_params(&hwp)
-        .map_err(|e| CoreError::Backend(format!("ALSA apply hw_params ({device_id}): {e}")))?;
+    {
+        let hwp = HwParams::any(&pcm)
+            .map_err(|e| CoreError::Backend(format!("ALSA HwParams ({device_id}): {e}")))?;
+        hwp.set_channels(format.channels as u32)
+            .map_err(|e| CoreError::Backend(format!("ALSA channels ({device_id}): {e}")))?;
+        hwp.set_rate(format.sample_rate, ValueOr::Nearest)
+            .map_err(|e| CoreError::Backend(format!("ALSA rate ({device_id}): {e}")))?;
+        hwp.set_format(Format::s32())
+            .map_err(|e| CoreError::Backend(format!("ALSA format ({device_id}): {e}")))?;
+        hwp.set_access(Access::RWInterleaved)
+            .map_err(|e| CoreError::Backend(format!("ALSA access ({device_id}): {e}")))?;
+        pcm.hw_params(&hwp)
+            .map_err(|e| CoreError::Backend(format!("ALSA apply hw_params ({device_id}): {e}")))?;
+    }
     Ok(pcm)
 }
 
