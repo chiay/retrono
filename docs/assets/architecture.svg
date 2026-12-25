@@ -1,0 +1,102 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 410" width="980" height="410" role="img" aria-label="Retrono Workspace Architecture">
+  <defs>
+    <linearGradient id="archBg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#101116"/>
+      <stop offset="100%" stop-color="#161822"/>
+    </linearGradient>
+    <linearGradient id="accentHeader" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#272145"/>
+      <stop offset="100%" stop-color="#1B1F30"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="0" y="0" width="980" height="410" rx="16" fill="url(#archBg)" stroke="#2A2E3F" stroke-width="1.5"/>
+
+  <!-- Title -->
+  <text x="32" y="38" fill="#F2F3F7" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" font-weight="700" letter-spacing="1.2">SYSTEM ARCHITECTURE</text>
+  <text x="228" y="38" fill="#8E94AA" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13">9 modular library crates · 3 binaries · zero-sign-in local-first core</text>
+
+  <!-- Layer 1: Apps -->
+  <text x="32" y="72" fill="#7D84A0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" letter-spacing="0.8">APPLICATIONS</text>
+
+  <rect x="32" y="82" width="446" height="58" rx="10" fill="url(#accentHeader)" stroke="#5B4FA8" stroke-width="1.3"/>
+  <text x="50" y="106" fill="#F2F3F7" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="700">apps/retrono  (retrono-ui)</text>
+  <text x="50" y="125" fill="#AEB4CC" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5">GPUI 120 FPS Desktop Client · gpui-kit · GPU Waveform &amp; EQ Canvas · Dark/Light</text>
+
+  <rect x="496" y="82" width="222" height="58" rx="10" fill="#1B1E2B" stroke="#34394E" stroke-width="1.2"/>
+  <text x="514" y="106" fill="#E3E6F2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700">apps/retrono-server</text>
+  <text x="514" y="125" fill="#8F96AE" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Headless Core Daemon (M6)</text>
+
+  <rect x="734" y="82" width="214" height="58" rx="10" fill="#1B1E2B" stroke="#34394E" stroke-width="1.2"/>
+  <text x="752" y="106" fill="#E3E6F2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700">apps/retrono-bridge</text>
+  <text x="752" y="125" fill="#8F96AE" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Lightweight Endpoint (M6)</text>
+
+  <!-- Vertical Connectors to Core Runtime -->
+  <line x1="255" y1="140" x2="255" y2="164" stroke="#7C6CF6" stroke-width="2"/>
+  <polygon points="249,158 255,168 261,158" fill="#7C6CF6"/>
+  <line x1="607" y1="140" x2="607" y2="164" stroke="#4F5670" stroke-width="1.5" stroke-dasharray="4 3"/>
+  <line x1="841" y1="140" x2="841" y2="274" stroke="#4F5670" stroke-width="1.5" stroke-dasharray="4 3"/>
+
+  <!-- Layer 2: Embedded/Headless Core -->
+  <rect x="32" y="168" width="760" height="54" rx="10" fill="#1A1F33" stroke="#3F5C99" stroke-width="1.3"/>
+  <text x="50" y="191" fill="#B8D4FF" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="700">retrono-server</text>
+  <text x="182" y="191" fill="#949CB5" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12">Unified Core Runtime · tokio async + flume command/event bridge · souvlaki OS media keys</text>
+  <text x="50" y="210" fill="#7A86A8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5">CoreCommand / CoreEvent  ·  Offline-First Orchestration  ·  Auto-Queue Local Radio  ·  Live Playback Telemetry</text>
+
+  <!-- Connectors Down to Subsystems -->
+  <line x1="112" y1="222" x2="112" y2="248" stroke="#5A6382" stroke-width="1.5"/>
+  <line x1="274" y1="222" x2="274" y2="248" stroke="#5A6382" stroke-width="1.5"/>
+  <line x1="436" y1="222" x2="436" y2="248" stroke="#5A6382" stroke-width="1.5"/>
+  <line x1="598" y1="222" x2="598" y2="248" stroke="#5A6382" stroke-width="1.5"/>
+  <line x1="744" y1="222" x2="744" y2="248" stroke="#5A6382" stroke-width="1.5"/>
+
+  <!-- Layer 3: Subsystem Crates -->
+  <text x="32" y="242" fill="#7D84A0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" letter-spacing="0.8">MODULAR SUBSYSTEMS</text>
+
+  <!-- retrono-audio -->
+  <rect x="32" y="252" width="150" height="74" rx="10" fill="#1E182B" stroke="#5A3980" stroke-width="1.2"/>
+  <text x="44" y="274" fill="#D5A8FF" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700">retrono-audio</text>
+  <text x="44" y="292" fill="#A2A8BF" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5">symphonia · DSF/DFF</text>
+  <text x="44" y="306" fill="#A2A8BF" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5">rtrb · WASAPI · ASIO</text>
+  <text x="44" y="320" fill="#A2A8BF" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5">CoreAudio · ALSA</text>
+
+  <!-- retrono-dsp -->
+  <rect x="192" y="252" width="150" height="74" rx="10" fill="#152030" stroke="#2B5282" stroke-width="1.2"/>
+  <text x="204" y="274" fill="#9BD0FF" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700">retrono-dsp</text>
+  <text x="204" y="292" fill="#A2A8BF" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5">64-bit f64 · arc-swap</text>
+  <text x="204" y="306" fill="#A2A8BF" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5">rubato · realfft · OPRA</text>
+  <text x="204" y="320" fill="#A2A8BF" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5">PEQ · Crossfeed · TPDF</text>
+
+  <!-- retrono-db -->
+  <rect x="352" y="252" width="150" height="74" rx="10" fill="#142620" stroke="#276349" stroke-width="1.2"/>
+  <text x="364" y="274" fill="#97F0C0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700">retrono-db</text>
+  <text x="364" y="292" fill="#A2A8BF" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5">SQLite WAL + FTS5</text>
+  <text x="364" y="306" fill="#A2A8BF" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5">sqlite-vec · Focus</text>
+  <text x="364" y="320" fill="#A2A8BF" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5">Graph &amp; Works Schema</text>
+
+  <!-- retrono-library -->
+  <rect x="512" y="252" width="146" height="74" rx="10" fill="#211E17" stroke="#5E4E25" stroke-width="1.2"/>
+  <text x="524" y="274" fill="#F5D78E" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700">retrono-library</text>
+  <text x="524" y="292" fill="#A2A8BF" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5">lofty · notify · Rayon</text>
+  <text x="524" y="306" fill="#A2A8BF" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5">ebur128 · 23D vectors</text>
+  <text x="524" y="320" fill="#A2A8BF" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5">Classical Work Parser</text>
+
+  <!-- retrono-metadata -->
+  <rect x="668" y="252" width="144" height="74" rx="10" fill="#1C1E2B" stroke="#454B6B" stroke-width="1.2"/>
+  <text x="680" y="274" fill="#C7CEEB" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700">retrono-metadata</text>
+  <text x="680" y="292" fill="#A2A8BF" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5">MusicBrainz · CAA</text>
+  <text x="680" y="306" fill="#A2A8BF" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5">Wikipedia · LRCLIB</text>
+  <text x="680" y="320" fill="#A2A8BF" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5">Chromaprint · Radio</text>
+
+  <!-- retrono-transport -->
+  <rect x="822" y="252" width="126" height="74" rx="10" fill="#181A24" stroke="#363B4F" stroke-width="1.2" stroke-dasharray="4 3"/>
+  <text x="833" y="274" fill="#AEB4CC" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700">retrono-transport</text>
+  <text x="833" y="292" fill="#8289A1" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5">ORAT (LAN Sync)</text>
+  <text x="833" y="306" fill="#8289A1" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5">SlimProto Server</text>
+  <text x="833" y="320" fill="#6F7690" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10">Planned · M6</text>
+
+  <!-- Layer 4: retrono-core Foundation -->
+  <rect x="32" y="346" width="916" height="44" rx="10" fill="#181B26" stroke="#393F57" stroke-width="1.3"/>
+  <text x="50" y="373" fill="#E3E6F2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700">retrono-core</text>
+  <text x="166" y="373" fill="#8F96AE" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5">Shared domain types · routes · events · trait seams (AudioDecoder · OutputBackend · DspStage · LibraryStore · MetadataProvider · NetworkTransport)</text>
+</svg>

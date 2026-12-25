@@ -1,0 +1,120 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 280" width="980" height="280" role="img" aria-label="Retrono Bit-Perfect Signal Path">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#111217"/>
+      <stop offset="100%" stop-color="#171923"/>
+    </linearGradient>
+    <linearGradient id="cardGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1F2230"/>
+      <stop offset="100%" stop-color="#181A24"/>
+    </linearGradient>
+    <linearGradient id="flowLine" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#B36BFF"/>
+      <stop offset="40%" stop-color="#4DA3FF"/>
+      <stop offset="72%" stop-color="#7C6CF6"/>
+      <stop offset="100%" stop-color="#B36BFF"/>
+    </linearGradient>
+    <filter id="glowPurple" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="4" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+
+  <rect x="0" y="0" width="980" height="280" rx="16" fill="url(#bg)" stroke="#2A2E3F" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <circle cx="38" cy="36" r="6" fill="#B36BFF" filter="url(#glowPurple)"/>
+  <text x="54" y="41" fill="#F2F3F7" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" font-weight="700" letter-spacing="1.2">SIGNAL PATH</text>
+  <text x="164" y="41" fill="#8E94AA" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13">Transparent bit-by-bit audio pipeline verification</text>
+
+  <!-- Processing Speed Badge -->
+  <rect x="756" y="21" width="194" height="28" rx="14" fill="#1D2030" stroke="#363B52" stroke-width="1"/>
+  <circle cx="774" cy="35" r="4" fill="#3DDC84"/>
+  <text x="786" y="39" fill="#C9CEE0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600">PROCESSING SPEED 100.0x</text>
+
+  <!-- Connector Line -->
+  <line x1="175" y1="126" x2="805" y2="126" stroke="url(#flowLine)" stroke-width="2.5" stroke-dasharray="6 4" opacity="0.75"/>
+
+  <!-- Stage 1: Source -->
+  <g transform="translate(30, 74)">
+    <rect width="208" height="106" rx="12" fill="url(#cardGrad)" stroke="#38304F" stroke-width="1.2"/>
+    <circle cx="22" cy="24" r="5" fill="#B36BFF"/>
+    <text x="35" y="28" fill="#B36BFF" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="700" letter-spacing="0.8">SOURCE</text>
+    <text x="18" y="54" fill="#F2F3F7" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" font-weight="600">Local Audio Stream</text>
+    <text x="18" y="74" fill="#9AA0B5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5">FLAC · ALAC · WAV · AIFF</text>
+    <text x="18" y="91" fill="#9AA0B5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5">DSF · DFF · DoP · MP3 · AAC</text>
+  </g>
+
+  <!-- Arrow 1 -->
+  <polygon points="246,120 258,126 246,132" fill="#7C6CF6"/>
+
+  <!-- Stage 2: DSP -->
+  <g transform="translate(268, 74)">
+    <rect width="208" height="106" rx="12" fill="url(#cardGrad)" stroke="#293D5C" stroke-width="1.2"/>
+    <circle cx="22" cy="24" r="5" fill="#4DA3FF"/>
+    <text x="35" y="28" fill="#4DA3FF" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="700" letter-spacing="0.8">RETRONO DSP (OPT)</text>
+    <text x="18" y="54" fill="#F2F3F7" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" font-weight="600">64-bit f64 Processing</text>
+    <text x="18" y="74" fill="#9AA0B5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5">PEQ · OPRA · Convolution</text>
+    <text x="18" y="91" fill="#9AA0B5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5">SRC · Headroom · Crossfeed</text>
+  </g>
+
+  <!-- Arrow 2 -->
+  <polygon points="484,120 496,126 484,132" fill="#4DA3FF"/>
+
+  <!-- Stage 3: Ring Buffer -->
+  <g transform="translate(506, 74)">
+    <rect width="208" height="106" rx="12" fill="url(#cardGrad)" stroke="#38304F" stroke-width="1.2"/>
+    <circle cx="22" cy="24" r="5" fill="#B36BFF"/>
+    <text x="35" y="28" fill="#B36BFF" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="700" letter-spacing="0.8">REAL-TIME ENGINE</text>
+    <text x="18" y="54" fill="#F2F3F7" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" font-weight="600">Lock-Free Ring Buffer</text>
+    <text x="18" y="74" fill="#9AA0B5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5">rtrb SPSC · Zero Callback</text>
+    <text x="18" y="91" fill="#9AA0B5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5">Locks · Gapless · TPDF</text>
+  </g>
+
+  <!-- Arrow 3 -->
+  <polygon points="722,120 734,126 722,132" fill="#B36BFF"/>
+
+  <!-- Stage 4: Output -->
+  <g transform="translate(744, 74)">
+    <rect width="206" height="106" rx="12" fill="url(#cardGrad)" stroke="#38304F" stroke-width="1.2"/>
+    <circle cx="22" cy="24" r="5" fill="#B36BFF"/>
+    <text x="35" y="28" fill="#B36BFF" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="700" letter-spacing="0.8">OS DIRECT OUTPUT</text>
+    <text x="18" y="54" fill="#F2F3F7" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" font-weight="600">Exclusive Hardware DAC</text>
+    <text x="18" y="74" fill="#9AA0B5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5">WASAPI · ASIO (PCM/DSD)</text>
+    <text x="18" y="91" fill="#9AA0B5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5">CoreAudio · ALSA / PipeWire</text>
+  </g>
+
+  <!-- Tier Legend Footer -->
+  <line x1="30" y1="204" x2="950" y2="204" stroke="#25293A" stroke-width="1"/>
+
+  <g transform="translate(30, 222)">
+    <rect width="218" height="36" rx="8" fill="#1C172B" stroke="#4D336B" stroke-width="1"/>
+    <circle cx="18" cy="18" r="5" fill="#B36BFF"/>
+    <text x="31" y="16" fill="#E3C8FF" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="700">LOSSLESS</text>
+    <text x="31" y="29" fill="#9A8BB2" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10">Bit-perfect PCM &amp; Native DSD</text>
+  </g>
+
+  <g transform="translate(264, 222)">
+    <rect width="218" height="36" rx="8" fill="#141E2C" stroke="#284B7A" stroke-width="1"/>
+    <circle cx="18" cy="18" r="5" fill="#4DA3FF"/>
+    <text x="31" y="16" fill="#B6DBFF" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="700">ENHANCED</text>
+    <text x="31" y="29" fill="#7D9CC2" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10">64-bit DSP, EQ, OPRA, Leveling</text>
+  </g>
+
+  <g transform="translate(498, 222)">
+    <rect width="218" height="36" rx="8" fill="#13251E" stroke="#245C42" stroke-width="1"/>
+    <circle cx="18" cy="18" r="5" fill="#3DDC84"/>
+    <text x="31" y="16" fill="#B5F5D0" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="700">HIGH QUALITY</text>
+    <text x="31" y="29" fill="#7FB597" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10">OS mixer / high-bitrate AAC, Ogg</text>
+  </g>
+
+  <g transform="translate(732, 222)">
+    <rect width="218" height="36" rx="8" fill="#272213" stroke="#6B551F" stroke-width="1"/>
+    <circle cx="18" cy="18" r="5" fill="#F6C343"/>
+    <text x="31" y="16" fill="#FFE6A3" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="700">LOW QUALITY</text>
+    <text x="31" y="29" fill="#B8A373" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10">Low-bitrate lossy / clipping alert</text>
+  </g>
+</svg>

@@ -1,85 +1,212 @@
-# Retrono
+<div align="center">
 
-An open-source, free, local-first audiophile music player and media library written in **Rust** and **GPUI** for **Windows**, **macOS**, and **Linux** — with zero sign-in, zero subscription, and zero telemetry.
+<img src="docs/assets/retrono-banner.png" alt="Retrono — Open-Source Audiophile Music Player & Library" width="100%" />
 
-## Highlights
+<br />
 
-- **Bit-Perfect Audio Playback** — Direct OS exclusive backends (`wasapi` Exclusive & Shared + pure-Rust COM `ASIO` on Windows, CoreAudio Hog/Integer on macOS, ALSA `hw:` / PipeWire on Linux), `symphonia` + pure-Rust DSF/DFF/DoP (+ optional `ffmpeg` fallback), lock-free ring buffers, and gapless playback.
-- **Transparent Signal Path** — Color-coded bit-by-bit pipeline view (`Lossless`, `Enhanced`, `High Quality`, `Low Quality`) with live processing speed and clipping indicators.
-- **Retrono DSP (64-bit `f64`)** — Per-zone Headroom Management, Sample Rate Conversion (`rubato`), Parametric EQ, **OPRA** headphone profiles, partitioned FFT Convolution (`realfft`), Speaker Setup, Crossfeed, and Procedural EQ.
-- **Entity-Graph Library & Classical Modeling** — Embedded SQLite (`rusqlite` + `WAL` + `FTS5` + `sqlite-vec`), hyperlinked contributor Credits, classical Works/Performances grouping, and **Focus** faceted filtering with Bookmarks & Smart Playlists.
-- **Offline Discovery (`Local Radio`)** — Hybrid metadata-graph scoring and `bliss-audio` acoustic similarity vectors stored in `sqlite-vec`, plus optional MusicBrainz, Cover Art Archive, Wikipedia/Wikidata, LRCLIB, Radio Browser, and AcoustID (`rusty-chromaprint`) enrichers.
-- **Multi-Room & Network Audio** — Dual-protocol transport via **ORAT** (*Open Retrono Audio Transport*) for `retrono-bridge`/remote UI and built-in **SlimProto (Squeezelite)** compatibility for existing audiophile streamers.
+<p>
+  <strong>An open-source, local-first audiophile music player and entity-graph media library built with Rust and GPUI.</strong><br />
+  Zero sign-in · Zero subscription · Zero telemetry · Runs natively on Windows, macOS, and Linux.
+</p>
 
-## Milestone Progress
+<p>
+  <a href="Cargo.toml"><img src="https://img.shields.io/badge/License-Apache--2.0-7C6CF6?style=for-the-badge" alt="License: Apache-2.0" /></a>
+  <a href="rust-toolchain.toml"><img src="https://img.shields.io/badge/Rust-1.101%2B-orange?style=for-the-badge&logo=rust&logoColor=white" alt="Rust 1.101+" /></a>
+  <img src="https://img.shields.io/badge/UI-GPUI%20%7C%20120%20FPS-B36BFF?style=for-the-badge" alt="GPUI 120 FPS" />
+  <img src="https://img.shields.io/badge/Platforms-Windows%20%7C%20macOS%20%7C%20Linux-4DA3FF?style=for-the-badge" alt="Windows, macOS, Linux" />
+  <img src="https://img.shields.io/badge/Audio-WASAPI%20%7C%20ASIO%20%7C%20CoreAudio%20%7C%20ALSA-3DDC84?style=for-the-badge" alt="Direct OS Audio Backends" />
+  <img src="https://img.shields.io/badge/Privacy-Offline--First%20%7C%20Zero%20Telemetry-1F2230?style=for-the-badge" alt="Offline-First & Zero Telemetry" />
+</p>
 
-- [x] **M0: Foundation & CI** — Cargo workspace (9 crates, 3 binaries), core trait seams, `gpui-kit` desktop shell with Dark/Light themes, and GitHub Actions CI matrix.
-- [x] **M1: Bit-Perfect Playback & Signal Path** ([#1](https://github.com/chiay/retrono/issues/1)) — `symphonia` + DSF/DFF/DoP decoders, lock-free pipeline, exclusive OS backends, Signal Path UI.
-- [x] **M2: Library Engine & Core Browsing UI** ([#2](https://github.com/chiay/retrono/issues/2)) — SQLite/FTS5/`sqlite-vec` schema, `lofty` + `notify` scanner, artwork cache, virtualized views, global search.
-- [x] **M3: Audio Analysis, Waveforms & Queue** ([#3](https://github.com/chiay/retrono/issues/3)) — `ebur128` + pure-Rust 23D acoustic vectors (`rustfft`), GPU waveform seekbar, Queue, Now Playing, Display Mode, profiles, OS media keys (`souvlaki`).
-- [x] **M4: Retrono DSP Suite, OPRA & Windows ASIO** ([#4](https://github.com/chiay/retrono/issues/4)) — 64-bit `f64` DSP stages (`arc-swap`), interactive GPU EQ plotter, OPRA catalog sync, partitioned FFT convolution (`realfft`), `rubato` SRC, TPDF dither, live processing speed, and pure-Rust COM Windows ASIO backend (`azo`, PCM + Native DSD/DoP).
-- [ ] **M5: Graph Metadata, Classical & Focus** ([#5](https://github.com/chiay/retrono/issues/5)) — Open metadata enrichers, Credits, Compositions/Performances, Focus filters, Smart Playlists, Local Radio.
-- [ ] **M6: Multi-Room & Network Protocols** ([#6](https://github.com/chiay/retrono/issues/6)) — ORAT, SlimProto server, `retrono-server` / `retrono-bridge`, Zone Grouping & Transfer, WebSocket JSON-RPC API.
-- [ ] **M7: Polish, Packaging & Release** ([#7](https://github.com/chiay/retrono/issues/7)) — Backups/restore, tag editor, keybindings, Windows/macOS/Linux installers, QA pass.
+<p>
+  <a href="#why-retrono">Why Retrono?</a> ·
+  <a href="#signal-path">Signal Path</a> ·
+  <a href="#features">Features</a> ·
+  <a href="#architecture">Architecture</a> ·
+  <a href="#roadmap">Roadmap</a> ·
+  <a href="#quick-start">Quick Start</a> ·
+  <a href="#documentation">Documentation</a>
+</p>
 
-## Workspace Layout
+</div>
 
-```text
-retrono/
-├── crates/
-│   ├── retrono-core/        # Domain types, routes, events, and subsystem traits
-│   ├── retrono-db/          # SQLite (WAL + FTS5 + sqlite-vec) storage layer
-│   ├── retrono-audio/       # Decoders, real-time pipeline, OS output backends
-│   ├── retrono-dsp/         # 64-bit f64 DSP stages and chain
-│   ├── retrono-library/     # Scanner, watcher, analysis, classical parser
-│   ├── retrono-metadata/    # Optional open metadata enrichers
-│   ├── retrono-transport/   # ORAT and SlimProto network audio protocols
-│   ├── retrono-server/      # Embedded/headless core runtime (tokio + flume bridge)
-│   └── retrono-ui/          # GPUI desktop client (gpui-kit + custom canvas views)
-├── apps/
-│   ├── retrono/             # Unified desktop app
-│   ├── retrono-server/      # Headless core daemon
-│   └── retrono-bridge/      # Lightweight network endpoint daemon
-└── docs/
-    ├── SPEC.md              # Product & UX specification
-    ├── ARCHITECTURE.md      # Technical architecture & subsystem decisions
-    └── ROADMAP.md           # Phased milestones & exit criteria
-```
+---
 
-## Documentation
+## Why Retrono?
 
-- [Product & UX Specification](docs/SPEC.md)
-- [Technical Architecture](docs/ARCHITECTURE.md)
-- [Phased Roadmap](docs/ROADMAP.md)
-- [Build & Optional Tools Guide](docs/TOOLS.md)
-- [Development Tools (Install & Uninstall Guide)](docs/DEV_TOOLS.md)
+Most audiophile music players force you to choose between **reference-grade playback & rich library intelligence** (locked behind expensive subscriptions, cloud accounts, and closed ecosystems) or **simple folder players** that lack transparent signal paths, serious DSP, and classical-aware metadata modeling.
 
-## Building & Running
+**Retrono** bridges that gap as a free, open-source, native Rust desktop application:
+
+- **No accounts, no cloud lock-in, no tracking** — launch immediately into your local library.
+- **Bit-perfect hardware output** — direct exclusive OS backends (including first-class pure-Rust COM Windows **ASIO** with Native DSD/DoP).
+- **Studio-grade 64-bit `f64` DSP** — optional per-zone processing with OPRA headphone EQ, convolution, sample rate conversion, and live clipping/speed telemetry.
+- **Instant, scalable entity-graph library** — embedded SQLite (`WAL` + `FTS5` + `sqlite-vec`) with hyperlinked credits, classical works & performances, and sub-15 ms faceted **Focus** filtering.
+- **GPU-accelerated 120 FPS UI** — built on **GPUI** (`gpui-kit`) with custom `canvas` waveform seekbars and interactive logarithmic EQ curve editing.
+
+---
+
+## Signal Path
+
+Every sample travelling from disk to DAC is tracked in real time. Open the **Signal Path** popover from the playbar to verify bit-exact delivery, active DSP stages, sample-rate conversions, **Processing Speed (`XX.Xx`)**, and clipping indicators.
+
+<p align="center">
+  <img src="docs/assets/signal-path.svg" alt="Retrono Bit-Perfect Signal Path Diagram" width="100%" />
+</p>
+
+| Tier | Color | Meaning |
+| :--- | :--- | :--- |
+| **Lossless** | `#B36BFF` Purple | Bit-perfect PCM or Native DSD / DoP v1.1 straight to exclusive hardware output. |
+| **Enhanced** | `#4DA3FF` Blue | Active 64-bit `f64` DSP (Headroom, PEQ, OPRA, Convolution, Crossfeed, Volume Leveling, SRC). |
+| **High Quality** | `#3DDC84` Green | OS shared mixer resampling or high-bitrate lossy streams (AAC / Ogg Vorbis / Opus). |
+| **Low Quality** | `#F6C343` Amber | Low-bitrate lossy playback or output clipping / attenuation warning. |
+
+---
+
+## Features
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+
+### Bit-Perfect Audio Engine
+- **Direct OS Exclusive Backends** — Windows **WASAPI** (Exclusive & Shared) + pure-Rust COM **ASIO** (`azo`, zero Steinberg SDK dependency), macOS **CoreAudio** (Hog / Integer Mode), and Linux **ALSA** (`hw:`) / **PipeWire**.
+- **Comprehensive Decoding** — `symphonia` (FLAC, ALAC, WAV, AIFF, MP3, AAC, Ogg, Opus) + pure-Rust **DSF / DFF / DoP v1.1** parser (+ optional feature-gated `ffmpeg` fallback).
+- **Native ASIO DSD & DoP** — Full PCM sample types (`I16`–`F64`), automatic sample-rate switching, Resync Delay (`0–5000 ms`), `kAsioResetRequest` recovery, and **Open ASIO Control Panel** integration.
+- **Lock-Free Real-Time Pipeline** — `rtrb` SPSC ring buffer with zero callback locks/allocations and dual-decoder gapless playback.
+
+  </td>
+  <td width="50%" valign="top">
+
+### 64-Bit Retrono DSP Suite & OPRA
+- **Atomic-Swap Pipeline** — `arc-swap` live reconfiguration with smooth coefficient ramping and TPDF dither / noise shaping.
+- **All 8 DSP Stages** — Headroom Management (+ live clip LED), Sample Rate Conversion (`rubato` FFT SRC + DSD↔PCM / SDM), Parametric EQ, **OPRA Headphone EQ**, Partitioned FFT Convolution (`realfft`, `.wav` / REW `.cfg` / `.zip`, true-stereo 4-ch), Speaker Setup, Crossfeed (BS2B / Chu Moy / Jan Meier / Custom), and Procedural EQ.
+- **Interactive GPU EQ Canvas** — Real-time `20 Hz – 20 kHz` logarithmic magnitude curve with draggable filter nodes and click-free parameter updates.
+- **OPRA Catalog Sync** — Searchable headphone profile database (`opra-project/OPRA` JSONL) with built-in starter profiles and one-click apply.
+
+  </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+
+### Entity-Graph Library, Classical & Focus
+- **Fast Embedded Storage** — `rusqlite` (bundled) + `WAL` + `FTS5` + `sqlite-vec` with covering indexes and serialized batched writes.
+- **Parallel Indexing & Live Watch** — `lofty` + Rayon scanner and `notify` filesystem watcher with multi-disc handling, album version grouping (`is_primary`), and tiered thumbnail caching.
+- **Classical Works & Credits** — Multi-strategy Work/Movement parser, **Composers** & **Compositions (Works / Performances)** views, and hyperlinked **Credits** across albums, tracks, and artists.
+- **Sub-15 ms Focus & Organization** — Faceted **Focus** filter bar (Include/Exclude toggles, AND/OR logic, codec/sample-rate/year/DR/label/composer facets), **Bookmarks**, **Tags**, and rule-based **Smart Playlists**.
+
+  </td>
+  <td width="50%" valign="top">
+
+### Analysis, Waveforms & Discovery
+- **Audio Analysis** — `ebur128` loudness (LUFS, True Peak, Dynamic Range `DR`, silence trimming), 2048-bin waveform envelopes, and pure-Rust 23D acoustic vectors (`rustfft`) stored in `sqlite-vec`.
+- **Listening Ergonomics** — GPU `canvas` **Waveform Seekbar**, full **Queue** (reorder, history, shuffle, repeat, crossfade, volume leveling), **Now Playing** stage, 10-foot **Display Mode**, **Profiles**, sleep timer, and OS media keys (`souvlaki` SMTC / MediaPlayer / MPRIS2).
+- **Offline-First Enrichers** — Optional, SQLite-cached providers: **MusicBrainz**, **Cover Art Archive**, **Wikipedia/Wikidata**, **LRCLIB** (time-synced lyrics), **Radio Browser** (+ curated offline starter stations), **AcoustID** (`rusty-chromaprint`), and optional Discogs/Last.fm keys.
+- **Hybrid Local Radio & Daily Mixes** — Combines `sqlite-vec` acoustic similarity with library graph affinity — works 100% offline.
+
+  </td>
+  </tr>
+</table>
+
+> **Coming Next (M6):** Dual-protocol multi-room streaming with **ORAT** (*Open Retrono Audio Transport* for `retrono-server` / `retrono-bridge` & `--remote` UI) and built-in **SlimProto (Squeezelite server)** compatibility for WiiM, RoPieee, piCorePlayer, and Volumio streamers.
+
+---
+
+## Architecture
+
+Retrono is structured as a modular Cargo workspace with strict trait boundaries defined in `retrono-core` — keeping audio playback, DSP, storage, metadata enrichment, transport, and GPUI rendering cleanly decoupled for maintainability and performance.
+
+<p align="center">
+  <img src="docs/assets/architecture.svg" alt="Retrono Workspace Architecture Diagram" width="100%" />
+</p>
+
+| Crate / Binary | Role |
+| :--- | :--- |
+| `retrono-core` | Shared domain types, routes, `CoreCommand`/`CoreEvent`, and trait seams (`AudioDecoder`, `OutputBackend`, `DspStage`, `LibraryStore`, `MetadataProvider`, `NetworkTransport`). |
+| `retrono-db` | Embedded SQLite (`WAL` + `FTS5` + `sqlite-vec`) schema, entity-graph/classical tables, Focus query engine, Smart Playlists, and hybrid Local Radio scoring. |
+| `retrono-audio` | `symphonia` + pure-Rust DSF/DFF/DoP decoders, lock-free `rtrb` pipeline, gapless transitions, and OS exclusive backends (WASAPI, ASIO, CoreAudio, ALSA/PipeWire). |
+| `retrono-dsp` | Atomic-swap (`arc-swap`) 64-bit `f64` DSP suite: Headroom, `rubato` SRC, PEQ, OPRA, `realfft` Convolution, Speaker Setup, Crossfeed, Procedural EQ, TPDF dither. |
+| `retrono-library` | Parallel `lofty` scanner, `notify` live watcher, artwork cache, `ebur128` + 23D acoustic analyzer, and classical Work/Movement parser. |
+| `retrono-metadata` | Optional, offline-cached enrichers: MusicBrainz, Cover Art Archive, Wikipedia, LRCLIB, Radio Browser, `rusty-chromaprint` AcoustID, Discogs/Last.fm. |
+| `retrono-transport` | Network audio protocols: **ORAT** and **SlimProto** server *(planned in M6)*. |
+| `retrono-server` | Embedded/headless core runtime bridging async `tokio` services and the UI over `flume`, plus `souvlaki` OS media controls. |
+| `retrono-ui` | GPUI desktop client (`gpui-kit`) with virtualized views, custom GPU `canvas` waveform & EQ editors, Signal Path popover, and Dark/Light themes. |
+| `apps/retrono` | Unified desktop application (zero sign-in, local-first mode). |
+| `apps/retrono-server` | Standalone headless core daemon (`retrono-server-app`, M6). |
+| `apps/retrono-bridge` | Lightweight network endpoint daemon (`retrono-bridge`, M6). |
+
+---
+
+## Roadmap
+
+| Milestone | Scope | Status | Issue |
+| :--- | :--- | :---: | :---: |
+| **M0: Foundation & CI** | Workspace (9 crates, 3 binaries), core trait seams, `gpui-kit` shell, Dark/Light themes, CI matrix. | Done | — |
+| **M1: Bit-Perfect Playback & Signal Path** | `symphonia` + DSF/DFF/DoP decoders, lock-free `rtrb` pipeline, OS exclusive backends, 4-tier Signal Path UI. | Done | [#1](https://github.com/chiay/retrono/issues/1) |
+| **M2: Library Engine & Core Browsing UI** | SQLite/FTS5/`sqlite-vec`, parallel `lofty` + `notify` scanner, artwork cache, virtualized views, instant search. | Done | [#2](https://github.com/chiay/retrono/issues/2) |
+| **M3: Audio Analysis, Waveforms & Queue** | `ebur128` + 23D acoustic vectors, GPU waveform seekbar, Queue, Now Playing, Display Mode, Profiles, `souvlaki`. | Done | [#3](https://github.com/chiay/retrono/issues/3) |
+| **M4: Retrono DSP Suite, OPRA & Windows ASIO** | 64-bit `f64` DSP (8 stages), GPU EQ canvas, OPRA sync, `realfft` convolution, `rubato` SRC, pure-Rust COM ASIO (PCM + Native DSD/DoP). | Done | [#4](https://github.com/chiay/retrono/issues/4) |
+| **M5: Graph Metadata, Classical & Focus** | Offline-first open enrichers, Credits, Composers/Compositions/Performances, sub-15 ms Focus, Bookmarks, Tags, Smart Playlists, Local Radio. | Done | [#5](https://github.com/chiay/retrono/issues/5) |
+| **M6: Multi-Room & Network Protocols** | ORAT, SlimProto server, headless `retrono-server` / `retrono-bridge`, Zone Grouping & Transfer, WebSocket JSON-RPC API. | Planned | [#6](https://github.com/chiay/retrono/issues/6) |
+| **M7: Polish, Packaging & Release** | Atomic DB backup/restore, tag editor, keybindings, Windows/macOS/Linux installers, accessibility & QA audit. | Planned | [#7](https://github.com/chiay/retrono/issues/7) |
+
+---
+
+## Quick Start
 
 ### Prerequisites
-- Rust `1.100+` (`rust-toolchain.toml` pins `1.101.0`, required by `gpui-macros v0.3.0`).
-- For milestone-specific, optional-feature, and packaging tools (with install & uninstall guides), see [docs/DEV_TOOLS.md](docs/DEV_TOOLS.md).
-- **Linux system packages** (Debian/Ubuntu):
+
+- **Rust `1.101+`** — [`rust-toolchain.toml`](rust-toolchain.toml) pins `1.101.0` (required by `gpui-macros v0.3.0`).
+- **Windows** — Works out of the box with WASAPI Exclusive/Shared. Any installed ASIO driver (physical DAC or virtual such as FlexASIO) is automatically enumerated in the Audio Output Zone picker.
+- **macOS** — Xcode Command Line Tools (`xcode-select --install`).
+- **Linux (Debian/Ubuntu)**:
   ```bash
   sudo apt-get install -y \
     libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev \
     libxcb1-dev libwayland-dev libfontconfig1-dev libvulkan-dev pkg-config
   ```
 
-### Commands
+For milestone-specific, optional-feature, and packaging dependencies (with install & uninstall guides), see [docs/DEV_TOOLS.md](docs/DEV_TOOLS.md).
+
+### Build & Run
+
 ```bash
-# Run desktop app (zero sign-in, unified local mode)
+# Clone the repository
+git clone https://github.com/chiay/retrono.git
+cd retrono
+
+# Launch the desktop application (zero sign-in, unified local mode)
 cargo run -p retrono
 
-# Run headless server / bridge stubs
+# Build & run the headless server / bridge stubs (M6)
 cargo run -p retrono-server-app
 cargo run -p retrono-bridge
 
-# Test & build the full workspace
+# Run the full workspace test suite
 cargo test --workspace
+
+# Build the entire workspace
 cargo build --workspace
 ```
 
-## License
+---
 
-Licensed under the [Apache-2.0](Cargo.toml) license.
+## Documentation
+
+| Document | Description |
+| :--- | :--- |
+| [docs/SPEC.md](docs/SPEC.md) | Product & UX specification, visual design tokens, and interaction flows. |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Deep technical architecture, subsystem trade-offs, and threading model. |
+| [docs/ROADMAP.md](docs/ROADMAP.md) | Phased milestone deliverables and objective verification gates. |
+| [docs/TOOLS.md](docs/TOOLS.md) | Optional build features and third-party audio tools reference. |
+| [docs/DEV_TOOLS.md](docs/DEV_TOOLS.md) | Platform toolchains and packaging dependencies (install & uninstall guide). |
+
+---
+
+## License & Principles
+
+<img src="docs/assets/retrono-logo.png" alt="Retrono Icon" width="64" align="right" />
+
+- **License:** [Apache-2.0](Cargo.toml) — permissive dependency policy (Apache-2.0 / MIT / BSD / ISC only; no GPL/AGPL crates).
+- **Privacy:** Local-first by design. Optional metadata enrichers are user-toggleable, cached locally in SQLite, and offline mode runs cleanly with zero errors.
+- **Open Standards:** Built on transparent, community-driven formats and specifications (FLAC, DSD/DoP, OPRA, MusicBrainz, LRCLIB, Radio Browser, Chromaprint, SlimProto).
