@@ -1935,7 +1935,7 @@ async fn fetch_mb_album_candidates(
         .collect();
     let url = format!("https://musicbrainz.org/ws/2/release/?query={encoded}&fmt=json&limit=5");
     let Ok(client) = reqwest::Client::builder()
-        .user_agent("retrono/0.1.0-alpha (https://github.com/chiay/retrono)")
+        .user_agent(concat!("retrono/", env!("CARGO_PKG_VERSION"), " (https://github.com/chiay/retrono)"))
         .timeout(Duration::from_secs(10))
         .build()
     else {

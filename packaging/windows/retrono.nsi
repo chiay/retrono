@@ -1,5 +1,5 @@
 !define APP_NAME "Retrono"
-!define APP_VERSION "0.1.0-alpha"
+!define APP_VERSION "0.1.1-alpha"
 !define APP_EXE "retrono.exe"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Retrono"
 

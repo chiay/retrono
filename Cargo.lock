@@ -6077,7 +6077,7 @@ dependencies = [
 
 [[package]]
 name = "retrono"
-version = "0.1.0-alpha"
+version = "0.1.1-alpha"
 dependencies = [
  "retrono-server",
  "retrono-ui",
@@ -6085,7 +6085,7 @@ dependencies = [
 
 [[package]]
 name = "retrono-audio"
-version = "0.1.0-alpha"
+version = "0.1.1-alpha"
 dependencies = [
  "alsa",
  "arc-swap",
@@ -6102,7 +6102,7 @@ dependencies = [
 
 [[package]]
 name = "retrono-bridge"
-version = "0.1.0-alpha"
+version = "0.1.1-alpha"
 dependencies = [
  "retrono-audio",
  "retrono-core",
@@ -6112,7 +6112,7 @@ dependencies = [
 
 [[package]]
 name = "retrono-core"
-version = "0.1.0-alpha"
+version = "0.1.1-alpha"
 dependencies = [
  "serde",
  "thiserror 2.0.24",
@@ -6120,7 +6120,7 @@ dependencies = [
 
 [[package]]
 name = "retrono-db"
-version = "0.1.0-alpha"
+version = "0.1.1-alpha"
 dependencies = [
  "flume",
  "retrono-core",
@@ -6131,7 +6131,7 @@ dependencies = [
 
 [[package]]
 name = "retrono-dsp"
-version = "0.1.0-alpha"
+version = "0.1.1-alpha"
 dependencies = [
  "arc-swap",
  "audioadapter-buffers",
@@ -6145,7 +6145,7 @@ dependencies = [
 
 [[package]]
 name = "retrono-library"
-version = "0.1.0-alpha"
+version = "0.1.1-alpha"
 dependencies = [
  "ebur128",
  "flume",
@@ -6163,7 +6163,7 @@ dependencies = [
 
 [[package]]
 name = "retrono-metadata"
-version = "0.1.0-alpha"
+version = "0.1.1-alpha"
 dependencies = [
  "reqwest",
  "retrono-core",
@@ -6177,7 +6177,7 @@ dependencies = [
 
 [[package]]
 name = "retrono-server"
-version = "0.1.0-alpha"
+version = "0.1.1-alpha"
 dependencies = [
  "arc-swap",
  "dirs 6.0.0",
@@ -6198,7 +6198,7 @@ dependencies = [
 
 [[package]]
 name = "retrono-server-app"
-version = "0.1.0-alpha"
+version = "0.1.1-alpha"
 dependencies = [
  "retrono-server",
  "tokio",
@@ -6206,7 +6206,7 @@ dependencies = [
 
 [[package]]
 name = "retrono-transport"
-version = "0.1.0-alpha"
+version = "0.1.1-alpha"
 dependencies = [
  "audioadapter-buffers",
  "flume",
@@ -6224,7 +6224,7 @@ dependencies = [
 
 [[package]]
 name = "retrono-ui"
-version = "0.1.0-alpha"
+version = "0.1.1-alpha"
 dependencies = [
  "flume",
  "gpui-kit",
