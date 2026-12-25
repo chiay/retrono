@@ -77,7 +77,15 @@ impl SymphoniaDecoder {
 
         let decoder = symphonia::default::get_codecs()
             .make_audio_decoder(&audio_params, &AudioDecoderOptions::default())
-            .map_err(|e| CoreError::Unsupported(format!("decoder init failed: {e}")))?;
+            .map_err(|e| {
+                #[cfg(not(feature = "aac"))]
+                if audio_params.codec == well_known::CODEC_ID_AAC {
+                    return CoreError::Unsupported(
+                        "AAC decoding is disabled in royalty-free default builds; rebuild with --features aac".into(),
+                    );
+                }
+                CoreError::Unsupported(format!("decoder init failed: {e}"))
+            })?;
 
         Ok(Self {
             reader,

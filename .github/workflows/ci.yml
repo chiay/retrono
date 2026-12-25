@@ -33,11 +33,16 @@ jobs:
       - name: Trademark scan
         shell: bash
         run: |
-          if grep -rnEi 'roon|raat|sooloos|valence|broo|\bmuse\b' crates apps docs README.md Cargo.toml; then
+          if grep -rnEi 'roon|raat|sooloos|valence|broo|\bmuse\b' crates apps docs packaging README.md Cargo.toml LICENSE NOTICE THIRD_PARTY_LICENSES.md deny.toml; then
             echo "Trademark reference detected!"
             exit 1
           fi
           echo "Trademark scan passed (0 hits)."
+
+      - name: Check third-party licenses (cargo-deny)
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check licenses
 
   test-and-build:
     strategy:

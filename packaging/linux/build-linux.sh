@@ -15,7 +15,8 @@ mkdir -p "$DEB_DIR/DEBIAN" \
   "$DEB_DIR/usr/bin" \
   "$DEB_DIR/usr/share/applications" \
   "$DEB_DIR/usr/share/icons/hicolor/512x512/apps" \
-  "$DEB_DIR/usr/share/metainfo"
+  "$DEB_DIR/usr/share/metainfo" \
+  "$DEB_DIR/usr/share/doc/retrono"
 
 cat > "$DEB_DIR/DEBIAN/control" <<EOF
 Package: retrono
@@ -34,6 +35,7 @@ install -m755 target/release/retrono-bridge "$DEB_DIR/usr/bin/retrono-bridge"
 install -m644 packaging/linux/retrono.desktop "$DEB_DIR/usr/share/applications/retrono.desktop"
 install -m644 packaging/assets/retrono.png "$DEB_DIR/usr/share/icons/hicolor/512x512/apps/retrono.png"
 install -m644 packaging/linux/org.retrono.Retrono.metainfo.xml "$DEB_DIR/usr/share/metainfo/org.retrono.Retrono.metainfo.xml"
+install -m644 LICENSE NOTICE THIRD_PARTY_LICENSES.md "$DEB_DIR/usr/share/doc/retrono/"
 
 dpkg-deb --build "$DEB_DIR" "dist/retrono_${VERSION}_amd64.deb"
 rm -rf "$DEB_DIR"
@@ -42,10 +44,11 @@ echo "Created DEB: dist/retrono_${VERSION}_amd64.deb"
 # 2. Build .AppImage
 APPDIR="dist/Retrono.AppDir"
 rm -rf "$APPDIR"
-mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/share/applications" "$APPDIR/usr/share/icons/hicolor/512x512/apps"
+mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/share/applications" "$APPDIR/usr/share/icons/hicolor/512x512/apps" "$APPDIR/usr/share/doc/retrono"
 install -m755 target/release/retrono "$APPDIR/usr/bin/retrono"
 install -m755 target/release/retrono-server "$APPDIR/usr/bin/retrono-server"
 install -m755 target/release/retrono-bridge "$APPDIR/usr/bin/retrono-bridge"
+install -m644 LICENSE NOTICE THIRD_PARTY_LICENSES.md "$APPDIR/usr/share/doc/retrono/"
 install -m644 packaging/linux/retrono.desktop "$APPDIR/retrono.desktop"
 install -m644 packaging/assets/retrono.png "$APPDIR/retrono.png"
 ln -sf retrono.png "$APPDIR/.DirIcon"

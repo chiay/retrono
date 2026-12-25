@@ -586,7 +586,15 @@ pub fn render_settings(
                                 .child(format!("Retrono v{}", env!("CARGO_PKG_VERSION"))),
                         )
                         .child("License: Apache-2.0")
-                        .child("https://github.com/chiay/retrono")
+                        .child(
+                            div()
+                                .id("about-repo-link")
+                                .text_color(palette.accent_primary)
+                                .cursor_pointer()
+                                .hover(|s| s.underline())
+                                .on_click(|_, _, cx| cx.open_url("https://github.com/chiay/retrono"))
+                                .child("https://github.com/chiay/retrono"),
+                        )
                         .child(if server_status.is_portable {
                             "Distribution: Portable (Single Folder)"
                         } else {
@@ -610,7 +618,7 @@ pub fn render_settings(
                              macOS, CoreAudio, Linux, ALSA, PipeWire, FLAC, DSD, Squeezelite, AirPlay, Chromecast, \
                              UPnP/DLNA, MusicBrainz, Wikipedia, OPRA, and AcoustID) are trademarks of their respective \
                              owners and are referenced solely to describe technical interoperability, with no affiliation \
-                             or endorsement implied.",
+                             or endorsement implied. ASIO is a trademark of Steinberg Media Technologies GmbH.",
                         ),
                 )
                 .child(
@@ -644,8 +652,11 @@ pub fn render_settings(
                         )
                         .child(
                             "Retrono is free, local-first, and requires zero sign-in, zero subscription, and zero telemetry. \
-                             All optional metadata enrichers are user-toggleable and cached locally. Built exclusively with \
-                             permissive open-source libraries (Apache-2.0, MIT, BSD, ISC).",
+                             All optional metadata enrichers are user-toggleable and cached locally. Built with permissive \
+                             open-source libraries (Apache-2.0, MIT, BSD, ISC, Zlib, CDLA-Permissive-2.0) and weak \
+                             file-level copyleft MPL-2.0 components (including symphonia), with zero GPL/AGPL dependencies. \
+                             Optional OPRA headphone EQ presets and Wikipedia biographies are licensed under CC BY-SA 4.0 \
+                             (see LICENSE, NOTICE, and THIRD_PARTY_LICENSES.md).",
                         ),
                 ),
         ))

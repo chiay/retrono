@@ -46,7 +46,11 @@ impl Enricher {
 
     pub fn with_db(db: SqliteStore, settings: MetadataSettings) -> Self {
         let client = reqwest::Client::builder()
-            .user_agent("retrono/0.1 (open-source audiophile player)")
+            .user_agent(concat!(
+                "retrono/",
+                env!("CARGO_PKG_VERSION"),
+                " (+https://github.com/chiay/retrono)"
+            ))
             .timeout(Duration::from_secs(10))
             .build()
             .unwrap_or_default();

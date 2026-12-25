@@ -211,9 +211,11 @@ pub fn render_now_playing(
             }
         }
         NowPlayingTab::Bio => {
-            let bio_text = enrichment
-                .and_then(|e| e.artist_bio.as_deref())
+            let bio_opt = enrichment.and_then(|e| e.artist_bio.as_deref());
+            let has_bio = bio_opt.is_some();
+            let bio_text = bio_opt
                 .unwrap_or("No cached biography yet. Enable Wikipedia in Settings to fetch artist bios.");
+            let wiki_url = super::wikipedia_article_url(track.artist.as_deref().unwrap_or(""));
             div()
                 .flex()
                 .flex_col()
@@ -238,6 +240,38 @@ pub fn render_now_playing(
                         .text_color(palette.text_secondary)
                         .child(bio_text.to_string()),
                 )
+                .when(has_bio, |el| {
+                    el.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1()
+                            .pt_1()
+                            .text_xs()
+                            .text_color(palette.text_secondary)
+                            .child("Source:")
+                            .child(
+                                div()
+                                    .id("np-wiki-link")
+                                    .text_color(palette.accent_primary)
+                                    .cursor_pointer()
+                                    .hover(|s| s.underline())
+                                    .on_click(move |_, _, cx| cx.open_url(&wiki_url))
+                                    .child("Wikipedia"),
+                            )
+                            .child("· Licensed under")
+                            .child(
+                                div()
+                                    .id("np-wiki-license-link")
+                                    .text_color(palette.accent_primary)
+                                    .cursor_pointer()
+                                    .hover(|s| s.underline())
+                                    .on_click(|_, _, cx| cx.open_url(super::CC_BY_SA_4_URL))
+                                    .child("CC BY-SA 4.0"),
+                            ),
+                    )
+                })
                 .into_any_element()
         }
         NowPlayingTab::Credits => {

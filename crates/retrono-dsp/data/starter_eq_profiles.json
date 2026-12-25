@@ -1,0 +1,138 @@
+{
+  "license": "Apache-2.0 / CC0-1.0",
+  "provenance": "Retrono generic offline starter headphone EQ targets. Click Sync Catalog in Retrono to download community profiles from OPRA (https://github.com/opra-project/OPRA, CC BY-SA 4.0).",
+  "profiles": [
+    {
+      "id": "sennheiser:hd600::starter",
+      "vendor": "Sennheiser",
+      "product": "HD 600",
+      "author": "Retrono Starter",
+      "details": "Generic offline starter curve — sync OPRA for community presets",
+      "gain_db": -5.5,
+      "bands": [
+        { "enabled": true, "filter_type": "LowShelf", "freq_hz": 105.0, "gain_db": 5.5, "q": 0.71, "channel": "Both" },
+        { "enabled": true, "filter_type": "Bell", "freq_hz": 3200.0, "gain_db": -2.5, "q": 2.2, "channel": "Both" },
+        { "enabled": true, "filter_type": "HighShelf", "freq_hz": 10000.0, "gain_db": 1.5, "q": 0.71, "channel": "Both" }
+      ]
+    },
+    {
+      "id": "sennheiser:hd650::starter",
+      "vendor": "Sennheiser",
+      "product": "HD 650",
+      "author": "Retrono Starter",
+      "details": "Generic offline starter curve — sync OPRA for community presets",
+      "gain_db": -6.0,
+      "bands": [
+        { "enabled": true, "filter_type": "LowShelf", "freq_hz": 105.0, "gain_db": 5.5, "q": 0.71, "channel": "Both" },
+        { "enabled": true, "filter_type": "Bell", "freq_hz": 180.0, "gain_db": -2.0, "q": 0.7, "channel": "Both" },
+        { "enabled": true, "filter_type": "Bell", "freq_hz": 3000.0, "gain_db": -1.8, "q": 2.5, "channel": "Both" },
+        { "enabled": true, "filter_type": "HighShelf", "freq_hz": 10000.0, "gain_db": 3.0, "q": 0.71, "channel": "Both" }
+      ]
+    },
+    {
+      "id": "sennheiser:hd800s::starter",
+      "vendor": "Sennheiser",
+      "product": "HD 800 S",
+      "author": "Retrono Starter",
+      "details": "Generic offline starter curve — sync OPRA for community presets",
+      "gain_db": -5.8,
+      "bands": [
+        { "enabled": true, "filter_type": "LowShelf", "freq_hz": 105.0, "gain_db": 5.5, "q": 0.71, "channel": "Both" },
+        { "enabled": true, "filter_type": "Bell", "freq_hz": 2100.0, "gain_db": 2.5, "q": 1.6, "channel": "Both" },
+        { "enabled": true, "filter_type": "Bell", "freq_hz": 5800.0, "gain_db": -4.5, "q": 3.5, "channel": "Both" },
+        { "enabled": true, "filter_type": "HighShelf", "freq_hz": 10000.0, "gain_db": -1.5, "q": 0.71, "channel": "Both" }
+      ]
+    },
+    {
+      "id": "hifiman:sundara::starter",
+      "vendor": "HiFiMAN",
+      "product": "Sundara",
+      "author": "Retrono Starter",
+      "details": "Generic offline starter curve — sync OPRA for community presets",
+      "gain_db": -5.5,
+      "bands": [
+        { "enabled": true, "filter_type": "LowShelf", "freq_hz": 105.0, "gain_db": 5.5, "q": 0.71, "channel": "Both" },
+        { "enabled": true, "filter_type": "Bell", "freq_hz": 2000.0, "gain_db": 2.2, "q": 2.0, "channel": "Both" },
+        { "enabled": true, "filter_type": "HighShelf", "freq_hz": 10000.0, "gain_db": -2.0, "q": 0.71, "channel": "Both" }
+      ]
+    },
+    {
+      "id": "hifiman:arya::starter",
+      "vendor": "HiFiMAN",
+      "product": "Arya",
+      "author": "Retrono Starter",
+      "details": "Generic offline starter curve — sync OPRA for community presets",
+      "gain_db": -5.0,
+      "bands": [
+        { "enabled": true, "filter_type": "LowShelf", "freq_hz": 105.0, "gain_db": 4.5, "q": 0.71, "channel": "Both" },
+        { "enabled": true, "filter_type": "Bell", "freq_hz": 1800.0, "gain_db": 3.0, "q": 1.8, "channel": "Both" },
+        { "enabled": true, "filter_type": "Bell", "freq_hz": 4200.0, "gain_db": -2.5, "q": 3.0, "channel": "Both" }
+      ]
+    },
+    {
+      "id": "beyerdynamic:dt1990pro::starter",
+      "vendor": "Beyerdynamic",
+      "product": "DT 1990 Pro",
+      "author": "Retrono Starter",
+      "details": "Generic offline starter curve — sync OPRA for community presets",
+      "gain_db": -4.8,
+      "bands": [
+        { "enabled": true, "filter_type": "LowShelf", "freq_hz": 105.0, "gain_db": 4.5, "q": 0.71, "channel": "Both" },
+        { "enabled": true, "filter_type": "Bell", "freq_hz": 4000.0, "gain_db": 2.0, "q": 2.0, "channel": "Both" },
+        { "enabled": true, "filter_type": "Bell", "freq_hz": 8300.0, "gain_db": -6.5, "q": 3.2, "channel": "Both" }
+      ]
+    },
+    {
+      "id": "beyerdynamic:dt770pro::starter",
+      "vendor": "Beyerdynamic",
+      "product": "DT 770 Pro",
+      "author": "Retrono Starter",
+      "details": "Generic offline starter curve — sync OPRA for community presets",
+      "gain_db": -4.2,
+      "bands": [
+        { "enabled": true, "filter_type": "Bell", "freq_hz": 210.0, "gain_db": 3.0, "q": 1.4, "channel": "Both" },
+        { "enabled": true, "filter_type": "Bell", "freq_hz": 3700.0, "gain_db": 3.5, "q": 2.5, "channel": "Both" },
+        { "enabled": true, "filter_type": "Bell", "freq_hz": 8500.0, "gain_db": -5.0, "q": 3.0, "channel": "Both" }
+      ]
+    },
+    {
+      "id": "focal:clear::starter",
+      "vendor": "Focal",
+      "product": "Clear",
+      "author": "Retrono Starter",
+      "details": "Generic offline starter curve — sync OPRA for community presets",
+      "gain_db": -4.5,
+      "bands": [
+        { "enabled": true, "filter_type": "LowShelf", "freq_hz": 105.0, "gain_db": 4.0, "q": 0.71, "channel": "Both" },
+        { "enabled": true, "filter_type": "Bell", "freq_hz": 1300.0, "gain_db": -1.8, "q": 2.0, "channel": "Both" },
+        { "enabled": true, "filter_type": "HighShelf", "freq_hz": 10000.0, "gain_db": 1.8, "q": 0.71, "channel": "Both" }
+      ]
+    },
+    {
+      "id": "sony:mdr7506::starter",
+      "vendor": "Sony",
+      "product": "MDR-7506",
+      "author": "Retrono Starter",
+      "details": "Generic offline starter curve — sync OPRA for community presets",
+      "gain_db": -4.5,
+      "bands": [
+        { "enabled": true, "filter_type": "LowShelf", "freq_hz": 105.0, "gain_db": 4.0, "q": 0.71, "channel": "Both" },
+        { "enabled": true, "filter_type": "Bell", "freq_hz": 3500.0, "gain_db": -3.2, "q": 2.4, "channel": "Both" },
+        { "enabled": true, "filter_type": "Bell", "freq_hz": 9200.0, "gain_db": -3.8, "q": 3.5, "channel": "Both" }
+      ]
+    },
+    {
+      "id": "moondrop:blessing3::starter",
+      "vendor": "Moondrop",
+      "product": "Blessing 3",
+      "author": "Retrono Starter",
+      "details": "Generic offline starter curve — sync OPRA for community presets",
+      "gain_db": -3.5,
+      "bands": [
+        { "enabled": true, "filter_type": "LowShelf", "freq_hz": 105.0, "gain_db": 3.0, "q": 0.71, "channel": "Both" },
+        { "enabled": true, "filter_type": "Bell", "freq_hz": 2800.0, "gain_db": -1.5, "q": 2.0, "channel": "Both" },
+        { "enabled": true, "filter_type": "HighShelf", "freq_hz": 10000.0, "gain_db": -1.0, "q": 0.71, "channel": "Both" }
+      ]
+    }
+  ]
+}

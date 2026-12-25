@@ -823,7 +823,11 @@ impl CoreRuntime {
         tokio::spawn(async move {
             let res = async {
                 let client = reqwest::Client::builder()
-                    .user_agent("retrono/0.1")
+                    .user_agent(concat!(
+                        "retrono/",
+                        env!("CARGO_PKG_VERSION"),
+                        " (+https://github.com/chiay/retrono)"
+                    ))
                     .timeout(Duration::from_secs(30))
                     .build()?;
                 let body = client.get(OPRA_DATABASE_URL).send().await?.error_for_status()?.text().await?;

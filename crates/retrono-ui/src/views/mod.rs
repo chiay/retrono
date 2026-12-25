@@ -159,6 +159,29 @@ pub fn render_album_grid_rows(
     container
 }
 
+pub const CC_BY_SA_4_URL: &str = "https://creativecommons.org/licenses/by-sa/4.0/";
+pub const OPRA_REPO_URL: &str = "https://github.com/opra-project/OPRA";
+
+pub fn wikipedia_article_url(title: &str) -> String {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return "https://en.wikipedia.org/".to_string();
+    }
+    let mut encoded = String::with_capacity(trimmed.len());
+    for byte in trimmed.replace(' ', "_").bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                encoded.push(byte as char);
+            }
+            b => {
+                use std::fmt::Write;
+                let _ = write!(encoded, "%{b:02X}");
+            }
+        }
+    }
+    format!("https://en.wikipedia.org/wiki/{encoded}")
+}
+
 pub fn empty_state(
     title: &'static str,
     subtitle: &'static str,

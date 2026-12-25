@@ -4,6 +4,8 @@ use std::collections::HashMap;
 
 pub const OPRA_DATABASE_URL: &str =
     "https://raw.githubusercontent.com/opra-project/OPRA/main/dist/database_v1.jsonl";
+pub const OPRA_REPO_URL: &str = "https://github.com/opra-project/OPRA";
+pub const CC_BY_SA_4_URL: &str = "https://creativecommons.org/licenses/by-sa/4.0/";
 
 /// Parses the `opra-project/OPRA` `dist/database_v1.jsonl` catalog format.
 pub fn parse_opra_jsonl(input: &str) -> Vec<OpraProfile> {
@@ -144,152 +146,15 @@ pub fn search_opra(profiles: &[OpraProfile], query: &str, limit: usize) -> Vec<O
         .collect()
 }
 
-fn band(filter_type: PeQFilterType, freq_hz: f64, gain_db: f64, q: f64) -> PeQBand {
-    PeQBand {
-        enabled: true,
-        filter_type,
-        freq_hz,
-        gain_db,
-        q,
-        channel: PeQChannel::Both,
-    }
-}
-
-/// Curated offline starter catalog so OPRA works immediately with zero network access.
+/// Loads generic offline starter headphone EQ curves from standalone JSON data
+/// kept separate from Apache-2.0 source code.
 pub fn builtin_opra_profiles() -> Vec<OpraProfile> {
-    use PeQFilterType::*;
-    vec![
-        OpraProfile {
-            id: "sennheiser:hd600::harman".into(),
-            vendor: "Sennheiser".into(),
-            product: "HD 600".into(),
-            author: "oratory1990".into(),
-            details: "Harman AE/OE 2018 target".into(),
-            gain_db: -5.5,
-            bands: vec![
-                band(LowShelf, 105.0, 5.5, 0.71),
-                band(Bell, 3200.0, -2.5, 2.2),
-                band(HighShelf, 10000.0, 1.5, 0.71),
-            ],
-        },
-        OpraProfile {
-            id: "sennheiser:hd650::harman".into(),
-            vendor: "Sennheiser".into(),
-            product: "HD 650".into(),
-            author: "oratory1990".into(),
-            details: "Harman AE/OE 2018 target".into(),
-            gain_db: -6.0,
-            bands: vec![
-                band(LowShelf, 105.0, 5.5, 0.71),
-                band(Bell, 180.0, -2.0, 0.7),
-                band(Bell, 3000.0, -1.8, 2.5),
-                band(HighShelf, 10000.0, 3.0, 0.71),
-            ],
-        },
-        OpraProfile {
-            id: "sennheiser:hd800s::harman".into(),
-            vendor: "Sennheiser".into(),
-            product: "HD 800 S".into(),
-            author: "oratory1990".into(),
-            details: "Harman AE/OE 2018 target".into(),
-            gain_db: -5.8,
-            bands: vec![
-                band(LowShelf, 105.0, 5.5, 0.71),
-                band(Bell, 2100.0, 2.5, 1.6),
-                band(Bell, 5800.0, -4.5, 3.5),
-                band(HighShelf, 10000.0, -1.5, 0.71),
-            ],
-        },
-        OpraProfile {
-            id: "hifiman:sundara::harman".into(),
-            vendor: "HiFiMAN".into(),
-            product: "Sundara".into(),
-            author: "oratory1990".into(),
-            details: "Harman AE/OE 2018 target".into(),
-            gain_db: -5.5,
-            bands: vec![
-                band(LowShelf, 105.0, 5.5, 0.71),
-                band(Bell, 2000.0, 2.2, 2.0),
-                band(HighShelf, 10000.0, -2.0, 0.71),
-            ],
-        },
-        OpraProfile {
-            id: "hifiman:arya::harman".into(),
-            vendor: "HiFiMAN".into(),
-            product: "Arya".into(),
-            author: "oratory1990".into(),
-            details: "Harman AE/OE 2018 target".into(),
-            gain_db: -5.0,
-            bands: vec![
-                band(LowShelf, 105.0, 4.5, 0.71),
-                band(Bell, 1800.0, 3.0, 1.8),
-                band(Bell, 4200.0, -2.5, 3.0),
-            ],
-        },
-        OpraProfile {
-            id: "beyerdynamic:dt1990pro::harman".into(),
-            vendor: "Beyerdynamic".into(),
-            product: "DT 1990 Pro".into(),
-            author: "oratory1990".into(),
-            details: "Analytical pads, Harman target".into(),
-            gain_db: -4.8,
-            bands: vec![
-                band(LowShelf, 105.0, 4.5, 0.71),
-                band(Bell, 4000.0, 2.0, 2.0),
-                band(Bell, 8300.0, -6.5, 3.2),
-            ],
-        },
-        OpraProfile {
-            id: "beyerdynamic:dt770pro::harman".into(),
-            vendor: "Beyerdynamic".into(),
-            product: "DT 770 Pro".into(),
-            author: "oratory1990".into(),
-            details: "80/250 ohm, Harman target".into(),
-            gain_db: -4.2,
-            bands: vec![
-                band(Bell, 210.0, 3.0, 1.4),
-                band(Bell, 3700.0, 3.5, 2.5),
-                band(Bell, 8500.0, -5.0, 3.0),
-            ],
-        },
-        OpraProfile {
-            id: "focal:clear::harman".into(),
-            vendor: "Focal".into(),
-            product: "Clear".into(),
-            author: "oratory1990".into(),
-            details: "Harman AE/OE 2018 target".into(),
-            gain_db: -4.5,
-            bands: vec![
-                band(LowShelf, 105.0, 4.0, 0.71),
-                band(Bell, 1300.0, -1.8, 2.0),
-                band(HighShelf, 10000.0, 1.8, 0.71),
-            ],
-        },
-        OpraProfile {
-            id: "sony:mdr7506::harman".into(),
-            vendor: "Sony".into(),
-            product: "MDR-7506".into(),
-            author: "AutoEQ".into(),
-            details: "Harman AE/OE 2018 target".into(),
-            gain_db: -4.5,
-            bands: vec![
-                band(LowShelf, 105.0, 4.0, 0.71),
-                band(Bell, 3500.0, -3.2, 2.4),
-                band(Bell, 9200.0, -3.8, 3.5),
-            ],
-        },
-        OpraProfile {
-            id: "moondrop:blessing3::harman".into(),
-            vendor: "Moondrop".into(),
-            product: "Blessing 3".into(),
-            author: "AutoEQ".into(),
-            details: "Harman IE 2019 target".into(),
-            gain_db: -3.5,
-            bands: vec![
-                band(LowShelf, 105.0, 3.0, 0.71),
-                band(Bell, 2800.0, -1.5, 2.0),
-                band(HighShelf, 10000.0, -1.0, 0.71),
-            ],
-        },
-    ]
+    let raw = include_str!("../data/starter_eq_profiles.json");
+    let Ok(mut doc) = serde_json::from_str::<Value>(raw) else {
+        return Vec::new();
+    };
+    let Some(profiles_val) = doc.get_mut("profiles").map(Value::take) else {
+        return Vec::new();
+    };
+    serde_json::from_value(profiles_val).unwrap_or_default()
 }

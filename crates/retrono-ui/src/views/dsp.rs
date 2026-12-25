@@ -785,7 +785,7 @@ fn render_opra_panel(
                                 .text_color(palette.text_secondary)
                                 .truncate()
                                 .child(format!(
-                                    "{} · {} bands · {:+.1} dB",
+                                    "By {} · {} bands · {:+.1} dB",
                                     prof.author,
                                     prof.bands.len(),
                                     prof.gain_db
@@ -851,13 +851,58 @@ fn render_opra_panel(
                     .text_xs()
                     .text_color(palette.accent_primary)
                     .child(format!(
-                        "Active profile: {name} ({} bands, preamp {:+.1} dB)",
+                        "Active profile: {name} ({} bands, preamp {:+.1} dB) — via OPRA (CC BY-SA 4.0)",
                         config.opra_eq.bands.len(),
                         config.opra_eq.gain_db
                     )),
             )
         })
         .child(list)
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_2()
+                .rounded_md()
+                .bg(palette.bg_sidebar)
+                .border_1()
+                .border_color(palette.border_subtle)
+                .text_xs()
+                .text_color(palette.text_secondary)
+                .child(
+                    div()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_sm()
+                        .bg(palette.accent_primary)
+                        .text_color(rgb(0xFFFFFF))
+                        .font_weight(FontWeight::BOLD)
+                        .child("OPRA"),
+                )
+                .child("Open Profiles for Revealing Audio — community headphone EQ catalog licensed under")
+                .child(
+                    div()
+                        .id("opra-license-link")
+                        .text_color(palette.accent_primary)
+                        .cursor_pointer()
+                        .hover(|s| s.underline())
+                        .on_click(|_, _, cx| cx.open_url(super::CC_BY_SA_4_URL))
+                        .child("CC BY-SA 4.0"),
+                )
+                .child("·")
+                .child(
+                    div()
+                        .id("opra-repo-link")
+                        .text_color(palette.accent_primary)
+                        .cursor_pointer()
+                        .hover(|s| s.underline())
+                        .on_click(|_, _, cx| cx.open_url(super::OPRA_REPO_URL))
+                        .child("github.com/opra-project/OPRA"),
+                ),
+        )
 }
 
 fn render_convolution_panel(

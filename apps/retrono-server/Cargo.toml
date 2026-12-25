@@ -5,6 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = []
+aac = ["retrono-server/aac"]
+
 [[bin]]
 name = "retrono-server"
 path = "src/main.rs"

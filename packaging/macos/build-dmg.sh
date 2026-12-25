@@ -33,6 +33,7 @@ else
 fi
 
 cp packaging/macos/Info.plist "$APP/Contents/Info.plist"
+cp LICENSE NOTICE THIRD_PARTY_LICENSES.md "$APP/Contents/Resources/"
 
 ICONSET="dist/retrono.iconset"
 rm -rf "$ICONSET"

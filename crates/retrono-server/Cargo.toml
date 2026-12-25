@@ -5,6 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = []
+aac = ["retrono-audio/aac"]
+
 [dependencies]
 arc-swap.workspace = true
 dirs.workspace = true

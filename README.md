@@ -10,7 +10,7 @@
 </p>
 
 <p>
-  <a href="Cargo.toml"><img src="https://img.shields.io/badge/License-Apache--2.0-7C6CF6?style=for-the-badge" alt="License: Apache-2.0" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-7C6CF6?style=for-the-badge" alt="License: Apache-2.0" /></a>
   <a href="rust-toolchain.toml"><img src="https://img.shields.io/badge/Rust-1.101%2B-orange?style=for-the-badge&logo=rust&logoColor=white" alt="Rust 1.101+" /></a>
   <img src="https://img.shields.io/badge/UI-GPUI%20%7C%20120%20FPS-B36BFF?style=for-the-badge" alt="GPUI 120 FPS" />
   <img src="https://img.shields.io/badge/Platforms-Windows%20%7C%20macOS%20%7C%20Linux-4DA3FF?style=for-the-badge" alt="Windows, macOS, Linux" />
@@ -72,7 +72,7 @@ Every sample travelling from disk to DAC is tracked in real time. Open the **Sig
 
 ### Bit-Perfect Audio Engine
 - **Direct OS Exclusive Backends** — Windows **WASAPI** (Exclusive & Shared) + pure-Rust COM **ASIO** (`azo`, zero Steinberg SDK dependency), macOS **CoreAudio** (Hog / Integer Mode), and Linux **ALSA** (`hw:`) / **PipeWire**.
-- **Comprehensive Decoding** — `symphonia` (FLAC, ALAC, WAV, AIFF, MP3, AAC, Ogg, Opus) + pure-Rust **DSF / DFF / DoP v1.1** parser (+ optional feature-gated `ffmpeg` fallback).
+- **Comprehensive Decoding** — `symphonia` (FLAC, ALAC, WAV, AIFF, MP3, Ogg Vorbis, PCM, ADPCM) + pure-Rust **DSF / DFF / DoP v1.1** parser. Patent-encumbered **AAC** decoding is disabled by default in pre-built releases and opt-in from source with `--features aac` (+ optional feature-gated `ffmpeg` fallback).
 - **Native ASIO DSD & DoP** — Full PCM sample types (`I16`–`F64`), automatic sample-rate switching, Resync Delay (`0–5000 ms`), `kAsioResetRequest` recovery, and **Open ASIO Control Panel** integration.
 - **Lock-Free Real-Time Pipeline** — `rtrb` SPSC ring buffer with zero callback locks/allocations and dual-decoder gapless playback.
 
@@ -213,6 +213,9 @@ cargo run -p retrono -- --portable
 # Build Windows portable ZIP package locally
 ./packaging/windows/build-portable.ps1 -Version 0.1.2-alpha
 
+# Build with optional AAC decoding (disabled in royalty-free default builds)
+cargo build --release -p retrono --features aac
+
 # Run the full workspace test suite
 cargo test --workspace
 
@@ -241,6 +244,7 @@ For multi-device setups (such as playing local music from your laptop to a Raspb
 
 <img src="docs/assets/retrono-logo.png" alt="Retrono Icon" width="64" align="right" />
 
-- **License:** [Apache-2.0](Cargo.toml) — permissive dependency policy (Apache-2.0 / MIT / BSD / ISC only; no GPL/AGPL crates).
+- **License:** [Apache-2.0](LICENSE) — see [NOTICE](NOTICE) and [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md). Dependencies use permissive licenses (`Apache-2.0`, `MIT`, `BSD`, `ISC`, `Zlib`, `CDLA-Permissive-2.0`, etc.) plus weak file-level copyleft **`MPL-2.0`** (`symphonia`, `dwrote`, `option-ext`), with zero GPL/AGPL crates (enforced via `cargo-deny` and [deny.toml](deny.toml)).
+- **Third-Party Data Attributions:** Optional [OPRA](https://github.com/opra-project/OPRA) headphone EQ presets and [Wikipedia](https://www.wikipedia.org/) artist biographies are licensed under **CC BY-SA 4.0**. ASIO is a trademark of Steinberg Media Technologies GmbH (Retrono uses the clean-room, MIT-licensed `azo` crate without the Steinberg ASIO SDK).
 - **Privacy:** Local-first by design. Optional metadata enrichers are user-toggleable, cached locally in SQLite, and offline mode runs cleanly with zero errors.
 - **Open Standards:** Built on transparent, community-driven formats and specifications (FLAC, DSD/DoP, OPRA, MusicBrainz, LRCLIB, Radio Browser, Chromaprint, SlimProto).

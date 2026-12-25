@@ -598,5 +598,8 @@ mod tests {
         assert_eq!(parsed[0].display_name(), "Sennheiser HD 600");
         assert_eq!(parsed[0].bands.len(), 2);
         assert_eq!(opra::search_opra(&parsed, "hd 600", 10).len(), 1);
+        let starter = opra::builtin_opra_profiles();
+        assert_eq!(starter.len(), 10);
+        assert!(starter.iter().all(|p| !p.bands.is_empty()));
     }
 }

@@ -114,16 +114,52 @@ pub fn render_artist_detail(
                 ),
         )
         .when_some(detail.bio.clone(), |el, bio| {
+            let wiki_url = super::wikipedia_article_url(&artist.name);
             el.child(
                 div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
                     .p_4()
                     .rounded_lg()
                     .bg(palette.bg_surface)
                     .border_1()
                     .border_color(palette.border_subtle)
-                    .text_sm()
-                    .text_color(palette.text_secondary)
-                    .child(bio),
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(palette.text_secondary)
+                            .child(bio),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1()
+                            .text_xs()
+                            .text_color(palette.text_secondary)
+                            .child("Source:")
+                            .child(
+                                div()
+                                    .id("artist-wiki-link")
+                                    .text_color(palette.accent_primary)
+                                    .cursor_pointer()
+                                    .hover(|s| s.underline())
+                                    .on_click(move |_, _, cx| cx.open_url(&wiki_url))
+                                    .child("Wikipedia"),
+                            )
+                            .child("· Licensed under")
+                            .child(
+                                div()
+                                    .id("artist-wiki-license-link")
+                                    .text_color(palette.accent_primary)
+                                    .cursor_pointer()
+                                    .hover(|s| s.underline())
+                                    .on_click(|_, _, cx| cx.open_url(super::CC_BY_SA_4_URL))
+                                    .child("CC BY-SA 4.0"),
+                            ),
+                    ),
             )
         })
         .when(!detail.compositions.is_empty(), |el| {

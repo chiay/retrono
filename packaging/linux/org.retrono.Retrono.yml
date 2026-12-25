@@ -27,6 +27,9 @@ modules:
       - install -Dm644 packaging/linux/retrono.desktop /app/share/applications/org.retrono.Retrono.desktop
       - install -Dm644 packaging/linux/org.retrono.Retrono.metainfo.xml /app/share/metainfo/org.retrono.Retrono.metainfo.xml
       - install -Dm644 packaging/assets/retrono.png /app/share/icons/hicolor/512x512/apps/retrono.png
+      - install -Dm644 LICENSE /app/share/doc/retrono/LICENSE
+      - install -Dm644 NOTICE /app/share/doc/retrono/NOTICE
+      - install -Dm644 THIRD_PARTY_LICENSES.md /app/share/doc/retrono/THIRD_PARTY_LICENSES.md
     sources:
       - type: dir
         path: ../..

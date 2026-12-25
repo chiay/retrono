@@ -1,0 +1,55 @@
+Retrono
+Copyright 2026 Retrono Contributors
+https://github.com/chiay/retrono
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+===============================================================================
+Third-Party Software Notices
+===============================================================================
+
+Retrono incorporates open-source Rust dependencies licensed under permissive
+terms (Apache-2.0, MIT, BSD-2-Clause, BSD-3-Clause, ISC, Zlib, BSL-1.0, 0BSD,
+Unlicense, CC0-1.0, Unicode-3.0, CDLA-Permissive-2.0) as well as weak
+file-level copyleft dependencies under the Mozilla Public License 2.0 (MPL-2.0),
+including:
+
+  - symphonia (and subcrates) - MPL-2.0 (https://github.com/pdeljanov/Symphonia)
+  - dwrote                    - MPL-2.0 (https://github.com/servo/dwrote-rs)
+  - option-ext                - MPL-2.0 (https://github.com/soc/option-ext)
+
+MPL-2.0 source code for these unmodified crates is available at their upstream
+repositories and via crates.io. See THIRD_PARTY_LICENSES.md for details.
+
+===============================================================================
+External Data & CC BY-SA 4.0 Attributions
+===============================================================================
+
+When network metadata features are enabled by the user, Retrono can fetch
+optional data from the following third-party projects:
+
+  - OPRA (Open Profiles for Revealing Audio)
+    Community headphone EQ profile catalog.
+    Source:  https://github.com/opra-project/OPRA
+    License: Creative Commons Attribution-ShareAlike 4.0 International
+             (CC BY-SA 4.0) - https://creativecommons.org/licenses/by-sa/4.0/
+
+  - Wikipedia
+    Artist biography summaries via the Wikimedia REST API.
+    Source:  https://www.wikipedia.org/
+    License: Creative Commons Attribution-ShareAlike 4.0 International
+             (CC BY-SA 4.0) - https://creativecommons.org/licenses/by-sa/4.0/
+
+  - MusicBrainz / Cover Art Archive / LRCLIB / Radio Browser / AcoustID
+    See THIRD_PARTY_LICENSES.md for upstream links and license notes.
+
+===============================================================================
+Trademark Notices
+===============================================================================
+
+"Retrono" and the Retrono logo are identifiers of the open-source Retrono
+project. All third-party product, platform, codec, and protocol names are
+trademarks of their respective owners and are referenced solely for technical
+interoperability, with no affiliation or endorsement implied.
+
+ASIO is a trademark of Steinberg Media Technologies GmbH.

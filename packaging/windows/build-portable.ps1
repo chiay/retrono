@@ -27,6 +27,9 @@ Copy-Item "target\release\retrono.exe" $Stage
 Copy-Item "target\release\retrono-server.exe" $Stage
 Copy-Item "target\release\retrono-bridge.exe" $Stage
 Copy-Item "README.md" $Stage
+Copy-Item "LICENSE" $Stage
+Copy-Item "NOTICE" $Stage
+Copy-Item "THIRD_PARTY_LICENSES.md" $Stage
 Set-Content -Path (Join-Path $Stage "portable.marker") -Value "retrono-portable=1" -NoNewline
 
 Compress-Archive -Path "$Stage\*" -DestinationPath $Zip -CompressionLevel Optimal
