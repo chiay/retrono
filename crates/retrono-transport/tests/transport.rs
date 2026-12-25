@@ -189,6 +189,11 @@ async fn orat_multi_room_sync_under_1ms_and_bit_exact() {
     let expected_sha = sha256_i32(&samples);
     let samples_c = samples.clone();
 
+    let handle_a_wait = handle_a.clone();
+    let handle_b_wait = handle_b.clone();
+    let expected_len = samples.len();
+    let stats_a_wait = stats_a.clone();
+    let stats_b_wait = stats_b.clone();
     tokio::task::spawn_blocking(move || {
         let mut group = GroupOutputBackend::new(
             "Group AB".into(),
@@ -199,18 +204,38 @@ async fn orat_multi_room_sync_under_1ms_and_bit_exact() {
         .with_lead_in_ms(120);
         group.open(pcm_format(44_100, 24), &OutputConfig::default()).unwrap();
         group.write_i32(&samples_c, 2).unwrap();
-        std::thread::sleep(Duration::from_millis(250));
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if handle_a_wait.samples().len() >= expected_len
+                && handle_b_wait.samples().len() >= expected_len
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
         group.drain();
         group.close();
     })
     .await
     .unwrap();
 
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
     let got_a = handle_a.samples();
     let got_b = handle_b.samples();
-    assert_eq!(got_a.len(), samples.len(), "Room A sample count mismatch");
-    assert_eq!(got_b.len(), samples.len(), "Room B sample count mismatch");
+    assert_eq!(
+        got_a.len(),
+        samples.len(),
+        "Room A sample count mismatch (rx_pkts={}, nacks={})",
+        stats_a_wait.packets_received.load(std::sync::atomic::Ordering::Relaxed),
+        stats_a_wait.nacks_sent.load(std::sync::atomic::Ordering::Relaxed),
+    );
+    assert_eq!(
+        got_b.len(),
+        samples.len(),
+        "Room B sample count mismatch (rx_pkts={}, nacks={})",
+        stats_b_wait.packets_received.load(std::sync::atomic::Ordering::Relaxed),
+        stats_b_wait.nacks_sent.load(std::sync::atomic::Ordering::Relaxed),
+    );
     assert_eq!(sha256_i32(&got_a), expected_sha, "Room A bit-exact mismatch");
     assert_eq!(sha256_i32(&got_b), expected_sha, "Room B bit-exact mismatch");
 

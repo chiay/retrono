@@ -64,18 +64,25 @@ impl OutputBackend for GroupOutputBackend {
 
         let mut worst_quality = SignalQuality::Lossless;
         let mut opened = 0usize;
-        for (_, backend) in &mut self.members {
-            if let Ok(stage) = backend.open(format, config) {
-                if stage.quality > worst_quality {
-                    worst_quality = stage.quality;
+        let mut last_err = None;
+        for (name, backend) in &mut self.members {
+            match backend.open(format, config) {
+                Ok(stage) => {
+                    if stage.quality > worst_quality {
+                        worst_quality = stage.quality;
+                    }
+                    opened += 1;
                 }
-                opened += 1;
+                Err(e) => {
+                    last_err = Some(format!("{name}: {e}"));
+                }
             }
         }
         if opened == 0 {
-            return Err(CoreError::Backend(
-                "failed to open any zone group member".into(),
-            ));
+            return Err(CoreError::Backend(format!(
+                "failed to open any zone group member ({})",
+                last_err.unwrap_or_default()
+            )));
         }
         if self.has_slave && worst_quality == SignalQuality::Lossless {
             worst_quality = SignalQuality::Enhanced;

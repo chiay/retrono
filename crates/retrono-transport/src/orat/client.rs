@@ -137,17 +137,19 @@ impl OratOutputBackend {
             return Ok(());
         }
 
-        let _ = udp.send_to(&wire, target);
+        udp.send_to(&wire, target)
+            .map_err(|e| CoreError::Backend(format!("ORAT udp send failed: {e}")))?;
         Ok(())
     }
 
     fn disconnect(&mut self) {
-        self.shared.running.store(false, Ordering::Release);
         if let Some(tx) = self.ctrl_tx.take() {
             let _ = tx.try_send(OratControlMsg::CloseStream {
                 stream_id: self.stream_id,
             });
+            std::thread::sleep(Duration::from_millis(15));
         }
+        self.shared.running.store(false, Ordering::Release);
         if let Some(w) = self.worker.take() {
             let _ = w.join();
         }
@@ -193,7 +195,18 @@ impl OutputBackend for OratOutputBackend {
         let peer_ip = std_tcp.peer_addr()?.ip();
         let _ = std_tcp.set_nonblocking(true);
 
-        let std_udp = StdUdpSocket::bind("0.0.0.0:0")?;
+        let udp_bind = if peer_ip.is_loopback() {
+            if peer_ip.is_ipv6() {
+                "[::1]:0"
+            } else {
+                "127.0.0.1:0"
+            }
+        } else if peer_ip.is_ipv6() {
+            "[::]:0"
+        } else {
+            "0.0.0.0:0"
+        };
+        let std_udp = StdUdpSocket::bind(udp_bind)?;
         let udp_send = Arc::new(std_udp.try_clone()?);
         let _ = std_udp.set_nonblocking(true);
 
