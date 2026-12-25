@@ -22,6 +22,7 @@
   <a href="#why-retrono">Why Retrono?</a> ·
   <a href="#signal-path">Signal Path</a> ·
   <a href="#features">Features</a> ·
+  <a href="#system--device-requirements">Requirements</a> ·
   <a href="#architecture">Architecture</a> ·
   <a href="#roadmap">Roadmap</a> ·
   <a href="#quick-start">Quick Start</a> ·
@@ -109,6 +110,28 @@ Every sample travelling from disk to DAC is tracked in real time. Open the **Sig
 </table>
 
 > **Status:** **v0.1.2-alpha** — All milestones (**M0–M7**) are complete, including upgrade-safe Windows Installer (`.msi`/`.exe`), single-folder Windows Portable (`.zip`), macOS Universal `.dmg`, Linux `x86_64` (`.deb`/`.AppImage`/Flatpak) and ARM64 (`aarch64` / Raspberry Pi) headless packages (`.deb` and `.tar.gz` for `retrono-bridge` & `retrono-server`), and automated cross-platform CI & Release workflows.
+
+---
+
+## System & Device Requirements
+
+### Hardware & OS Baseline by Role
+
+| Requirement | Desktop App (`retrono`) | Headless Core (`retrono-server`) | Audio Endpoint (`retrono-bridge`) |
+| :--- | :--- | :--- | :--- |
+| **OS & Architecture** | Windows 10 (1903+) / 11 `x64`; macOS 12.0+ Universal (`arm64` Apple Silicon & `x86_64` Intel); Linux `x64` (Ubuntu 22.04+, Debian 12+, Fedora, Arch) | Windows `x64`; macOS `arm64`/`x86_64`; Linux `x64` or `arm64` (`aarch64` — Raspberry Pi 3B+/4/5 64-bit OS, mini PCs, NAS) | Windows `x64`; macOS `arm64`/`x86_64`; Linux `x64` or `arm64` (`aarch64` — Raspberry Pi Zero 2 W / 3B+ / 4 / 5 64-bit OS, SBCs) |
+| **CPU** | 64-bit dual-core min (4+ cores recommended for parallel scanning, analysis & heavy 64-bit DSP/SRC) | 64-bit dual-core min (4+ cores recommended for large libraries or multi-room DSP) | Any 64-bit CPU (single-core sufficient) |
+| **RAM** | 2 GB min (4 GB+ recommended for 50k+ track libraries & convolution) | 512 MB min (1–2 GB+ recommended for large libraries) | 128 MB min (~8.2 MB RSS measured while streaming) |
+| **GPU / Display** | Direct3D 11/12 (Windows), Metal (macOS), or Vulkan 1.1+ (Linux, X11/Wayland); min window `760×560`, `1280×800+` recommended | None required (headless) | None required (headless) |
+| **Storage** | ~100 MB app + ~50–500 MB for SQLite library DB & artwork cache (SSD recommended) | ~20 MB binary + library DB & artwork cache | ~10 MB (`libc6` + `libasound2` on Linux) |
+
+### Compatible Audio Hardware & Network Devices
+
+- **Local DACs & Interfaces:** Class-compliant USB DACs (UAC1/UAC2), PCIe/Thunderbolt interfaces, headphone amps, and onboard audio via **WASAPI** / **ASIO** (Windows, including Native DSD/DoP), **CoreAudio** (macOS, including Hog & Integer mode), and **ALSA (`hw:`) / PipeWire** (Linux).
+- **Single-Board Computers & Streamers:** 64-bit ARM Linux devices (Raspberry Pi Zero 2 W, Pi 3B+, Pi 4, Pi 5, and other `aarch64` Linux SBCs) via `retrono-bridge` (`.deb` / `.tar.gz` with systemd service) + USB or HAT DACs.
+- **Network Players:** Any `retrono-bridge` ORAT endpoint, **SlimProto** players (**Squeezelite**, **WiiM**, Squeezebox hardware), and optional feature-gated AirPlay 2 / Chromecast / UPnP-DLNA receivers.
+- **Network:** Local LAN (wired Ethernet recommended for 192 kHz+ PCM, DSD, or `< 1 ms` multi-room sync; 5 GHz Wi-Fi works for standard lossless playback).
+- **Not Currently Supported:** 32-bit OS/CPUs (`x86`, `armv7`), iOS/Android mobile apps, and pre-Metal / pre-Vulkan GPUs for the desktop GUI (headless `retrono-server` and `retrono-bridge` run without a GPU).
 
 ---
 
