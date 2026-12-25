@@ -12,7 +12,7 @@ flowchart LR
     M1 --> M2["M2: Library Engine\n& Core UI (Done)"]
     M2 --> M3["M3: Analysis, Waveforms\n& Queue (Done)"]
     M3 --> M4["M4: Retrono DSP, OPRA\n& Windows ASIO (Done)"]
-    M4 --> M5["M5: Graph Metadata,\nClassical & Focus"]
+    M4 --> M5["M5: Graph Metadata,\nClassical & Focus (Done)"]
     M5 --> M6["M6: Multi-Room,\nORAT & SlimProto"]
     M6 --> M7["M7: Polish, Packaging\n& Release"]
 ```
@@ -109,7 +109,7 @@ flowchart LR
 
 ---
 
-## M5: Graph Metadata, Classical & Focus
+## M5: Graph Metadata, Classical & Focus *(Completed)*
 **Goal:** Deliver deep library intelligence — hyperlinked credits, classical works/performances, Focus filtering, and local discovery.
 
 - **Scope & Deliverables:**

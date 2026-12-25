@@ -1,5 +1,6 @@
 pub mod analysis;
 pub mod artwork;
+pub mod classical;
 pub mod scanner;
 pub mod watcher;
 

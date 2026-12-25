@@ -9,4 +9,5 @@ license.workspace = true
 flume.workspace = true
 retrono-core.workspace = true
 rusqlite.workspace = true
+serde_json.workspace = true
 sqlite-vec.workspace = true

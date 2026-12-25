@@ -6,4 +6,11 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+reqwest.workspace = true
 retrono-core.workspace = true
+retrono-db.workspace = true
+rusty-chromaprint.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+symphonia.workspace = true
+tokio.workspace = true

@@ -1,7 +1,7 @@
 use super::{artwork_box, fmt_duration};
 use crate::{icons::icon, theme::Palette, waveform::render_waveform_seekbar};
 use gpui_kit::{assets::IconName, prelude::FluentBuilder, *};
-use retrono_core::PlaybackState;
+use retrono_core::{NowPlayingEnrichment, PlaybackState};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum NowPlayingTab {
@@ -39,12 +39,13 @@ impl NowPlayingTab {
 #[allow(clippy::too_many_arguments)]
 pub fn render_now_playing(
     playback: &PlaybackState,
+    enrichment: Option<&NowPlayingEnrichment>,
     tab: NowPlayingTab,
     hover_ratio: Option<f32>,
     palette: Palette,
     on_tab: impl Fn(NowPlayingTab, &mut Window, &mut App) + Clone + 'static,
     on_display_mode: impl Fn(&mut Window, &mut App) + 'static,
-    on_seek: impl Fn(f64, &mut Window, &mut App) + 'static,
+    on_seek: impl Fn(f64, &mut Window, &mut App) + Clone + 'static,
     on_hover: impl Fn(Option<f32>, &mut Window, &mut App) + Clone + 'static,
 ) -> impl IntoElement {
     let Some(track) = playback.current_track.as_ref() else {
@@ -144,27 +145,131 @@ pub fn render_now_playing(
             palette,
         )
         .into_any_element(),
-        NowPlayingTab::Lyrics => info_panel(
-            "Lyrics",
-            &track.title,
-            "Time-synced lyrics (LRCLIB) arrive in M5.",
-            palette,
-        )
-        .into_any_element(),
-        NowPlayingTab::Bio => info_panel(
-            "Biography & Album Review",
-            track.album.as_deref().unwrap_or(&track.title),
-            "Wikipedia/Wikidata artist bios and reviews arrive in M5.",
-            palette,
-        )
-        .into_any_element(),
-        NowPlayingTab::Credits => info_panel(
-            "Credits",
-            &track.title,
-            "Hyperlinked contributor credits arrive in M5.",
-            palette,
-        )
-        .into_any_element(),
+        NowPlayingTab::Lyrics => {
+            let pos_ms = (playback.position_secs * 1000.0) as u64;
+            match enrichment.and_then(|e| e.lyrics.as_ref()) {
+                Some(lyr) if !lyr.synced.is_empty() => {
+                    let active_idx = lyr
+                        .synced
+                        .iter()
+                        .rposition(|l| l.time_ms <= pos_ms)
+                        .unwrap_or(0);
+                    let mut col = div()
+                        .id("np-lyrics-scroll")
+                        .flex()
+                        .flex_col()
+                        .w_full()
+                        .max_w(px(620.0))
+                        .max_h(px(340.0))
+                        .overflow_y_scroll()
+                        .p_5()
+                        .gap_2()
+                        .rounded_lg()
+                        .bg(palette.bg_surface)
+                        .border_1()
+                        .border_color(palette.border_subtle);
+                    for (li, line) in lyr.synced.iter().enumerate() {
+                        let secs = line.time_ms as f64 / 1000.0;
+                        let cb_seek = on_seek.clone();
+                        let active = li == active_idx;
+                        col = col.child(
+                            div()
+                                .id(("lrc-ln", li))
+                                .cursor_pointer()
+                                .text_color(if active {
+                                    palette.accent_primary
+                                } else {
+                                    palette.text_secondary
+                                })
+                                .when(active, |e| e.text_base().font_weight(FontWeight::SEMIBOLD))
+                                .when(!active, |e| e.text_sm())
+                                .on_click(move |_, w, cx| cb_seek(secs, w, cx))
+                                .child(line.text.clone()),
+                        );
+                    }
+                    col.into_any_element()
+                }
+                Some(lyr) if lyr.plain.is_some() => info_panel(
+                    "Lyrics",
+                    &track.title,
+                    "Plain lyrics loaded (click LRCLIB sync when online for timestamps).",
+                    palette,
+                )
+                .into_any_element(),
+                _ => info_panel(
+                    "Lyrics",
+                    &track.title,
+                    "No cached lyrics yet. Enable LRCLIB in Settings (or work offline with cached lyrics).",
+                    palette,
+                )
+                .into_any_element(),
+            }
+        }
+        NowPlayingTab::Bio => {
+            let bio_text = enrichment
+                .and_then(|e| e.artist_bio.as_deref())
+                .unwrap_or("No cached biography yet. Enable Wikipedia in Settings to fetch artist bios.");
+            div()
+                .flex()
+                .flex_col()
+                .w_full()
+                .max_w(px(620.0))
+                .p_6()
+                .gap_2()
+                .rounded_lg()
+                .bg(palette.bg_surface)
+                .border_1()
+                .border_color(palette.border_subtle)
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette.accent_primary)
+                        .child("Biography"),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(palette.text_secondary)
+                        .child(bio_text.to_string()),
+                )
+                .into_any_element()
+        }
+        NowPlayingTab::Credits => {
+            let creds = enrichment.map(|e| e.credits.as_slice()).unwrap_or(&[]);
+            if creds.is_empty() {
+                info_panel(
+                    "Credits",
+                    &track.title,
+                    "No cached credits yet. Embedded tags and MusicBrainz credits appear here.",
+                    palette,
+                )
+                .into_any_element()
+            } else {
+                let mut col = div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .max_w(px(560.0))
+                    .p_5()
+                    .gap_1p5()
+                    .rounded_lg()
+                    .bg(palette.bg_surface)
+                    .border_1()
+                    .border_color(palette.border_subtle);
+                for c in creds {
+                    col = col.child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .text_sm()
+                            .child(div().text_color(palette.text_primary).child(c.person_name.clone()))
+                            .child(div().text_xs().text_color(palette.text_secondary).child(c.role_name.clone())),
+                    );
+                }
+                col.into_any_element()
+            }
+        }
     };
 
     div()

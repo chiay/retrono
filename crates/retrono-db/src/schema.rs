@@ -47,7 +47,176 @@ pub fn migrate(conn: &Connection) -> CoreResult<()> {
     if version < 3 {
         migrate_v3(conn)?;
     }
+    if version < 4 {
+        migrate_v4(conn)?;
+    }
+    if version < 5 {
+        migrate_v5(conn)?;
+    }
     Ok(())
+}
+
+fn migrate_v5(conn: &Connection) -> CoreResult<()> {
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_tracks_focus_cover ON tracks(codec, year, genre, album_id);
+         CREATE INDEX IF NOT EXISTS idx_albums_norm_title ON albums(norm_title);
+         PRAGMA user_version = 5;",
+    )
+    .map_err(db_err)
+}
+
+fn ensure_column(conn: &Connection, table: &str, col: &str, ddl_type: &str) -> CoreResult<()> {
+    let exists: bool = {
+        let mut stmt = conn
+            .prepare(&format!("PRAGMA table_info('{table}')"))
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .map_err(db_err)?;
+        rows.filter_map(Result::ok).any(|name| name == col)
+    };
+    if !exists {
+        conn.execute(
+            &format!("ALTER TABLE {table} ADD COLUMN {col} {ddl_type}"),
+            [],
+        )
+        .map_err(db_err)?;
+    }
+    Ok(())
+}
+
+fn migrate_v4(conn: &Connection) -> CoreResult<()> {
+    ensure_column(conn, "people", "bio", "TEXT")?;
+    ensure_column(conn, "albums", "label", "TEXT")?;
+    ensure_column(conn, "tracks", "codec", "TEXT NOT NULL DEFAULT ''")?;
+    ensure_column(conn, "tracks", "sample_rate", "INTEGER NOT NULL DEFAULT 44100")?;
+    ensure_column(conn, "tracks", "bit_depth", "INTEGER NOT NULL DEFAULT 16")?;
+    ensure_column(conn, "tracks", "channels", "INTEGER NOT NULL DEFAULT 2")?;
+    ensure_column(conn, "tracks", "year", "INTEGER")?;
+    ensure_column(conn, "tracks", "label", "TEXT")?;
+    ensure_column(conn, "tracks", "root_id", "INTEGER")?;
+    ensure_column(conn, "tracks", "dynamic_range", "REAL")?;
+    ensure_column(conn, "tracks", "play_count", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column(conn, "tracks", "is_favorite", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column(conn, "tracks", "is_banned", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column(
+        conn,
+        "tracks",
+        "composer_id",
+        "INTEGER REFERENCES people(id) ON DELETE SET NULL",
+    )?;
+    ensure_column(conn, "tracks", "composer_name", "TEXT")?;
+    ensure_column(conn, "tracks", "work_id", "INTEGER")?;
+    ensure_column(conn, "tracks", "work_title", "TEXT")?;
+    ensure_column(conn, "tracks", "movement_no", "INTEGER")?;
+    ensure_column(conn, "tracks", "movement_title", "TEXT")?;
+
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS works (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            title TEXT NOT NULL,
+            norm_title TEXT NOT NULL,
+            composer_id INTEGER REFERENCES people(id) ON DELETE SET NULL,
+            composer_name TEXT NOT NULL,
+            catalog_no TEXT,
+            musical_key TEXT,
+            UNIQUE(norm_title, composer_name)
+        );
+
+        CREATE TABLE IF NOT EXISTS performances (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            work_id INTEGER NOT NULL REFERENCES works(id) ON DELETE CASCADE,
+            album_id INTEGER NOT NULL REFERENCES albums(id) ON DELETE CASCADE,
+            version_id INTEGER NOT NULL REFERENCES album_versions(id) ON DELETE CASCADE,
+            conductor TEXT,
+            ensemble TEXT,
+            recording_year INTEGER,
+            format_badge TEXT NOT NULL,
+            UNIQUE(work_id, album_id, version_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS tags (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL UNIQUE
+        );
+
+        CREATE TABLE IF NOT EXISTS entity_tags (
+            entity_type TEXT NOT NULL,
+            entity_id INTEGER NOT NULL,
+            tag_id INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+            PRIMARY KEY (entity_type, entity_id, tag_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS bookmarks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            route_json TEXT NOT NULL,
+            focus_json TEXT NOT NULL,
+            created_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS smart_playlists (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            profile_id INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+            name TEXT NOT NULL,
+            focus_json TEXT NOT NULL,
+            created_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS radio_stations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            stream_url TEXT NOT NULL UNIQUE,
+            country TEXT NOT NULL DEFAULT '',
+            codec TEXT NOT NULL DEFAULT '',
+            bitrate INTEGER NOT NULL DEFAULT 0,
+            tags TEXT NOT NULL DEFAULT '',
+            is_favorite INTEGER NOT NULL DEFAULT 0,
+            added_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS metadata_cache (
+            cache_key TEXT PRIMARY KEY,
+            provider TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            fetched_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS track_lyrics (
+            track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
+            synced_lrc TEXT,
+            plain_lyrics TEXT,
+            fetched_at INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_tracks_codec_rate ON tracks(codec, sample_rate, bit_depth);
+        CREATE INDEX IF NOT EXISTS idx_tracks_year ON tracks(year);
+        CREATE INDEX IF NOT EXISTS idx_tracks_genre_year ON tracks(genre, year, codec, album_id);
+        CREATE INDEX IF NOT EXISTS idx_tracks_dr ON tracks(dynamic_range);
+        CREATE INDEX IF NOT EXISTS idx_tracks_label ON tracks(label);
+        CREATE INDEX IF NOT EXISTS idx_tracks_composer ON tracks(composer_id);
+        CREATE INDEX IF NOT EXISTS idx_tracks_work ON tracks(work_id);
+        CREATE INDEX IF NOT EXISTS idx_tracks_root ON tracks(root_id);
+        CREATE INDEX IF NOT EXISTS idx_tracks_fav_play ON tracks(is_favorite, play_count);
+        CREATE INDEX IF NOT EXISTS idx_credits_entity ON credits(entity_type, entity_id);
+        CREATE INDEX IF NOT EXISTS idx_credits_person ON credits(person_id);
+        CREATE INDEX IF NOT EXISTS idx_entity_tags_tag ON entity_tags(tag_id, entity_type, entity_id);
+        CREATE INDEX IF NOT EXISTS idx_performances_work ON performances(work_id);
+
+        UPDATE tracks
+        SET
+            codec = COALESCE((SELECT f.codec FROM files f WHERE f.id = tracks.file_id), ''),
+            sample_rate = COALESCE((SELECT f.sample_rate FROM files f WHERE f.id = tracks.file_id), 44100),
+            bit_depth = COALESCE((SELECT f.bit_depth FROM files f WHERE f.id = tracks.file_id), 16),
+            channels = COALESCE((SELECT f.channels FROM files f WHERE f.id = tracks.file_id), 2),
+            root_id = (SELECT f.root_id FROM files f WHERE f.id = tracks.file_id),
+            year = (SELECT a.year FROM albums a WHERE a.id = tracks.album_id),
+            dynamic_range = (SELECT aa.dynamic_range FROM audio_analysis aa WHERE aa.track_id = tracks.id)
+        WHERE codec = '';
+
+        PRAGMA user_version = 4;",
+    )
+    .map_err(db_err)
 }
 
 fn migrate_v3(conn: &Connection) -> CoreResult<()> {

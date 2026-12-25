@@ -1,6 +1,6 @@
 use super::{album_card, artwork_box, fmt_duration};
 use crate::theme::Palette;
-use gpui_kit::*;
+use gpui_kit::{prelude::FluentBuilder, *};
 use retrono_core::ArtistDetail;
 use std::path::PathBuf;
 
@@ -8,6 +8,7 @@ pub fn render_artist_detail(
     detail: &ArtistDetail,
     palette: Palette,
     on_open_album: impl Fn(i64, &mut Window, &mut App) + Clone + 'static,
+    on_open_work: impl Fn(i64, &mut Window, &mut App) + Clone + 'static,
     on_play: impl Fn(Vec<PathBuf>, usize, &mut Window, &mut App) + Clone + 'static,
 ) -> impl IntoElement {
     let artist = &detail.summary;
@@ -108,6 +109,56 @@ pub fn render_artist_detail(
                         ),
                 ),
         )
+        .when_some(detail.bio.clone(), |el, bio| {
+            el.child(
+                div()
+                    .p_4()
+                    .rounded_lg()
+                    .bg(palette.bg_surface)
+                    .border_1()
+                    .border_color(palette.border_subtle)
+                    .text_sm()
+                    .text_color(palette.text_secondary)
+                    .child(bio),
+            )
+        })
+        .when(!detail.compositions.is_empty(), |el| {
+            let mut wr = div().flex().flex_wrap().gap_2();
+            for (i, wk) in detail.compositions.iter().enumerate() {
+                let wid = wk.id;
+                let cb_w = on_open_work.clone();
+                wr = wr.child(
+                    div()
+                        .id(("art-wk", i))
+                        .px_3()
+                        .py_1p5()
+                        .rounded_md()
+                        .bg(palette.bg_surface)
+                        .border_1()
+                        .border_color(palette.border_subtle)
+                        .text_xs()
+                        .text_color(palette.accent_primary)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(palette.bg_hover))
+                        .on_click(move |_, w, cx| cb_w(wid, w, cx))
+                        .child(wk.title.clone()),
+                );
+            }
+            el.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(palette.text_primary)
+                            .child("Compositions"),
+                    )
+                    .child(wr),
+            )
+        })
         .child(
             div()
                 .flex()
@@ -122,6 +173,42 @@ pub fn render_artist_detail(
                 )
                 .child(albums_grid),
         )
+        .when(!detail.credits.is_empty(), |el| {
+            let mut cr = div().flex().flex_col().gap_1();
+            for (i, c) in detail.credits.iter().take(20).enumerate() {
+                let aid = c.album_id;
+                let cb_a = on_open_album.clone();
+                cr = cr.child(
+                    div()
+                        .id(("art-cr", i))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .px_3()
+                        .py_1p5()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(palette.bg_hover))
+                        .on_click(move |_, w, cx| cb_a(aid, w, cx))
+                        .child(div().text_xs().text_color(palette.accent_primary).child(c.album_title.clone()))
+                        .child(div().text_xs().text_color(palette.text_secondary).child(c.role_name.clone())),
+                );
+            }
+            el.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(palette.text_primary)
+                            .child("Credits"),
+                    )
+                    .child(cr),
+            )
+        })
         .child(
             div()
                 .flex()

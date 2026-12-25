@@ -1,18 +1,21 @@
 use super::{artwork_box, fmt_duration};
 use crate::{icons::icon, theme::Palette};
 use gpui_kit::{assets::IconName, prelude::FluentBuilder, *};
-use retrono_core::AlbumDetail;
+use retrono_core::{AlbumDetail, TagSummary};
 use std::path::PathBuf;
 
 #[allow(clippy::too_many_arguments)]
 pub fn render_album_detail(
     detail: &AlbumDetail,
+    all_tags: &[TagSummary],
     palette: Palette,
     on_play: impl Fn(Vec<PathBuf>, usize, &mut Window, &mut App) + Clone + 'static,
     on_play_next: impl Fn(Vec<PathBuf>, &mut Window, &mut App) + 'static,
     on_add_queue: impl Fn(Vec<PathBuf>, &mut Window, &mut App) + 'static,
     on_listen_later: impl Fn(i64, &mut Window, &mut App) + 'static,
-    on_open_artist: impl Fn(i64, &mut Window, &mut App) + 'static,
+    on_open_artist: impl Fn(i64, &mut Window, &mut App) + Clone + 'static,
+    on_open_work: impl Fn(i64, &mut Window, &mut App) + Clone + 'static,
+    on_toggle_tag: impl Fn(i64, i64, &mut Window, &mut App) + Clone + 'static,
     on_select_version: impl Fn(i64, i64, &mut Window, &mut App) + Clone + 'static,
     on_set_primary: impl Fn(i64, i64, &mut Window, &mut App) + Clone + 'static,
 ) -> impl IntoElement {
@@ -213,7 +216,8 @@ pub fn render_album_detail(
                                 .text_color(palette.text_primary)
                                 .child(album.title.clone()),
                         )
-                        .child(
+                        .child({
+                            let cb_art = on_open_artist.clone();
                             div()
                                 .id("ad-artist-link")
                                 .flex()
@@ -221,10 +225,10 @@ pub fn render_album_detail(
                                 .text_color(palette.accent_primary)
                                 .when_some(album.artist_id, |el, aid| {
                                     el.cursor_pointer()
-                                        .on_click(move |_, w, cx| on_open_artist(aid, w, cx))
+                                        .on_click(move |_, w, cx| cb_art(aid, w, cx))
                                 })
-                                .child(album.artist_name.clone()),
-                        )
+                                .child(album.artist_name.clone())
+                        })
                         .child(
                             div()
                                 .text_xs()
@@ -338,6 +342,121 @@ pub fn render_album_detail(
                 .p_6()
                 .gap_4()
                 .when(detail.versions.len() > 1, |el| el.child(versions_bar))
-                .child(track_list),
+                .when(!all_tags.is_empty(), |el| {
+                    let mut tg_row = div().flex().flex_wrap().items_center().gap_1p5();
+                    for (ti, tg) in all_tags.iter().enumerate() {
+                        let applied = detail.tags.iter().any(|x| x.id == tg.id);
+                        let aid = album.id;
+                        let tid = tg.id;
+                        let cb_tg = on_toggle_tag.clone();
+                        tg_row = tg_row.child(
+                            div()
+                                .id(("ad-tg", ti))
+                                .px_2()
+                                .py_0p5()
+                                .rounded_full()
+                                .cursor_pointer()
+                                .text_xs()
+                                .when(applied, |e| {
+                                    e.bg(palette.accent_primary).text_color(rgb(0xFFFFFF))
+                                })
+                                .when(!applied, |e| {
+                                    e.bg(palette.bg_surface)
+                                        .border_1()
+                                        .border_color(palette.border_subtle)
+                                        .text_color(palette.text_secondary)
+                                        .hover(|s| s.bg(palette.bg_hover))
+                                })
+                                .on_click(move |_, w, cx| cb_tg(aid, tid, w, cx))
+                                .child(format!("#{}", tg.name)),
+                        );
+                    }
+                    el.child(tg_row)
+                })
+                .when(!detail.works.is_empty(), |el| {
+                    let mut w_row = div().flex().flex_wrap().gap_2();
+                    for (wi, wk) in detail.works.iter().enumerate() {
+                        let wid = wk.work_id;
+                        let cb_w = on_open_work.clone();
+                        w_row = w_row.child(
+                            div()
+                                .id(("ad-wk", wi))
+                                .px_2p5()
+                                .py_1()
+                                .rounded_md()
+                                .bg(palette.bg_surface)
+                                .border_1()
+                                .border_color(palette.border_subtle)
+                                .text_xs()
+                                .text_color(palette.accent_primary)
+                                .when(wid > 0, |e| {
+                                    e.cursor_pointer()
+                                        .hover(|s| s.bg(palette.bg_hover))
+                                        .on_click(move |_, w, cx| cb_w(wid, w, cx))
+                                })
+                                .child(format!("{} · {}", wk.work_title, wk.composer_name)),
+                        );
+                    }
+                    el.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(palette.text_secondary)
+                                    .child("COMPOSITIONS / WORKS"),
+                            )
+                            .child(w_row),
+                    )
+                })
+                .child(track_list)
+                .when(!detail.credits.is_empty(), |el| {
+                    let mut cr_row = div().flex().flex_wrap().gap_2();
+                    for (ci, c) in detail.credits.iter().enumerate() {
+                        let pid = c.person_id;
+                        let cb_a = on_open_artist.clone();
+                        cr_row = cr_row.child(
+                            div()
+                                .id(("ad-cr", ci))
+                                .px_2p5()
+                                .py_1()
+                                .rounded_md()
+                                .bg(palette.bg_surface)
+                                .border_1()
+                                .border_color(palette.border_subtle)
+                                .text_xs()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(palette.bg_hover))
+                                .on_click(move |_, w, cx| cb_a(pid, w, cx))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .gap_1()
+                                        .child(div().text_color(palette.accent_primary).child(c.person_name.clone()))
+                                        .child(div().text_color(palette.text_secondary).child(format!("({})", c.role_name))),
+                                ),
+                        );
+                    }
+                    el.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .pt_3()
+                            .border_t_1()
+                            .border_color(palette.border_subtle)
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(palette.text_secondary)
+                                    .child("CREDITS"),
+                            )
+                            .child(cr_row),
+                    )
+                }),
         )
 }

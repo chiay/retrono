@@ -28,6 +28,7 @@ impl Render for QueueDragPreview {
 #[allow(clippy::too_many_arguments)]
 pub fn render_queue_panel(
     queue: &QueueSnapshot,
+    local_radio_enabled: bool,
     palette: Palette,
     on_jump: impl Fn(usize, &mut Window, &mut App) + Clone + 'static,
     on_remove: impl Fn(usize, &mut Window, &mut App) + Clone + 'static,
@@ -35,6 +36,7 @@ pub fn render_queue_panel(
     on_clear: impl Fn(&mut Window, &mut App) + 'static,
     on_shuffle: impl Fn(&mut Window, &mut App) + 'static,
     on_repeat: impl Fn(&mut Window, &mut App) + 'static,
+    on_toggle_local_radio: impl Fn(&mut Window, &mut App) + 'static,
     on_sleep_cycle: impl Fn(&mut Window, &mut App) + 'static,
     on_save_playlist: impl Fn(&mut Window, &mut App) + 'static,
     on_close: impl Fn(&mut Window, &mut App) + 'static,
@@ -268,6 +270,14 @@ pub fn render_queue_panel(
                             queue.repeat != RepeatMode::Off,
                             palette,
                             on_repeat,
+                        ))
+                        .child(ctrl_chip(
+                            "qp-lr",
+                            IconName::Radio,
+                            Some("Radio"),
+                            local_radio_enabled,
+                            palette,
+                            on_toggle_local_radio,
                         ))
                         .child(
                             div()

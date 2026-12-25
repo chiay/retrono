@@ -27,5 +27,6 @@ pub fn route_icon(route: Route) -> IconName {
         Route::NowPlaying => IconName::Maximize2,
         Route::DisplayMode => IconName::Monitor,
         Route::Dsp => IconName::SlidersHorizontal,
+        Route::CompositionDetail(_) => IconName::BookOpen,
     }
 }

@@ -12,17 +12,22 @@ use crate::{
         albums::render_albums,
         artist_detail::render_artist_detail,
         artists::render_artists,
+        composers::render_composers,
+        compositions::{render_compositions, render_work_detail},
         dsp::render_dsp,
         empty_state,
+        focus_bar::render_focus_bar,
         folders::render_folders,
         genres::render_genres,
         history::render_history,
         home::render_home,
         listen_later::render_listen_later,
+        live_radio::render_live_radio,
         now_playing::{NowPlayingTab, render_display_mode, render_now_playing},
         playlists::render_playlists,
         search::render_search_results,
         settings::render_settings,
+        tags::render_tags,
         tracks::render_tracks,
     },
 };
@@ -37,9 +42,10 @@ use gpui_kit::{
 };
 use retrono_core::{
     AlbumDetail, AlbumSummary, ArtistDetail, ArtistSummary, CoreCommand, CoreEvent, DeviceInfo,
-    DspConfig, DspPreset, DspStageKind, FolderEntry, LibrarySnapshot, OpraProfile,
-    PlayActionPrefs, PlaybackState, QueueSnapshot, Route, SearchResults, ThemeMode, TrackRow,
-    UserStateSnapshot, VolumeLevelingConfig,
+    DspConfig, DspPreset, DspStageKind, FocusLogic, FocusQuery, FocusResult, FolderEntry,
+    GraphStateSnapshot, LibrarySnapshot, NowPlayingEnrichment, OpraProfile, PlayActionPrefs,
+    PlaybackState, QueueSnapshot, RadioStation, Route, SearchResults, ThemeMode, TrackRow,
+    UserStateSnapshot, VolumeLevelingConfig, WorkDetail,
 };
 use retrono_server::CoreHandle;
 use std::path::PathBuf;
@@ -52,6 +58,7 @@ enum ActivePopover {
     SignalPath,
     Devices,
     Queue,
+    Bookmarks,
 }
 
 const SLEEP_CYCLE_MINS: &[Option<u64>] = &[None, Some(15), Some(30), Some(60)];
@@ -221,6 +228,18 @@ pub struct ShellView {
     opra_results: Vec<OpraProfile>,
     opra_total: usize,
     opra_syncing: bool,
+    graph: GraphStateSnapshot,
+    focus_open: bool,
+    focus_query: FocusQuery,
+    focus_result: Option<FocusResult>,
+    work_detail: Option<WorkDetail>,
+    selected_tag_id: Option<i64>,
+    tagged_albums: Vec<AlbumSummary>,
+    tagged_tracks: Vec<TrackRow>,
+    new_tag_input: Entity<InputState>,
+    radio_search_input: Entity<InputState>,
+    radio_directory: Vec<RadioStation>,
+    np_enrichment: Option<NowPlayingEnrichment>,
     album_detail: Option<AlbumDetail>,
     artist_detail: Option<ArtistDetail>,
     folder_current: Option<PathBuf>,
@@ -298,6 +317,8 @@ impl ShellView {
         });
 
         let opra_search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search headphones..."));
+        let new_tag_input = cx.new(|cx| InputState::new(window, cx).placeholder("New tag name..."));
+        let radio_search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search radio..."));
         let cmd_opra = core.cmd_tx.clone();
         let opra_sub = cx.subscribe(&opra_search_input, move |_, state, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change | InputEvent::PressEnter { .. }) {
@@ -343,6 +364,30 @@ impl ShellView {
                                 view.opra_syncing = syncing;
                                 view.opra_total = total;
                                 view.opra_results = results;
+                            }
+                            CoreEvent::GraphStateUpdated(graph) => {
+                                view.graph = graph;
+                            }
+                            CoreEvent::FocusResultsLoaded(res) => {
+                                view.focus_result = Some(res);
+                            }
+                            CoreEvent::WorkDetailLoaded(detail) => {
+                                view.work_detail = Some(detail);
+                            }
+                            CoreEvent::TagItemsLoaded {
+                                tag_id,
+                                albums,
+                                tracks,
+                            } => {
+                                view.selected_tag_id = Some(tag_id);
+                                view.tagged_albums = albums;
+                                view.tagged_tracks = tracks;
+                            }
+                            CoreEvent::RadioDirectoryLoaded(stations) => {
+                                view.radio_directory = stations;
+                            }
+                            CoreEvent::NowPlayingEnriched(enr) => {
+                                view.np_enrichment = Some(enr);
                             }
                             CoreEvent::DevicesUpdated(devices) => view.devices = devices,
                             CoreEvent::LibraryUpdated(snapshot) => {
@@ -440,6 +485,18 @@ impl ShellView {
             opra_results: Vec::new(),
             opra_total: 0,
             opra_syncing: false,
+            graph: GraphStateSnapshot::default(),
+            focus_open: false,
+            focus_query: FocusQuery::default(),
+            focus_result: None,
+            work_detail: None,
+            selected_tag_id: None,
+            tagged_albums: Vec::new(),
+            tagged_tracks: Vec::new(),
+            new_tag_input,
+            radio_search_input,
+            radio_directory: Vec::new(),
+            np_enrichment: None,
             album_detail: None,
             artist_detail: None,
             folder_current: None,
@@ -495,6 +552,7 @@ impl ShellView {
                 version_id: None,
             }),
             Route::ArtistDetail(id) => self.send_cmd(CoreCommand::LoadArtistDetail(id)),
+            Route::CompositionDetail(id) => self.send_cmd(CoreCommand::LoadWorkDetail(id)),
             _ => {}
         }
         cx.notify();
@@ -595,15 +653,95 @@ impl ShellView {
         let _ = self.core.cmd_tx.send(cmd);
     }
 
+    fn render_focus_header(&self, palette: Palette, view: WeakEntity<Self>) -> AnyElement {
+        let decades = self
+            .focus_result
+            .as_ref()
+            .filter(|_| !self.focus_query.is_empty())
+            .map(|r| r.decades.as_slice())
+            .unwrap_or(&self.graph.facets.decades);
+        let v_tog = view.clone();
+        let v_fac = view.clone();
+        let v_log = view.clone();
+        let v_clr = view.clone();
+        let v_bm = view.clone();
+        let v_sp = view;
+        render_focus_bar(
+            self.focus_open,
+            &self.focus_query,
+            &self.graph.facets,
+            decades,
+            palette,
+            move |_, cx| {
+                let _ = v_tog.update(cx, |this, cx| {
+                    this.focus_open = !this.focus_open;
+                    cx.notify();
+                });
+            },
+            move |facet, _, cx| {
+                let _ = v_fac.update(cx, |this, cx| {
+                    this.focus_query.cycle_facet(facet);
+                    if this.focus_query.is_empty() {
+                        this.focus_result = None;
+                    } else {
+                        this.send_cmd(CoreCommand::ApplyFocus(this.focus_query.clone()));
+                    }
+                    cx.notify();
+                });
+            },
+            move |_, cx| {
+                let _ = v_log.update(cx, |this, cx| {
+                    this.focus_query.logic = match this.focus_query.logic {
+                        FocusLogic::And => FocusLogic::Or,
+                        FocusLogic::Or => FocusLogic::And,
+                    };
+                    if !this.focus_query.is_empty() {
+                        this.send_cmd(CoreCommand::ApplyFocus(this.focus_query.clone()));
+                    }
+                    cx.notify();
+                });
+            },
+            move |_, cx| {
+                let _ = v_clr.update(cx, |this, cx| {
+                    this.focus_query = FocusQuery::default();
+                    this.focus_result = None;
+                    cx.notify();
+                });
+            },
+            move |_, cx| {
+                let _ = v_bm.update(cx, |this, _| {
+                    let count = this.graph.bookmarks.len() + 1;
+                    this.send_cmd(CoreCommand::SaveBookmark {
+                        name: format!("Bookmark {count}"),
+                        route: this.route,
+                        focus: this.focus_query.clone(),
+                    });
+                });
+            },
+            move |_, cx| {
+                let _ = v_sp.update(cx, |this, _| {
+                    let count = this.graph.smart_playlists.len() + 1;
+                    this.send_cmd(CoreCommand::SaveSmartPlaylist {
+                        name: format!("Smart Playlist {count}"),
+                        focus: this.focus_query.clone(),
+                    });
+                });
+            },
+        )
+        .into_any_element()
+    }
+
     fn render_content(&self, palette: Palette, cx: &mut Context<Self>) -> AnyElement {
         let view = cx.entity().downgrade();
         match self.route {
             Route::Home => {
                 let v_add = view.clone();
                 let v_scan = view.clone();
-                let v_alb = view;
+                let v_alb = view.clone();
+                let v_mix = view;
                 render_home(
                     &self.library,
+                    &self.graph.daily_mixes,
                     palette,
                     move |_, cx| {
                         let _ = v_add.update(cx, |this, cx| this.prompt_add_folder(cx));
@@ -614,22 +752,95 @@ impl ShellView {
                     move |album_id, _, cx| {
                         let _ = v_alb.update(cx, |this, cx| this.navigate(Route::AlbumDetail(album_id), cx));
                     },
+                    move |mix_id, _, cx| {
+                        let _ = v_mix.update(cx, |this, _| this.send_cmd(CoreCommand::PlayDailyMix(mix_id)));
+                    },
                 )
                 .into_any_element()
             }
             Route::Albums => {
+                let focus_el = self.render_focus_header(palette, view.clone());
+                let albums_src: Arc<[AlbumSummary]> = match self.focus_result.as_ref() {
+                    Some(res) if !self.focus_query.is_empty() => Arc::from(res.albums.as_slice()),
+                    _ => self.albums_arc.clone(),
+                };
                 let v_alb = view;
-                render_albums(self.albums_arc.clone(), palette, move |album_id, _, cx| {
-                    let _ = v_alb.update(cx, |this, cx| this.navigate(Route::AlbumDetail(album_id), cx));
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .child(div().px_6().pt_4().child(focus_el))
+                    .child(render_albums(albums_src, palette, move |album_id, _, cx| {
+                        let _ = v_alb.update(cx, |this, cx| this.navigate(Route::AlbumDetail(album_id), cx));
+                    }))
+                    .into_any_element()
+            }
+            Route::Tracks => {
+                let focus_el = self.render_focus_header(palette, view.clone());
+                let (tracks_src, paths_src): (Arc<[TrackRow]>, Arc<[PathBuf]>) =
+                    match self.focus_result.as_ref() {
+                        Some(res) if !self.focus_query.is_empty() => (
+                            Arc::from(res.tracks.as_slice()),
+                            Arc::from(res.tracks.iter().map(|t| t.path.clone()).collect::<Vec<_>>()),
+                        ),
+                        _ => (self.tracks_arc.clone(), self.track_paths_arc.clone()),
+                    };
+                let v_play = view;
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .child(div().px_6().pt_4().child(focus_el))
+                    .child(render_tracks(
+                        tracks_src,
+                        paths_src,
+                        palette,
+                        move |paths, idx, _, cx| {
+                            let _ = v_play.update(cx, |this, _| {
+                                this.send_cmd(CoreCommand::PlayTracks {
+                                    paths,
+                                    start_index: idx,
+                                });
+                            });
+                        },
+                    ))
+                    .into_any_element()
+            }
+            Route::Artists => {
+                let v_art = view;
+                render_artists(self.artists_arc.clone(), palette, move |artist_id, _, cx| {
+                    let _ = v_art.update(cx, |this, cx| this.navigate(Route::ArtistDetail(artist_id), cx));
                 })
                 .into_any_element()
             }
-            Route::Tracks => {
+            Route::Composers => {
+                let v_art = view;
+                render_composers(&self.graph.composers, palette, move |pid, _, cx| {
+                    let _ = v_art.update(cx, |this, cx| this.navigate(Route::ArtistDetail(pid), cx));
+                })
+                .into_any_element()
+            }
+            Route::Compositions => {
+                let v_wk = view;
+                render_compositions(&self.graph.works, palette, move |wid, _, cx| {
+                    let _ = v_wk.update(cx, |this, cx| this.navigate(Route::CompositionDetail(wid), cx));
+                })
+                .into_any_element()
+            }
+            Route::CompositionDetail(_) => {
+                let Some(detail) = self.work_detail.as_ref() else {
+                    return empty_state("Loading Composition...", "", palette).into_any_element();
+                };
+                let v_alb = view.clone();
                 let v_play = view;
-                render_tracks(
-                    self.tracks_arc.clone(),
-                    self.track_paths_arc.clone(),
+                render_work_detail(
+                    detail,
                     palette,
+                    move |aid, _, cx| {
+                        let _ = v_alb.update(cx, |this, cx| this.navigate(Route::AlbumDetail(aid), cx));
+                    },
                     move |paths, idx, _, cx| {
                         let _ = v_play.update(cx, |this, _| {
                             this.send_cmd(CoreCommand::PlayTracks {
@@ -641,11 +852,73 @@ impl ShellView {
                 )
                 .into_any_element()
             }
-            Route::Artists => {
-                let v_art = view;
-                render_artists(self.artists_arc.clone(), palette, move |artist_id, _, cx| {
-                    let _ = v_art.update(cx, |this, cx| this.navigate(Route::ArtistDetail(artist_id), cx));
-                })
+            Route::Tags => {
+                let v_cr = view.clone();
+                let v_sel = view.clone();
+                let v_del = view.clone();
+                let v_alb = view.clone();
+                let v_play = view;
+                render_tags(
+                    &self.graph.tags,
+                    self.selected_tag_id,
+                    &self.tagged_albums,
+                    &self.tagged_tracks,
+                    &self.new_tag_input,
+                    palette,
+                    move |_, cx| {
+                        let _ = v_cr.update(cx, |this, cx| {
+                            let name = this.new_tag_input.read(cx).value().to_string();
+                            if !name.trim().is_empty() {
+                                this.send_cmd(CoreCommand::CreateTag(name));
+                            }
+                        });
+                    },
+                    move |tid, _, cx| {
+                        let _ = v_sel.update(cx, |this, _| this.send_cmd(CoreCommand::LoadTagItems(tid)));
+                    },
+                    move |tid, _, cx| {
+                        let _ = v_del.update(cx, |this, _| this.send_cmd(CoreCommand::DeleteTag(tid)));
+                    },
+                    move |aid, _, cx| {
+                        let _ = v_alb.update(cx, |this, cx| this.navigate(Route::AlbumDetail(aid), cx));
+                    },
+                    move |paths, idx, _, cx| {
+                        let _ = v_play.update(cx, |this, _| {
+                            this.send_cmd(CoreCommand::PlayTracks {
+                                paths,
+                                start_index: idx,
+                            });
+                        });
+                    },
+                )
+                .into_any_element()
+            }
+            Route::LiveRadio => {
+                let v_srch = view.clone();
+                let v_fav = view.clone();
+                let v_add = view;
+                render_live_radio(
+                    &self.graph.radio_stations,
+                    &self.radio_directory,
+                    &self.radio_search_input,
+                    palette,
+                    move |_, cx| {
+                        let _ = v_srch.update(cx, |this, cx| {
+                            let q = this.radio_search_input.read(cx).value().to_string();
+                            this.send_cmd(CoreCommand::SearchRadio(q));
+                        });
+                    },
+                    move |id, _, cx| {
+                        let _ = v_fav.update(cx, |this, _| {
+                            this.send_cmd(CoreCommand::ToggleRadioFavorite(id));
+                        });
+                    },
+                    move |name, stream_url, _, cx| {
+                        let _ = v_add.update(cx, |this, _| {
+                            this.send_cmd(CoreCommand::AddCustomRadio { name, stream_url });
+                        });
+                    },
+                )
                 .into_any_element()
             }
             Route::Genres => render_genres(&self.library.genres, palette).into_any_element(),
@@ -666,10 +939,23 @@ impl ShellView {
                 .into_any_element()
             }
             Route::Playlists => {
-                let v_pl = view;
-                render_playlists(&self.user_state.playlists, palette, move |id, _, cx| {
-                    let _ = v_pl.update(cx, |this, _| this.send_cmd(CoreCommand::PlayPlaylist(id)));
-                })
+                let v_pl = view.clone();
+                let v_sp = view.clone();
+                let v_spd = view;
+                render_playlists(
+                    &self.user_state.playlists,
+                    &self.graph.smart_playlists,
+                    palette,
+                    move |id, _, cx| {
+                        let _ = v_pl.update(cx, |this, _| this.send_cmd(CoreCommand::PlayPlaylist(id)));
+                    },
+                    move |id, _, cx| {
+                        let _ = v_sp.update(cx, |this, _| this.send_cmd(CoreCommand::PlaySmartPlaylist(id)));
+                    },
+                    move |id, _, cx| {
+                        let _ = v_spd.update(cx, |this, _| this.send_cmd(CoreCommand::DeleteSmartPlaylist(id)));
+                    },
+                )
                 .into_any_element()
             }
             Route::ListenLater => {
@@ -714,6 +1000,7 @@ impl ShellView {
                 let v_hov = view;
                 render_now_playing(
                     &self.playback,
+                    self.np_enrichment.as_ref(),
                     self.now_playing_tab,
                     self.waveform_hover_ratio,
                     palette,
@@ -749,10 +1036,13 @@ impl ShellView {
                 let v_add = view.clone();
                 let v_ll = view.clone();
                 let v_art = view.clone();
+                let v_wk = view.clone();
+                let v_tg = view.clone();
                 let v_ver = view.clone();
                 let v_prim = view;
                 render_album_detail(
                     detail,
+                    &self.graph.tags,
                     palette,
                     move |paths, idx, _, cx| {
                         let _ = v_play.update(cx, |this, _| {
@@ -779,6 +1069,18 @@ impl ShellView {
                     move |aid, _, cx| {
                         let _ = v_art.update(cx, |this, cx| this.navigate(Route::ArtistDetail(aid), cx));
                     },
+                    move |wid, _, cx| {
+                        let _ = v_wk.update(cx, |this, cx| this.navigate(Route::CompositionDetail(wid), cx));
+                    },
+                    move |aid, tid, _, cx| {
+                        let _ = v_tg.update(cx, |this, _| {
+                            this.send_cmd(CoreCommand::ToggleEntityTag {
+                                entity_type: "album".into(),
+                                entity_id: aid,
+                                tag_id: tid,
+                            });
+                        });
+                    },
                     move |album_id, ver_id, _, cx| {
                         let _ = v_ver.update(cx, |this, _| {
                             this.send_cmd(CoreCommand::LoadAlbumDetail {
@@ -803,12 +1105,16 @@ impl ShellView {
                     return empty_state("Loading Artist...", "", palette).into_any_element();
                 };
                 let v_alb = view.clone();
+                let v_wk = view.clone();
                 let v_play = view;
                 render_artist_detail(
                     detail,
                     palette,
                     move |album_id, _, cx| {
                         let _ = v_alb.update(cx, |this, cx| this.navigate(Route::AlbumDetail(album_id), cx));
+                    },
+                    move |wid, _, cx| {
+                        let _ = v_wk.update(cx, |this, cx| this.navigate(Route::CompositionDetail(wid), cx));
                     },
                     move |paths, idx, _, cx| {
                         let _ = v_play.update(cx, |this, _| {
@@ -853,6 +1159,7 @@ impl ShellView {
                 let v_lvl = view.clone();
                 let v_xf = view.clone();
                 let v_pa = view.clone();
+                let v_meta = view.clone();
                 let v_sw = view.clone();
                 let v_cp = view;
                 let profile_count = self.user_state.profiles.len();
@@ -866,6 +1173,7 @@ impl ShellView {
                     self.analysis_total,
                     &self.queue.volume_leveling,
                     self.queue.crossfade_secs,
+                    &self.graph.metadata_settings,
                     &self.user_state,
                     palette,
                     move |_, cx| {
@@ -897,6 +1205,11 @@ impl ShellView {
                                 album: act,
                                 ..this.user_state.play_actions
                             }));
+                        });
+                    },
+                    move |settings, _, cx| {
+                        let _ = v_meta.update(cx, |this, _| {
+                            this.send_cmd(CoreCommand::SetMetadataSettings(settings));
                         });
                     },
                     move |id, _, cx| {
@@ -1055,8 +1368,12 @@ impl Render for ShellView {
         let view_q_clr = view.clone();
         let view_q_shuf = view.clone();
         let view_q_rep = view.clone();
+        let view_q_lr = view.clone();
         let view_q_sleep = view.clone();
         let view_q_save = view.clone();
+        let view_bm_btn = view.clone();
+        let view_bm_open = view.clone();
+        let view_bm_del = view.clone();
         let view_q_close = view;
 
         let can_back = !self.back_stack.is_empty();
@@ -1119,6 +1436,7 @@ impl Render for ShellView {
             ActivePopover::Queue => Some(
                 render_queue_panel(
                     &self.queue,
+                    self.graph.local_radio_enabled,
                     palette,
                     move |idx, _, cx| {
                         let _ = view_q_jump.update(cx, |this, _| {
@@ -1151,6 +1469,11 @@ impl Render for ShellView {
                         });
                     },
                     move |_, cx| {
+                        let _ = view_q_lr.update(cx, |this, _| {
+                            this.send_cmd(CoreCommand::ToggleLocalRadio);
+                        });
+                    },
+                    move |_, cx| {
                         let _ = view_q_sleep.update(cx, |this, _| {
                             this.sleep_idx = (this.sleep_idx + 1) % SLEEP_CYCLE_MINS.len();
                             this.send_cmd(CoreCommand::SetSleepTimer(SLEEP_CYCLE_MINS[this.sleep_idx]));
@@ -1172,6 +1495,82 @@ impl Render for ShellView {
                 )
                 .into_any_element(),
             ),
+            ActivePopover::Bookmarks => {
+                let mut col = div()
+                    .w(px(300.0))
+                    .occlude()
+                    .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+                    .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
+                    .p_3()
+                    .rounded_lg()
+                    .bg(palette.bg_surface)
+                    .border_1()
+                    .border_color(palette.border_subtle)
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(palette.text_primary)
+                            .child("Bookmarks"),
+                    );
+                if self.graph.bookmarks.is_empty() {
+                    col = col.child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.text_secondary)
+                            .child("Save a Focus view from Albums or Tracks."),
+                    );
+                } else {
+                    for (bi, bm) in self.graph.bookmarks.iter().enumerate() {
+                        let bid = bm.id;
+                        let broute = bm.route;
+                        let bfocus = bm.focus.clone();
+                        let cb_open = view_bm_open.clone();
+                        let cb_del = view_bm_del.clone();
+                        col = col.child(
+                            div()
+                                .id(("bm-item", bi))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .px_2()
+                                .py_1p5()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(palette.bg_hover))
+                                .on_click(move |_, _, cx| {
+                                    let _ = cb_open.update(cx, |this, cx| {
+                                        this.focus_query = bfocus.clone();
+                                        this.focus_open = !this.focus_query.is_empty();
+                                        if !this.focus_query.is_empty() {
+                                            this.send_cmd(CoreCommand::ApplyFocus(this.focus_query.clone()));
+                                        }
+                                        this.toggle_popover(ActivePopover::None, cx);
+                                        this.navigate(broute, cx);
+                                    });
+                                })
+                                .child(div().text_xs().text_color(palette.text_primary).child(bm.name.clone()))
+                                .child(
+                                    div()
+                                        .id(("bm-del", bi))
+                                        .cursor_pointer()
+                                        .on_click(move |_, _, cx| {
+                                            cx.stop_propagation();
+                                            let _ = cb_del.update(cx, |this, _| {
+                                                this.send_cmd(CoreCommand::DeleteBookmark(bid));
+                                            });
+                                        })
+                                        .child(icon(IconName::X, 12.0, palette.text_secondary)),
+                                ),
+                        );
+                    }
+                }
+                Some(col.into_any_element())
+            }
         };
 
         let popover_el = popover_card.map(|card| {
@@ -1262,6 +1661,11 @@ impl Render for ShellView {
                                     .items_center()
                                     .gap_1p5()
                                     .child(self.status_entity.clone())
+                                    .child(topbar_icon_btn("tb-bookmarks", IconName::Bookmark, true, palette, move |_, cx| {
+                                        let _ = view_bm_btn.update(cx, |this, cx| {
+                                            this.toggle_popover(ActivePopover::Bookmarks, cx);
+                                        });
+                                    }))
                                     .child(
                                         div()
                                             .flex()

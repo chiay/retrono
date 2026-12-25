@@ -277,6 +277,50 @@ fn parse_audio_file_with_art(
         let genre = tag
             .and_then(|t| t.genre().map(|s| s.to_string()))
             .filter(|s| !s.trim().is_empty());
+        let label = tag
+            .and_then(|t| t.get_string(ItemKey::Label).map(str::to_string))
+            .filter(|s| !s.trim().is_empty());
+        let composer = tag
+            .and_then(|t| t.get_string(ItemKey::Composer).map(str::to_string))
+            .filter(|s| !s.trim().is_empty());
+        let conductor = tag
+            .and_then(|t| t.get_string(ItemKey::Conductor).map(str::to_string))
+            .filter(|s| !s.trim().is_empty());
+        let tag_work = tag
+            .and_then(|t| t.get_string(ItemKey::Work).map(str::to_string))
+            .filter(|s| !s.trim().is_empty());
+        let tag_mov = tag
+            .and_then(|t| t.get_string(ItemKey::Movement).map(str::to_string))
+            .filter(|s| !s.trim().is_empty());
+        let tag_mov_no = tag
+            .and_then(|t| t.get_string(ItemKey::MovementNumber))
+            .and_then(|s| s.trim().parse::<u32>().ok());
+        let parsed_work = crate::classical::parse_work_and_movement(
+            &title,
+            tag_work.as_deref(),
+            tag_mov.as_deref(),
+            tag_mov_no,
+            composer.as_deref(),
+        );
+
+        let mut credits: Vec<(String, String, String)> = Vec::new();
+        if let Some(t) = tag {
+            for (key, category, role) in [
+                (ItemKey::Composer, "Composition", "Composer"),
+                (ItemKey::Conductor, "Performers", "Conductor"),
+                (ItemKey::Lyricist, "Composition", "Lyricist"),
+                (ItemKey::Producer, "Production", "Producer"),
+                (ItemKey::Engineer, "Engineering", "Engineer"),
+                (ItemKey::MixEngineer, "Engineering", "Mix Engineer"),
+                (ItemKey::Remixer, "Production", "Remixer"),
+            ] {
+                if let Some(raw) = t.get_string(key) {
+                    for person in raw.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+                        credits.push((person.to_string(), category.into(), role.into()));
+                    }
+                }
+            }
+        }
         let disc_no = tag.and_then(|t| t.disk()).or(inferred_disc).unwrap_or(1);
         let track_no = tag.and_then(|t| t.track()).unwrap_or(0);
 
@@ -313,6 +357,14 @@ fn parse_audio_file_with_art(
             artwork_sm: art.map(|a| a.path_sm.clone()),
             artwork_lg: art.map(|a| a.path_lg.clone()),
             dominant_rgb: art.map(|a| a.dominant_rgb),
+            label,
+            composer,
+            conductor,
+            ensemble: None,
+            work_title: parsed_work.as_ref().map(|w| w.work_title.clone()),
+            movement_title: parsed_work.as_ref().and_then(|w| w.movement_title.clone()),
+            movement_no: parsed_work.as_ref().and_then(|w| w.movement_no),
+            credits,
         };
         return (Some(file), embedded_art);
     }
@@ -347,6 +399,14 @@ fn parse_audio_file_with_art(
         artwork_sm: dir_art.map(|a| a.path_sm.clone()),
         artwork_lg: dir_art.map(|a| a.path_lg.clone()),
         dominant_rgb: dir_art.map(|a| a.dominant_rgb),
+        label: None,
+        composer: None,
+        conductor: None,
+        ensemble: None,
+        work_title: None,
+        movement_title: None,
+        movement_no: None,
+        credits: Vec::new(),
     };
     (Some(file), None)
 }

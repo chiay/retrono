@@ -1,0 +1,177 @@
+use super::{album_card, fmt_duration};
+use crate::{icons::icon, theme::Palette};
+use gpui_kit::{
+    assets::IconName,
+    component::input::{Input, InputState},
+    prelude::FluentBuilder,
+    *,
+};
+use retrono_core::{AlbumSummary, TagSummary, TrackRow};
+use std::path::PathBuf;
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_tags(
+    tags: &[TagSummary],
+    selected_tag: Option<i64>,
+    tagged_albums: &[AlbumSummary],
+    tagged_tracks: &[TrackRow],
+    new_tag_input: &Entity<InputState>,
+    palette: Palette,
+    on_create: impl Fn(&mut Window, &mut App) + 'static,
+    on_select: impl Fn(i64, &mut Window, &mut App) + Clone + 'static,
+    on_delete: impl Fn(i64, &mut Window, &mut App) + Clone + 'static,
+    on_open_album: impl Fn(i64, &mut Window, &mut App) + Clone + 'static,
+    on_play: impl Fn(Vec<PathBuf>, usize, &mut Window, &mut App) + Clone + 'static,
+) -> impl IntoElement {
+    let mut chip_row = div().flex().flex_wrap().items_center().gap_2();
+    for (i, tg) in tags.iter().enumerate() {
+        let active = selected_tag == Some(tg.id);
+        let id = tg.id;
+        let cb_sel = on_select.clone();
+        let cb_del = on_delete.clone();
+        chip_row = chip_row.child(
+            div()
+                .id(("tg-chip", i))
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .px_3()
+                .py_1p5()
+                .rounded_full()
+                .cursor_pointer()
+                .text_xs()
+                .when(active, |el| {
+                    el.bg(palette.accent_primary).text_color(rgb(0xFFFFFF))
+                })
+                .when(!active, |el| {
+                    el.bg(palette.bg_surface)
+                        .border_1()
+                        .border_color(palette.border_subtle)
+                        .text_color(palette.text_primary)
+                        .hover(|s| s.bg(palette.bg_hover))
+                })
+                .on_click(move |_, w, cx| cb_sel(id, w, cx))
+                .child(format!("#{} ({})", tg.name, tg.item_count))
+                .child(
+                    div()
+                        .id(("tg-del", i))
+                        .cursor_pointer()
+                        .on_click(move |_, w, cx| {
+                            cx.stop_propagation();
+                            cb_del(id, w, cx);
+                        })
+                        .child(icon(
+                            IconName::X,
+                            11.0,
+                            if active {
+                                rgb(0xFFFFFF)
+                            } else {
+                                palette.text_secondary
+                            },
+                        )),
+                ),
+        );
+    }
+
+    let mut albums_grid = div().flex().flex_wrap().gap_3();
+    for (i, a) in tagged_albums.iter().enumerate() {
+        albums_grid = albums_grid.child(album_card(
+            ("tg-alb", i).into(),
+            a,
+            160.0,
+            palette,
+            on_open_album.clone(),
+        ));
+    }
+
+    let paths: Vec<PathBuf> = tagged_tracks.iter().map(|t| t.path.clone()).collect();
+    let mut track_list = div().flex().flex_col().gap_0p5();
+    for (i, t) in tagged_tracks.iter().enumerate() {
+        let cb = on_play.clone();
+        let q = paths.clone();
+        track_list = track_list.child(
+            div()
+                .id(("tg-tr", i))
+                .flex()
+                .items_center()
+                .justify_between()
+                .px_3()
+                .py_1p5()
+                .rounded_sm()
+                .cursor_pointer()
+                .hover(|s| s.bg(palette.bg_hover))
+                .on_click(move |_, w, cx| cb(q.clone(), i, w, cx))
+                .child(div().text_sm().text_color(palette.text_primary).child(t.title.clone()))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(palette.text_secondary)
+                        .child(fmt_duration(t.duration_secs)),
+                ),
+        );
+    }
+
+    div()
+        .id("view-tags")
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .p_6()
+        .gap_5()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_2xl()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(palette.text_primary)
+                        .child("Tags"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .w(px(200.0))
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .bg(palette.bg_surface)
+                                .border_1()
+                                .border_color(palette.border_subtle)
+                                .child(Input::new(new_tag_input).appearance(false)),
+                        )
+                        .child(
+                            div()
+                                .id("tg-create")
+                                .px_3()
+                                .py_1p5()
+                                .rounded_md()
+                                .cursor_pointer()
+                                .bg(palette.accent_primary)
+                                .text_xs()
+                                .text_color(rgb(0xFFFFFF))
+                                .on_click(move |_, w, cx| on_create(w, cx))
+                                .child("Add Tag"),
+                        ),
+                ),
+        )
+        .child(if tags.is_empty() {
+            div()
+                .text_sm()
+                .text_color(palette.text_secondary)
+                .child("Create a tag above, then attach it to albums inside Album Detail.")
+                .into_any_element()
+        } else {
+            chip_row.into_any_element()
+        })
+        .when(!tagged_albums.is_empty(), |el| el.child(albums_grid))
+        .when(!tagged_tracks.is_empty(), |el| el.child(track_list))
+}

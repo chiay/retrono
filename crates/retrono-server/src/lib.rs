@@ -1,12 +1,13 @@
 use retrono_audio::AudioEngine;
 use retrono_core::{
-    CoreCommand, CoreEvent, DspConfig, DspPreset, OpraProfile, OutputConfig, PlayActionPrefs,
-    PlaybackState, QueueEntry, QueueSnapshot, VolumeLevelingConfig, VolumeLevelingMode,
+    CoreCommand, CoreEvent, DspConfig, DspPreset, GraphStateSnapshot,
+    MetadataSettings, OpraProfile, OutputConfig, PlayActionPrefs, PlaybackState, QueueEntry,
+    QueueSnapshot, RadioStation, VolumeLevelingConfig, VolumeLevelingMode,
 };
 use retrono_db::SqliteStore;
 use retrono_dsp::opra::{OPRA_DATABASE_URL, builtin_opra_profiles, parse_opra_jsonl, search_opra};
 use retrono_library::{LibraryManager, analysis::compute_album_lufs, artwork::ArtworkCache};
-use retrono_metadata::Enricher;
+use retrono_metadata::{Enricher, radio_browser::builtin_radio_stations};
 use retrono_transport::TransportManager;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -170,7 +171,9 @@ struct CoreRuntime {
     scan_pending: Arc<AtomicBool>,
     analyzing: Arc<AtomicBool>,
     last_logged_path: Arc<Mutex<Option<PathBuf>>>,
-    _enricher: Enricher,
+    local_radio_enabled: bool,
+    metadata_settings: MetadataSettings,
+    enricher: Enricher,
     _transport: TransportManager,
     evt_tx: flume::Sender<CoreEvent>,
 }
@@ -244,6 +247,25 @@ impl CoreRuntime {
             .map(|txt| parse_opra_jsonl(&txt))
             .filter(|v| !v.is_empty())
             .unwrap_or_else(builtin_opra_profiles);
+        let metadata_settings: MetadataSettings = library
+            .db()
+            .get_pref("metadata_settings_json")
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        let local_radio_enabled = library
+            .db()
+            .get_pref("local_radio_enabled")
+            .ok()
+            .flatten()
+            .is_some_and(|s| s == "1" || s == "true");
+        if library.db().list_radio_stations().unwrap_or_default().is_empty() {
+            for st in builtin_radio_stations() {
+                let _ = library.db().upsert_radio_station(st);
+            }
+        }
+        let enricher = Enricher::with_db(library.db().clone(), metadata_settings.clone());
 
         let watch_db = library.db().clone();
         let watch_tx = evt_tx.clone();
@@ -283,7 +305,9 @@ impl CoreRuntime {
             scan_pending: Arc::new(AtomicBool::new(false)),
             analyzing: Arc::new(AtomicBool::new(false)),
             last_logged_path: Arc::new(Mutex::new(None)),
-            _enricher: Enricher::new(),
+            local_radio_enabled,
+            metadata_settings,
+            enricher,
             _transport: TransportManager::new(),
             evt_tx,
         }
@@ -479,9 +503,73 @@ impl CoreRuntime {
 
         if resolved.waveform.is_empty() {
             if let Some(tid) = resolved.track_id {
-                self.spawn_single_analysis(tid, path);
+                self.spawn_single_analysis(tid, path.clone());
             }
         }
+
+        // Auto-queue similar local tracks when Local Radio is enabled and upcoming queue is empty.
+        if self.local_radio_enabled {
+            if let (Some(tid), (_, _, upcoming)) = (resolved.track_id, self.audio.queue_paths()) {
+                if upcoming.is_empty() {
+                    let mut exclude = HashSet::new();
+                    exclude.insert(tid);
+                    if let Ok(recs) = self.library.db().hybrid_local_radio(tid, &exclude, 5) {
+                        let paths: Vec<PathBuf> = recs.into_iter().map(|t| t.path).collect();
+                        if !paths.is_empty() {
+                            self.audio.add_to_queue(paths);
+                            self.emit_queue();
+                        }
+                    }
+                }
+            }
+        }
+
+        self.spawn_track_enrichment(
+            resolved.track_id,
+            None,
+            path,
+            resolved.artist.unwrap_or_default(),
+            resolved.title,
+            state.duration_secs,
+        );
+    }
+
+    fn emit_graph_state(&self) {
+        let db = self.library.db();
+        let snap = GraphStateSnapshot {
+            composers: db.list_composers().unwrap_or_default(),
+            works: db.list_works().unwrap_or_default(),
+            tags: db.list_tags().unwrap_or_default(),
+            bookmarks: db.list_bookmarks().unwrap_or_default(),
+            smart_playlists: db
+                .list_smart_playlists(self.active_profile_id)
+                .unwrap_or_default(),
+            radio_stations: db.list_radio_stations().unwrap_or_default(),
+            daily_mixes: db.generate_daily_mixes(4).unwrap_or_default(),
+            facets: db.focus_facets_summary().unwrap_or_default(),
+            local_radio_enabled: self.local_radio_enabled,
+            metadata_settings: self.metadata_settings.clone(),
+        };
+        let _ = self.evt_tx.send(CoreEvent::GraphStateUpdated(snap));
+    }
+
+    fn spawn_track_enrichment(
+        &self,
+        track_id: Option<i64>,
+        artist_id: Option<i64>,
+        track_path: PathBuf,
+        artist: String,
+        title: String,
+        duration_secs: f64,
+    ) {
+        let enricher = self.enricher.clone();
+        let tx = self.evt_tx.clone();
+        tokio::spawn(async move {
+            let res = enricher
+                .enrich_track(track_id, artist_id, track_path, &artist, &title, duration_secs)
+                .await;
+            let _ = tx.send(CoreEvent::NowPlayingEnriched(res));
+        });
     }
 
     fn spawn_single_analysis(&self, track_id: i64, path: PathBuf) {
@@ -1075,6 +1163,221 @@ impl CoreRuntime {
                     let _ = self.evt_tx.send(CoreEvent::Error(e.to_string()));
                 }
             },
+            CoreCommand::ApplyFocus(query) => match self.library.db().execute_focus(&query, 500) {
+                Ok(res) => {
+                    let _ = self.evt_tx.send(CoreEvent::FocusResultsLoaded(res));
+                }
+                Err(e) => {
+                    let _ = self.evt_tx.send(CoreEvent::Error(e.to_string()));
+                }
+            },
+            CoreCommand::SaveBookmark { name, route, focus } => {
+                if let Err(e) = self.library.db().save_bookmark(name, route, focus) {
+                    let _ = self.evt_tx.send(CoreEvent::Error(e.to_string()));
+                } else {
+                    self.emit_graph_state();
+                }
+            }
+            CoreCommand::DeleteBookmark(id) => {
+                let _ = self.library.db().delete_bookmark(id);
+                self.emit_graph_state();
+            }
+            CoreCommand::CreateTag(name) => {
+                if let Err(e) = self.library.db().create_tag(name) {
+                    let _ = self.evt_tx.send(CoreEvent::Error(e.to_string()));
+                } else {
+                    self.emit_graph_state();
+                }
+            }
+            CoreCommand::DeleteTag(id) => {
+                let _ = self.library.db().delete_tag(id);
+                self.emit_graph_state();
+            }
+            CoreCommand::ToggleEntityTag {
+                entity_type,
+                entity_id,
+                tag_id,
+            } => {
+                let _ = self
+                    .library
+                    .db()
+                    .toggle_entity_tag(entity_type.clone(), entity_id, tag_id);
+                if entity_type == "album" {
+                    if let Ok(detail) = self.library.db().album_detail(entity_id, None) {
+                        let _ = self.evt_tx.send(CoreEvent::AlbumDetailLoaded(detail));
+                    }
+                }
+                self.emit_graph_state();
+            }
+            CoreCommand::LoadTagItems(tag_id) => {
+                if let Ok((albums, tracks)) = self.library.db().tag_items(tag_id) {
+                    let _ = self.evt_tx.send(CoreEvent::TagItemsLoaded {
+                        tag_id,
+                        albums,
+                        tracks,
+                    });
+                }
+            }
+            CoreCommand::SaveSmartPlaylist { name, focus } => {
+                if let Err(e) =
+                    self.library
+                        .db()
+                        .save_smart_playlist(self.active_profile_id, name, focus)
+                {
+                    let _ = self.evt_tx.send(CoreEvent::Error(e.to_string()));
+                } else {
+                    self.emit_graph_state();
+                }
+            }
+            CoreCommand::DeleteSmartPlaylist(id) => {
+                let _ = self.library.db().delete_smart_playlist(id);
+                self.emit_graph_state();
+            }
+            CoreCommand::PlaySmartPlaylist(id) => {
+                if let Ok(paths) = self.library.db().smart_playlist_paths(id) {
+                    if !paths.is_empty() {
+                        self.audio.open_files(paths);
+                        self.emit_queue();
+                    }
+                }
+            }
+            CoreCommand::LoadWorkDetail(work_id) => {
+                match self.library.db().work_detail(work_id) {
+                    Ok(detail) => {
+                        let _ = self.evt_tx.send(CoreEvent::WorkDetailLoaded(detail));
+                    }
+                    Err(e) => {
+                        let _ = self.evt_tx.send(CoreEvent::Error(e.to_string()));
+                    }
+                }
+            }
+            CoreCommand::AssignTrackWork {
+                track_id,
+                work_title,
+                composer_name,
+                catalog_no,
+                movement_no,
+                movement_title,
+            } => {
+                match self.library.db().assign_track_work(
+                    track_id,
+                    work_title,
+                    composer_name,
+                    catalog_no,
+                    movement_no,
+                    movement_title,
+                ) {
+                    Ok(work_id) => {
+                        if let Ok(detail) = self.library.db().work_detail(work_id) {
+                            let _ = self.evt_tx.send(CoreEvent::WorkDetailLoaded(detail));
+                        }
+                        self.emit_graph_state();
+                    }
+                    Err(e) => {
+                        let _ = self.evt_tx.send(CoreEvent::Error(e.to_string()));
+                    }
+                }
+            }
+            CoreCommand::ToggleTrackFavorite(track_id) => {
+                let _ = self.library.db().toggle_track_favorite(track_id);
+                self.emit_library();
+            }
+            CoreCommand::SearchRadio(query) => {
+                let enricher = self.enricher.clone();
+                let tx = self.evt_tx.clone();
+                tokio::spawn(async move {
+                    let stations = enricher.search_radio(&query).await;
+                    let _ = tx.send(CoreEvent::RadioDirectoryLoaded(stations));
+                });
+            }
+            CoreCommand::AddCustomRadio { name, stream_url } => {
+                let st = RadioStation {
+                    id: 0,
+                    name,
+                    stream_url,
+                    country: String::new(),
+                    codec: "STREAM".into(),
+                    bitrate: 0,
+                    tags: "custom".into(),
+                    is_favorite: true,
+                };
+                let _ = self.library.db().upsert_radio_station(st);
+                self.emit_graph_state();
+            }
+            CoreCommand::ToggleRadioFavorite(id) => {
+                let _ = self.library.db().toggle_radio_favorite(id);
+                self.emit_graph_state();
+            }
+            CoreCommand::ToggleLocalRadio => {
+                self.local_radio_enabled = !self.local_radio_enabled;
+                let _ = self.library.db().set_pref(
+                    "local_radio_enabled".into(),
+                    if self.local_radio_enabled { "1" } else { "0" }.into(),
+                );
+                self.emit_graph_state();
+            }
+            CoreCommand::StartLocalRadioFromTrack(track_id) => {
+                let mut ex = HashSet::new();
+                ex.insert(track_id);
+                if let Ok(recs) = self.library.db().hybrid_local_radio(track_id, &ex, 15) {
+                    let paths: Vec<PathBuf> = recs.into_iter().map(|t| t.path).collect();
+                    if !paths.is_empty() {
+                        self.audio.open_files(paths);
+                        self.emit_queue();
+                    }
+                }
+            }
+            CoreCommand::PlayDailyMix(mix_id) => {
+                if let Ok(mixes) = self.library.db().generate_daily_mixes(6) {
+                    if let Some(mix) = mixes.into_iter().find(|m| m.id == mix_id) {
+                        let paths: Vec<PathBuf> = mix.tracks.into_iter().map(|t| t.path).collect();
+                        if !paths.is_empty() {
+                            self.audio.open_files(paths);
+                            self.emit_queue();
+                        }
+                    }
+                }
+            }
+            CoreCommand::SetMetadataSettings(settings) => {
+                if let Ok(json) = serde_json::to_string(&settings) {
+                    let _ = self
+                        .library
+                        .db()
+                        .set_pref("metadata_settings_json".into(), json);
+                }
+                self.enricher.set_settings(settings.clone());
+                self.metadata_settings = settings;
+                self.emit_graph_state();
+            }
+            CoreCommand::EnrichCurrentTrack => {
+                if let Some(track) = self.audio.state().current_track {
+                    let resolved = self.meta_resolver.resolve(&track.path, &track.title);
+                    self.spawn_track_enrichment(
+                        resolved.track_id,
+                        None,
+                        track.path,
+                        resolved.artist.unwrap_or_default(),
+                        resolved.title,
+                        track.duration_secs,
+                    );
+                }
+            }
+            CoreCommand::IdentifyTrackAcoustId(path) => {
+                let tx = self.evt_tx.clone();
+                std::thread::spawn(move || {
+                    match retrono_metadata::acoustid::fingerprint_audio_file(&path) {
+                        Ok((dur, fp)) => {
+                            let _ = tx.send(CoreEvent::Error(format!(
+                                "AcoustID fingerprint ready ({dur}s, {} chars)",
+                                fp.len()
+                            )));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(CoreEvent::Error(e.to_string()));
+                        }
+                    }
+                });
+            }
         }
     }
 }
@@ -1112,6 +1415,7 @@ pub fn start_embedded_in(data_dir: PathBuf) -> CoreHandle {
                 core.emit_user_state();
                 core.emit_dsp();
                 core.emit_opra("");
+                core.emit_graph_state();
                 let mut init_state = core.audio.state();
                 core.meta_resolver.enrich(&mut init_state);
                 let _ = evt_tx.send(CoreEvent::PlaybackUpdated(init_state));
@@ -1329,6 +1633,14 @@ mod tests {
             artwork_sm: Some(fake_art.clone()),
             artwork_lg: None,
             dominant_rgb: Some([10, 20, 30]),
+            label: None,
+            composer: None,
+            conductor: None,
+            ensemble: None,
+            work_title: None,
+            movement_title: None,
+            movement_no: None,
+            credits: Vec::new(),
         }])
         .unwrap();
 
@@ -1492,6 +1804,35 @@ mod tests {
             }
         }
         assert!(saw_preset);
+
+        handle
+            .cmd_tx
+            .send(CoreCommand::CreateTag("Reference".into()))
+            .unwrap();
+        handle
+            .cmd_tx
+            .send(CoreCommand::SaveBookmark {
+                name: "All FLAC".into(),
+                route: retrono_core::Route::Albums,
+                focus: retrono_core::FocusQuery::default(),
+            })
+            .unwrap();
+        handle.cmd_tx.send(CoreCommand::ToggleLocalRadio).unwrap();
+        let mut saw_graph = false;
+        while Instant::now() < deadline {
+            if let Ok(CoreEvent::GraphStateUpdated(g)) =
+                handle.evt_rx.recv_timeout(Duration::from_millis(100))
+            {
+                if g.tags.iter().any(|t| t.name == "Reference")
+                    && g.bookmarks.iter().any(|b| b.name == "All FLAC")
+                    && g.local_radio_enabled
+                {
+                    saw_graph = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_graph);
 
         drop(handle);
         let _ = std::fs::remove_dir_all(dir);

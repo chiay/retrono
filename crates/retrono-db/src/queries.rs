@@ -155,7 +155,12 @@ const TRACK_SELECT: &str = "
         t.track_no,
         t.duration_secs,
         t.format_badge,
-        t.genre
+        t.genre,
+        t.is_favorite,
+        t.play_count,
+        t.composer_name,
+        t.work_title,
+        t.movement_title
     FROM tracks t
     JOIN files f ON f.id = t.file_id
     JOIN albums a ON a.id = t.album_id";
@@ -175,6 +180,11 @@ fn map_track_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TrackRow> {
         duration_secs: r.get(10)?,
         format_badge: r.get(11)?,
         genre: r.get(12)?,
+        is_favorite: r.get::<_, i64>(13)? != 0,
+        play_count: r.get::<_, i64>(14)? as u32,
+        composer_name: r.get(15)?,
+        work_title: r.get(16)?,
+        movement_title: r.get(17)?,
     })
 }
 
@@ -322,12 +332,28 @@ pub fn album_detail(
         .collect::<Result<Vec<_>, _>>()
         .map_err(db_err)?;
 
+    let credits = crate::graph::album_credits(conn, album_id).unwrap_or_default();
+    let works = crate::graph::album_works(conn, album_id, &tracks).unwrap_or_default();
+    let tags = crate::graph::entity_tags(conn, "album", album_id).unwrap_or_default();
+    let label = conn
+        .query_row(
+            "SELECT label FROM albums WHERE id = ?1",
+            params![album_id],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .ok()
+        .flatten();
+
     Ok(AlbumDetail {
         summary,
         versions,
         active_version_id,
         artwork_large_path,
         tracks,
+        credits,
+        works,
+        tags,
+        label,
     })
 }
 
@@ -379,10 +405,17 @@ pub fn artist_detail(conn: &Connection, artist_id: i64) -> CoreResult<ArtistDeta
         .collect::<Result<Vec<_>, _>>()
         .map_err(db_err)?;
 
+    let bio = crate::graph::get_person_bio(conn, artist_id).ok().flatten();
+    let credits = crate::graph::artist_credits(conn, artist_id).unwrap_or_default();
+    let compositions = crate::graph::works_by_composer(conn, artist_id).unwrap_or_default();
+
     Ok(ArtistDetail {
         summary,
         albums,
         tracks,
+        bio,
+        credits,
+        compositions,
     })
 }
 
@@ -570,7 +603,12 @@ pub fn search_fts(conn: &Connection, query: &str, limit: usize) -> CoreResult<Se
                 t.track_no,
                 t.duration_secs,
                 t.format_badge,
-                t.genre
+                t.genre,
+                t.is_favorite,
+                t.play_count,
+                t.composer_name,
+                t.work_title,
+                t.movement_title
              FROM fts_tracks
              JOIN tracks t ON t.id = fts_tracks.rowid
              JOIN files f ON f.id = t.file_id

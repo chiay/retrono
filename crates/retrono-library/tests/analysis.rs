@@ -135,6 +135,14 @@ fn calibrated_sine_matches_itu_bs1770_within_0_1_db() {
         artwork_sm: None,
         artwork_lg: None,
         dominant_rgb: None,
+        label: None,
+        composer: None,
+        conductor: None,
+        ensemble: None,
+        work_title: None,
+        movement_title: None,
+        movement_no: None,
+        credits: Vec::new(),
     }])
     .unwrap();
     let track_id = db.snapshot().unwrap().tracks[0].id;

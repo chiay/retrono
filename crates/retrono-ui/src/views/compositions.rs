@@ -1,0 +1,283 @@
+use super::{artwork_box, empty_state, fmt_duration};
+use crate::{icons::icon, theme::Palette};
+use gpui_kit::{assets::IconName, prelude::FluentBuilder, *};
+use retrono_core::{WorkDetail, WorkSummary};
+use std::path::PathBuf;
+
+pub fn render_compositions(
+    works: &[WorkSummary],
+    palette: Palette,
+    on_open_work: impl Fn(i64, &mut Window, &mut App) + Clone + 'static,
+) -> impl IntoElement {
+    if works.is_empty() {
+        return empty_state(
+            "No Compositions Yet",
+            "Works and movements are automatically grouped from classical tags or titles.",
+            palette,
+        )
+        .into_any_element();
+    }
+
+    let mut list = div()
+        .id("works-list")
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .gap_2();
+
+    for (i, w) in works.iter().enumerate() {
+        let wid = w.id;
+        let cb = on_open_work.clone();
+        let sub = [
+            Some(w.composer_name.clone()),
+            w.catalog_no.clone(),
+            w.musical_key.clone(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ");
+
+        list = list.child(
+            div()
+                .id(("work-row", i))
+                .flex()
+                .items_center()
+                .justify_between()
+                .p_3()
+                .rounded_md()
+                .bg(palette.bg_surface)
+                .border_1()
+                .border_color(palette.border_subtle)
+                .cursor_pointer()
+                .hover(|s| s.bg(palette.bg_hover))
+                .on_click(move |_, w, cx| cb(wid, w, cx))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2p5()
+                        .min_w_0()
+                        .flex_1()
+                        .child(icon(IconName::BookOpen, 15.0, palette.accent_primary))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(palette.text_primary)
+                                        .truncate()
+                                        .child(w.title.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(palette.text_secondary)
+                                        .truncate()
+                                        .child(sub),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(palette.text_secondary)
+                        .child(format!("{} perf", w.performance_count)),
+                ),
+        );
+    }
+
+    div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .p_6()
+        .gap_4()
+        .child(
+            div()
+                .text_2xl()
+                .font_weight(FontWeight::BOLD)
+                .text_color(palette.text_primary)
+                .child("Compositions"),
+        )
+        .child(list)
+        .into_any_element()
+}
+
+pub fn render_work_detail(
+    detail: &WorkDetail,
+    palette: Palette,
+    on_open_album: impl Fn(i64, &mut Window, &mut App) + Clone + 'static,
+    on_play: impl Fn(Vec<PathBuf>, usize, &mut Window, &mut App) + Clone + 'static,
+) -> impl IntoElement {
+    let w = &detail.summary;
+    let meta = [
+        Some(w.composer_name.clone()),
+        w.catalog_no.clone(),
+        w.musical_key.clone(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" · ");
+
+    let mut perfs = div().flex().flex_col().gap_4();
+    for (pi, p) in detail.performances.iter().enumerate() {
+        let paths: Vec<PathBuf> = p.tracks.iter().map(|t| t.path.clone()).collect();
+        let cb_play_all = on_play.clone();
+        let play_all_paths = paths.clone();
+        let cb_alb = on_open_album.clone();
+        let album_id = p.album_id;
+        let perf_meta = [
+            p.conductor.clone(),
+            p.ensemble.clone(),
+            p.recording_year.map(|y| y.to_string()),
+            Some(p.format_badge.clone()),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ");
+
+        let mut rows = div().flex().flex_col().gap_0p5();
+        for (ti, t) in p.tracks.iter().enumerate() {
+            let cb_t = on_play.clone();
+            let q = paths.clone();
+            rows = rows.child(
+                div()
+                    .id(("wk-tr", pi * 100 + ti))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px_2p5()
+                    .py_1p5()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(palette.bg_hover))
+                    .on_click(move |_, w, cx| cb_t(q.clone(), ti, w, cx))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.text_primary)
+                            .child(t.movement_title.clone().unwrap_or_else(|| t.title.clone())),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.text_secondary)
+                            .child(fmt_duration(t.duration_secs)),
+                    ),
+            );
+        }
+
+        perfs = perfs.child(
+            div()
+                .flex()
+                .flex_col()
+                .p_4()
+                .gap_3()
+                .rounded_lg()
+                .bg(palette.bg_surface)
+                .border_1()
+                .border_color(palette.border_subtle)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .child(artwork_box(p.artwork_path.as_deref(), 52.0, false, palette))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_0p5()
+                                        .child(
+                                            div()
+                                                .id(("wk-alb", pi))
+                                                .text_sm()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(palette.accent_primary)
+                                                .cursor_pointer()
+                                                .on_click(move |_, w, cx| cb_alb(album_id, w, cx))
+                                                .child(p.album_title.clone()),
+                                        )
+                                        .when(!perf_meta.is_empty(), |el| {
+                                            el.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(palette.text_secondary)
+                                                    .child(perf_meta),
+                                            )
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(("wk-play", pi))
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .px_3()
+                                .py_1p5()
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(palette.accent_primary)
+                                .text_xs()
+                                .text_color(rgb(0xFFFFFF))
+                                .on_click(move |_, w, cx| {
+                                    if !play_all_paths.is_empty() {
+                                        cb_play_all(play_all_paths.clone(), 0, w, cx);
+                                    }
+                                })
+                                .child(icon(IconName::Play, 12.0, rgb(0xFFFFFF)))
+                                .child("Play"),
+                        ),
+                )
+                .child(rows),
+        );
+    }
+
+    div()
+        .id("view-work-detail")
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .p_8()
+        .gap_5()
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_2xl()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(palette.text_primary)
+                        .child(w.title.clone()),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(palette.text_secondary)
+                        .child(meta),
+                ),
+        )
+        .child(perfs)
+}

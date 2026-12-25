@@ -4,8 +4,13 @@ use crate::analysis::{
 use crate::audio::{DeviceInfo, OutputConfig, PlaybackState};
 use crate::dsp::{DspConfig, DspPreset, OpraProfile};
 use crate::library::{
-    AlbumDetail, ArtistDetail, FolderEntry, LibrarySnapshot, SearchResults,
+    AlbumDetail, AlbumSummary, ArtistDetail, FolderEntry, LibrarySnapshot, SearchResults, TrackRow,
 };
+use crate::metadata::{
+    FocusQuery, FocusResult, GraphStateSnapshot, MetadataSettings, NowPlayingEnrichment,
+    RadioStation, WorkDetail,
+};
+use crate::nav::Route;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -79,6 +84,49 @@ pub enum CoreCommand {
     SearchOpra(String),
     ApplyOpraProfile(String),
     OpenAsioControlPanel(Option<String>),
+    ApplyFocus(FocusQuery),
+    SaveBookmark {
+        name: String,
+        route: Route,
+        focus: FocusQuery,
+    },
+    DeleteBookmark(i64),
+    CreateTag(String),
+    DeleteTag(i64),
+    ToggleEntityTag {
+        entity_type: String,
+        entity_id: i64,
+        tag_id: i64,
+    },
+    LoadTagItems(i64),
+    SaveSmartPlaylist {
+        name: String,
+        focus: FocusQuery,
+    },
+    DeleteSmartPlaylist(i64),
+    PlaySmartPlaylist(i64),
+    LoadWorkDetail(i64),
+    AssignTrackWork {
+        track_id: i64,
+        work_title: String,
+        composer_name: String,
+        catalog_no: Option<String>,
+        movement_no: Option<u32>,
+        movement_title: Option<String>,
+    },
+    ToggleTrackFavorite(i64),
+    SearchRadio(String),
+    AddCustomRadio {
+        name: String,
+        stream_url: String,
+    },
+    ToggleRadioFavorite(i64),
+    ToggleLocalRadio,
+    StartLocalRadioFromTrack(i64),
+    PlayDailyMix(String),
+    SetMetadataSettings(MetadataSettings),
+    EnrichCurrentTrack,
+    IdentifyTrackAcoustId(PathBuf),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -114,5 +162,15 @@ pub enum CoreEvent {
         total: usize,
         results: Vec<OpraProfile>,
     },
+    GraphStateUpdated(GraphStateSnapshot),
+    FocusResultsLoaded(FocusResult),
+    WorkDetailLoaded(WorkDetail),
+    TagItemsLoaded {
+        tag_id: i64,
+        albums: Vec<AlbumSummary>,
+        tracks: Vec<TrackRow>,
+    },
+    RadioDirectoryLoaded(Vec<RadioStation>),
+    NowPlayingEnriched(NowPlayingEnrichment),
     Error(String),
 }

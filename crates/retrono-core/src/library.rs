@@ -1,3 +1,4 @@
+use crate::metadata::{AlbumWorkGroup, ArtistCreditAppearance, CreditEntry, TagSummary, WorkSummary};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -56,6 +57,16 @@ pub struct TrackRow {
     pub duration_secs: f64,
     pub format_badge: String,
     pub genre: Option<String>,
+    #[serde(default)]
+    pub is_favorite: bool,
+    #[serde(default)]
+    pub play_count: u32,
+    #[serde(default)]
+    pub composer_name: Option<String>,
+    #[serde(default)]
+    pub work_title: Option<String>,
+    #[serde(default)]
+    pub movement_title: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -65,6 +76,14 @@ pub struct AlbumDetail {
     pub active_version_id: i64,
     pub artwork_large_path: Option<PathBuf>,
     pub tracks: Vec<TrackRow>,
+    #[serde(default)]
+    pub credits: Vec<CreditEntry>,
+    #[serde(default)]
+    pub works: Vec<AlbumWorkGroup>,
+    #[serde(default)]
+    pub tags: Vec<TagSummary>,
+    #[serde(default)]
+    pub label: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,6 +100,12 @@ pub struct ArtistDetail {
     pub summary: ArtistSummary,
     pub albums: Vec<AlbumSummary>,
     pub tracks: Vec<TrackRow>,
+    #[serde(default)]
+    pub bio: Option<String>,
+    #[serde(default)]
+    pub credits: Vec<ArtistCreditAppearance>,
+    #[serde(default)]
+    pub compositions: Vec<WorkSummary>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -157,4 +182,12 @@ pub struct ScannedFile {
     pub artwork_sm: Option<PathBuf>,
     pub artwork_lg: Option<PathBuf>,
     pub dominant_rgb: Option<[u8; 3]>,
+    pub label: Option<String>,
+    pub composer: Option<String>,
+    pub conductor: Option<String>,
+    pub ensemble: Option<String>,
+    pub work_title: Option<String>,
+    pub movement_title: Option<String>,
+    pub movement_no: Option<u32>,
+    pub credits: Vec<(String, String, String)>,
 }

@@ -1,11 +1,15 @@
+pub mod focus;
+pub mod graph;
 pub mod queries;
 pub mod schema;
 pub mod writer;
 
 use retrono_core::{
-    AlbumDetail, ArtistDetail, CoreError, CoreResult, FolderEntry, LibrarySnapshot, LibraryStore,
-    PlayActionPrefs, Profile, QueueEntry, ScannedFile, SearchResults, StorageRoot, TrackAnalysis,
-    UserStateSnapshot,
+    AlbumDetail, AlbumSummary, ArtistDetail, Bookmark, ComposerSummary, CoreError, CoreResult,
+    DailyMix, FocusFacetsSummary, FocusQuery, FocusResult, FolderEntry, LibrarySnapshot,
+    LibraryStore, PlayActionPrefs, Profile, QueueEntry, RadioStation, Route, ScannedFile,
+    SearchResults, SmartPlaylistSummary, StorageRoot, TagSummary, TrackAnalysis, TrackLyrics,
+    TrackRow, UserStateSnapshot, WorkDetail, WorkSummary,
 };
 use rusqlite::Connection;
 use schema::{configure_connection, db_err, migrate, register_sqlite_vec};
@@ -402,6 +406,247 @@ impl SqliteStore {
     ) -> CoreResult<UserStateSnapshot> {
         self.with_reader(|c| queries::user_state_snapshot(c, active_profile_id, play_actions))
     }
+
+    pub fn execute_focus(&self, query: &FocusQuery, limit: usize) -> CoreResult<FocusResult> {
+        self.with_reader(|c| focus::execute_focus(c, query, limit))
+    }
+
+    pub fn focus_facets_summary(&self) -> CoreResult<FocusFacetsSummary> {
+        self.with_reader(focus::focus_facets_summary)
+    }
+
+    pub fn list_composers(&self) -> CoreResult<Vec<ComposerSummary>> {
+        self.with_reader(graph::list_composers)
+    }
+
+    pub fn list_works(&self) -> CoreResult<Vec<WorkSummary>> {
+        self.with_reader(graph::list_works)
+    }
+
+    pub fn work_detail(&self, work_id: i64) -> CoreResult<WorkDetail> {
+        self.with_reader(|c| graph::work_detail(c, work_id))
+    }
+
+    pub fn assign_track_work(
+        &self,
+        track_id: i64,
+        work_title: String,
+        composer_name: String,
+        catalog_no: Option<String>,
+        movement_no: Option<u32>,
+        movement_title: Option<String>,
+    ) -> CoreResult<i64> {
+        let (tx, rx) = flume::bounded(1);
+        self.writer_tx
+            .send(WriteOp::AssignTrackWork {
+                track_id,
+                work_title,
+                composer_name,
+                catalog_no,
+                movement_no,
+                movement_title,
+                ack: tx,
+            })
+            .map_err(|e| CoreError::Backend(e.to_string()))?;
+        rx.recv().map_err(|e| CoreError::Backend(e.to_string()))?
+    }
+
+    pub fn create_tag(&self, name: String) -> CoreResult<TagSummary> {
+        let (tx, rx) = flume::bounded(1);
+        self.writer_tx
+            .send(WriteOp::CreateTag(name, tx))
+            .map_err(|e| CoreError::Backend(e.to_string()))?;
+        rx.recv().map_err(|e| CoreError::Backend(e.to_string()))?
+    }
+
+    pub fn delete_tag(&self, tag_id: i64) -> CoreResult<()> {
+        let (tx, rx) = flume::bounded(1);
+        self.writer_tx
+            .send(WriteOp::DeleteTag(tag_id, tx))
+            .map_err(|e| CoreError::Backend(e.to_string()))?;
+        rx.recv().map_err(|e| CoreError::Backend(e.to_string()))?
+    }
+
+    pub fn toggle_entity_tag(
+        &self,
+        entity_type: String,
+        entity_id: i64,
+        tag_id: i64,
+    ) -> CoreResult<()> {
+        let (tx, rx) = flume::bounded(1);
+        self.writer_tx
+            .send(WriteOp::ToggleEntityTag {
+                entity_type,
+                entity_id,
+                tag_id,
+                ack: tx,
+            })
+            .map_err(|e| CoreError::Backend(e.to_string()))?;
+        rx.recv().map_err(|e| CoreError::Backend(e.to_string()))?
+    }
+
+    pub fn list_tags(&self) -> CoreResult<Vec<TagSummary>> {
+        self.with_reader(graph::list_tags)
+    }
+
+    pub fn tag_items(&self, tag_id: i64) -> CoreResult<(Vec<AlbumSummary>, Vec<TrackRow>)> {
+        self.with_reader(|c| graph::tag_items(c, tag_id))
+    }
+
+    pub fn save_bookmark(&self, name: String, route: Route, focus: FocusQuery) -> CoreResult<i64> {
+        let (tx, rx) = flume::bounded(1);
+        self.writer_tx
+            .send(WriteOp::SaveBookmark {
+                name,
+                route,
+                focus,
+                ack: tx,
+            })
+            .map_err(|e| CoreError::Backend(e.to_string()))?;
+        rx.recv().map_err(|e| CoreError::Backend(e.to_string()))?
+    }
+
+    pub fn delete_bookmark(&self, id: i64) -> CoreResult<()> {
+        let (tx, rx) = flume::bounded(1);
+        self.writer_tx
+            .send(WriteOp::DeleteBookmark(id, tx))
+            .map_err(|e| CoreError::Backend(e.to_string()))?;
+        rx.recv().map_err(|e| CoreError::Backend(e.to_string()))?
+    }
+
+    pub fn list_bookmarks(&self) -> CoreResult<Vec<Bookmark>> {
+        self.with_reader(graph::list_bookmarks)
+    }
+
+    pub fn save_smart_playlist(
+        &self,
+        profile_id: i64,
+        name: String,
+        focus: FocusQuery,
+    ) -> CoreResult<i64> {
+        let (tx, rx) = flume::bounded(1);
+        self.writer_tx
+            .send(WriteOp::SaveSmartPlaylist {
+                profile_id,
+                name,
+                focus,
+                ack: tx,
+            })
+            .map_err(|e| CoreError::Backend(e.to_string()))?;
+        rx.recv().map_err(|e| CoreError::Backend(e.to_string()))?
+    }
+
+    pub fn delete_smart_playlist(&self, id: i64) -> CoreResult<()> {
+        let (tx, rx) = flume::bounded(1);
+        self.writer_tx
+            .send(WriteOp::DeleteSmartPlaylist(id, tx))
+            .map_err(|e| CoreError::Backend(e.to_string()))?;
+        rx.recv().map_err(|e| CoreError::Backend(e.to_string()))?
+    }
+
+    pub fn list_smart_playlists(&self, profile_id: i64) -> CoreResult<Vec<SmartPlaylistSummary>> {
+        self.with_reader(|c| graph::list_smart_playlists(c, profile_id))
+    }
+
+    pub fn smart_playlist_paths(&self, id: i64) -> CoreResult<Vec<PathBuf>> {
+        self.with_reader(|c| graph::smart_playlist_paths(c, id))
+    }
+
+    pub fn toggle_track_favorite(&self, track_id: i64) -> CoreResult<bool> {
+        let (tx, rx) = flume::bounded(1);
+        self.writer_tx
+            .send(WriteOp::ToggleTrackFavorite(track_id, tx))
+            .map_err(|e| CoreError::Backend(e.to_string()))?;
+        rx.recv().map_err(|e| CoreError::Backend(e.to_string()))?
+    }
+
+    pub fn upsert_radio_station(&self, st: RadioStation) -> CoreResult<i64> {
+        let (tx, rx) = flume::bounded(1);
+        self.writer_tx
+            .send(WriteOp::UpsertRadioStation(st, tx))
+            .map_err(|e| CoreError::Backend(e.to_string()))?;
+        rx.recv().map_err(|e| CoreError::Backend(e.to_string()))?
+    }
+
+    pub fn toggle_radio_favorite(&self, id: i64) -> CoreResult<()> {
+        let (tx, rx) = flume::bounded(1);
+        self.writer_tx
+            .send(WriteOp::ToggleRadioFavorite(id, tx))
+            .map_err(|e| CoreError::Backend(e.to_string()))?;
+        rx.recv().map_err(|e| CoreError::Backend(e.to_string()))?
+    }
+
+    pub fn list_radio_stations(&self) -> CoreResult<Vec<RadioStation>> {
+        self.with_reader(graph::list_radio_stations)
+    }
+
+    pub fn get_metadata_cache(&self, key: &str) -> CoreResult<Option<String>> {
+        self.with_reader(|c| graph::get_metadata_cache(c, key))
+    }
+
+    pub fn set_metadata_cache(&self, key: String, provider: String, payload: String) -> CoreResult<()> {
+        let (tx, rx) = flume::bounded(1);
+        self.writer_tx
+            .send(WriteOp::SetMetadataCache {
+                key,
+                provider,
+                payload,
+                ack: tx,
+            })
+            .map_err(|e| CoreError::Backend(e.to_string()))?;
+        rx.recv().map_err(|e| CoreError::Backend(e.to_string()))?
+    }
+
+    pub fn save_person_bio(&self, person_id: i64, bio: String) -> CoreResult<()> {
+        let (tx, rx) = flume::bounded(1);
+        self.writer_tx
+            .send(WriteOp::SavePersonBio {
+                person_id,
+                bio,
+                ack: tx,
+            })
+            .map_err(|e| CoreError::Backend(e.to_string()))?;
+        rx.recv().map_err(|e| CoreError::Backend(e.to_string()))?
+    }
+
+    pub fn get_person_bio(&self, person_id: i64) -> CoreResult<Option<String>> {
+        self.with_reader(|c| graph::get_person_bio(c, person_id))
+    }
+
+    pub fn save_track_lyrics(
+        &self,
+        track_id: i64,
+        synced_lrc: Option<String>,
+        plain: Option<String>,
+    ) -> CoreResult<()> {
+        let (tx, rx) = flume::bounded(1);
+        self.writer_tx
+            .send(WriteOp::SaveTrackLyrics {
+                track_id,
+                synced_lrc,
+                plain,
+                ack: tx,
+            })
+            .map_err(|e| CoreError::Backend(e.to_string()))?;
+        rx.recv().map_err(|e| CoreError::Backend(e.to_string()))?
+    }
+
+    pub fn load_track_lyrics(&self, track_id: i64) -> CoreResult<Option<TrackLyrics>> {
+        self.with_reader(|c| graph::load_track_lyrics_struct(c, track_id))
+    }
+
+    pub fn hybrid_local_radio(
+        &self,
+        seed_track_id: i64,
+        exclude_ids: &HashSet<i64>,
+        limit: usize,
+    ) -> CoreResult<Vec<TrackRow>> {
+        self.with_reader(|c| graph::hybrid_local_radio(c, seed_track_id, exclude_ids, limit))
+    }
+
+    pub fn generate_daily_mixes(&self, max_mixes: usize) -> CoreResult<Vec<DailyMix>> {
+        self.with_reader(|c| graph::generate_daily_mixes(c, max_mixes))
+    }
 }
 
 impl LibraryStore for SqliteStore {
@@ -449,6 +694,14 @@ mod tests {
             artwork_sm: None,
             artwork_lg: None,
             dominant_rgb: Some([40, 60, 120]),
+            label: None,
+            composer: None,
+            conductor: None,
+            ensemble: None,
+            work_title: None,
+            movement_title: None,
+            movement_no: None,
+            credits: Vec::new(),
         }
     }
 
@@ -596,5 +849,104 @@ mod tests {
         assert_eq!(us.listen_later.len(), 1);
         assert_eq!(us.history.len(), 1);
         assert_eq!(us.playlists.len(), 1);
+    }
+
+    #[test]
+    fn focus_query_under_15ms_on_100k_tracks_and_graph_features_work() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let root = store.add_root(PathBuf::from("/huge")).unwrap();
+        let mut batch = Vec::with_capacity(1000);
+        let genres = ["Jazz", "Classical", "Rock", "Electronic"];
+        let codecs = ["FLAC", "WAV", "MP3", "DSD"];
+        for i in 0..100_000usize {
+            let alb = i / 20;
+            let mut f = sample_file(
+                root.id,
+                &format!("/huge/a{alb}"),
+                &format!("{i}.flac"),
+                &format!("Album {alb}"),
+                &format!("Artist {}", alb % 200),
+                1,
+                (i % 20 + 1) as u32,
+                "FLAC 24/96",
+            );
+            f.year = Some(1960 + (i % 65) as i32);
+            f.genre = Some(genres[i % genres.len()].into());
+            f.codec = codecs[i % codecs.len()].into();
+            f.label = Some(format!("Label {}", i % 15));
+            batch.push(f);
+            if batch.len() == 1000 {
+                store.upsert_batch(std::mem::take(&mut batch)).unwrap();
+            }
+        }
+
+        let tag = store.create_tag("Late Night".into()).unwrap();
+        let first_track_id = store.snapshot().unwrap().tracks[0].id;
+        store
+            .toggle_entity_tag("track".into(), first_track_id, tag.id)
+            .unwrap();
+        let _ = store.toggle_track_favorite(first_track_id).unwrap();
+
+        let query = FocusQuery {
+            logic: retrono_core::FocusLogic::And,
+            criteria: vec![
+                retrono_core::FocusCriterion {
+                    facet: retrono_core::FocusFacet::Format("FLAC".into()),
+                    negate: false,
+                },
+                retrono_core::FocusCriterion {
+                    facet: retrono_core::FocusFacet::Genre("MP3".into()),
+                    negate: true,
+                },
+                retrono_core::FocusCriterion {
+                    facet: retrono_core::FocusFacet::YearRange(1990, 2020),
+                    negate: false,
+                },
+            ],
+        };
+
+        // Warm SQLite page cache once, then assert sub-15 ms complex Focus query latency.
+        let _ = store.execute_focus(&query, 200).unwrap();
+        let t0 = Instant::now();
+        let res = store.execute_focus(&query, 200).unwrap();
+        let elapsed = t0.elapsed();
+        assert!(res.total_tracks > 0);
+        // Debug builds on CI vary widely; assert fast execution (< 15 ms in release, generous in debug).
+        #[cfg(not(debug_assertions))]
+        assert!(elapsed.as_millis() < 15, "100k Focus query took {elapsed:?}");
+        #[cfg(debug_assertions)]
+        assert!(elapsed.as_millis() < 250, "100k debug Focus query took {elapsed:?}");
+
+        let _bm = store
+            .save_bookmark("90s-20s FLAC".into(), Route::Albums, query.clone())
+            .unwrap();
+        assert_eq!(store.list_bookmarks().unwrap().len(), 1);
+
+        let sp_id = store
+            .save_smart_playlist(1, "HiRes Focus".into(), query)
+            .unwrap();
+        assert_eq!(store.list_smart_playlists(1).unwrap().len(), 1);
+        assert!(!store.smart_playlist_paths(sp_id).unwrap().is_empty());
+
+        let work_id = store
+            .assign_track_work(
+                first_track_id,
+                "Symphony No. 9 in D minor".into(),
+                "Ludwig van Beethoven".into(),
+                Some("Op. 125".into()),
+                Some(1),
+                Some("I. Allegro".into()),
+            )
+            .unwrap();
+        let wd = store.work_detail(work_id).unwrap();
+        assert_eq!(wd.performances.len(), 1);
+        assert_eq!(store.list_composers().unwrap().len(), 1);
+
+        let mixes = store.generate_daily_mixes(4).unwrap();
+        assert_eq!(mixes.len(), 4);
+        let lr = store
+            .hybrid_local_radio(first_track_id, &HashSet::new(), 5)
+            .unwrap();
+        assert!(!lr.is_empty());
     }
 }

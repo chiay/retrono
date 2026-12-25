@@ -1,7 +1,8 @@
 use crate::{icons::icon, theme::Palette};
 use gpui_kit::{assets::IconName, prelude::FluentBuilder, *};
 use retrono_core::{
-    PlayAction, StorageRoot, UserStateSnapshot, VolumeLevelingConfig, VolumeLevelingMode,
+    MetadataSettings, PlayAction, StorageRoot, UserStateSnapshot, VolumeLevelingConfig,
+    VolumeLevelingMode,
 };
 
 const CROSSFADE_PRESETS: &[f32] = &[0.0, 2.0, 5.0, 8.0];
@@ -29,6 +30,7 @@ pub fn render_settings(
     analysis_total: u64,
     volume_leveling: &VolumeLevelingConfig,
     crossfade_secs: f32,
+    metadata_settings: &MetadataSettings,
     user_state: &UserStateSnapshot,
     palette: Palette,
     on_add_folder: impl Fn(&mut Window, &mut App) + 'static,
@@ -38,6 +40,7 @@ pub fn render_settings(
     on_set_leveling: impl Fn(VolumeLevelingMode, &mut Window, &mut App) + Clone + 'static,
     on_set_crossfade: impl Fn(f32, &mut Window, &mut App) + Clone + 'static,
     on_set_play_action: impl Fn(PlayAction, &mut Window, &mut App) + Clone + 'static,
+    on_set_metadata: impl Fn(MetadataSettings, &mut Window, &mut App) + Clone + 'static,
     on_switch_profile: impl Fn(i64, &mut Window, &mut App) + Clone + 'static,
     on_create_profile: impl Fn(&mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
@@ -315,6 +318,43 @@ pub fn render_settings(
                     ),
             ),
         )
+        .child(section_card(
+            "Metadata Providers & Offline Mode",
+            palette,
+            {
+                let mut row = div().flex().flex_wrap().items_center().gap_1p5();
+                let toggles: [(&str, bool, usize); 7] = [
+                    ("Offline Mode", metadata_settings.offline_mode, 0),
+                    ("MusicBrainz", metadata_settings.musicbrainz, 1),
+                    ("Cover Art Archive", metadata_settings.cover_art_archive, 2),
+                    ("Wikipedia", metadata_settings.wikipedia, 3),
+                    ("LRCLIB Lyrics", metadata_settings.lrclib, 4),
+                    ("Radio Browser", metadata_settings.radio_browser, 5),
+                    ("AcoustID", metadata_settings.acoustid, 6),
+                ];
+                for (label, enabled, idx) in toggles {
+                    let mut next = metadata_settings.clone();
+                    match idx {
+                        0 => next.offline_mode = !next.offline_mode,
+                        1 => next.musicbrainz = !next.musicbrainz,
+                        2 => next.cover_art_archive = !next.cover_art_archive,
+                        3 => next.wikipedia = !next.wikipedia,
+                        4 => next.lrclib = !next.lrclib,
+                        5 => next.radio_browser = !next.radio_browser,
+                        _ => next.acoustid = !next.acoustid,
+                    }
+                    let cb = on_set_metadata.clone();
+                    row = row.child(chip_btn(
+                        ("meta-t", idx).into(),
+                        label,
+                        enabled,
+                        palette,
+                        move |w, cx| cb(next.clone(), w, cx),
+                    ));
+                }
+                row
+            },
+        ))
         .child(section_card("Local Profiles", palette, prof_row))
 }
 

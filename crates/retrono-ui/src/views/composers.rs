@@ -1,0 +1,88 @@
+use super::empty_state;
+use crate::{icons::icon, theme::Palette};
+use gpui_kit::{assets::IconName, *};
+use retrono_core::ComposerSummary;
+
+pub fn render_composers(
+    composers: &[ComposerSummary],
+    palette: Palette,
+    on_open_artist: impl Fn(i64, &mut Window, &mut App) + Clone + 'static,
+) -> impl IntoElement {
+    if composers.is_empty() {
+        return empty_state(
+            "No Composers Yet",
+            "Scan music with Composer or Work tags to populate classical composers.",
+            palette,
+        )
+        .into_any_element();
+    }
+
+    let mut list = div()
+        .id("composers-list")
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .gap_2();
+
+    for (i, c) in composers.iter().enumerate() {
+        let pid = c.person_id;
+        let cb = on_open_artist.clone();
+        list = list.child(
+            div()
+                .id(("comp-row", i))
+                .flex()
+                .items_center()
+                .justify_between()
+                .p_3()
+                .rounded_md()
+                .bg(palette.bg_surface)
+                .border_1()
+                .border_color(palette.border_subtle)
+                .cursor_pointer()
+                .hover(|s| s.bg(palette.bg_hover))
+                .on_click(move |_, w, cx| cb(pid, w, cx))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2p5()
+                        .child(icon(IconName::PenTool, 15.0, palette.accent_primary))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette.text_primary)
+                                .child(c.name.clone()),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(palette.text_secondary)
+                        .child(format!(
+                            "{} works · {} performances",
+                            c.work_count, c.performance_count
+                        )),
+                ),
+        );
+    }
+
+    div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .p_6()
+        .gap_4()
+        .child(
+            div()
+                .text_2xl()
+                .font_weight(FontWeight::BOLD)
+                .text_color(palette.text_primary)
+                .child("Composers"),
+        )
+        .child(list)
+        .into_any_element()
+}

@@ -1,5 +1,9 @@
+use crate::graph;
 use crate::schema::{db_err, format_rgb, normalize_key, version_folder_key};
-use retrono_core::{CoreError, CoreResult, Profile, ScannedFile, StorageRoot, TrackAnalysis};
+use retrono_core::{
+    CoreError, CoreResult, FocusQuery, Profile, RadioStation, Route, ScannedFile, StorageRoot,
+    TagSummary, TrackAnalysis,
+};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -59,6 +63,57 @@ pub enum WriteOp {
     SetPref {
         key: String,
         value: String,
+        ack: flume::Sender<CoreResult<()>>,
+    },
+    CreateTag(String, flume::Sender<CoreResult<TagSummary>>),
+    DeleteTag(i64, flume::Sender<CoreResult<()>>),
+    ToggleEntityTag {
+        entity_type: String,
+        entity_id: i64,
+        tag_id: i64,
+        ack: flume::Sender<CoreResult<()>>,
+    },
+    SaveBookmark {
+        name: String,
+        route: Route,
+        focus: FocusQuery,
+        ack: flume::Sender<CoreResult<i64>>,
+    },
+    DeleteBookmark(i64, flume::Sender<CoreResult<()>>),
+    SaveSmartPlaylist {
+        profile_id: i64,
+        name: String,
+        focus: FocusQuery,
+        ack: flume::Sender<CoreResult<i64>>,
+    },
+    DeleteSmartPlaylist(i64, flume::Sender<CoreResult<()>>),
+    AssignTrackWork {
+        track_id: i64,
+        work_title: String,
+        composer_name: String,
+        catalog_no: Option<String>,
+        movement_no: Option<u32>,
+        movement_title: Option<String>,
+        ack: flume::Sender<CoreResult<i64>>,
+    },
+    ToggleTrackFavorite(i64, flume::Sender<CoreResult<bool>>),
+    UpsertRadioStation(RadioStation, flume::Sender<CoreResult<i64>>),
+    ToggleRadioFavorite(i64, flume::Sender<CoreResult<()>>),
+    SetMetadataCache {
+        key: String,
+        provider: String,
+        payload: String,
+        ack: flume::Sender<CoreResult<()>>,
+    },
+    SavePersonBio {
+        person_id: i64,
+        bio: String,
+        ack: flume::Sender<CoreResult<()>>,
+    },
+    SaveTrackLyrics {
+        track_id: i64,
+        synced_lrc: Option<String>,
+        plain: Option<String>,
         ack: flume::Sender<CoreResult<()>>,
     },
 }
@@ -171,6 +226,98 @@ pub fn apply_op(conn: &mut Connection, op: WriteOp) {
         }
         WriteOp::SetPref { key, value, ack } => {
             let _ = ack.send(set_pref(conn, &key, &value));
+        }
+        WriteOp::CreateTag(name, ack) => {
+            let _ = ack.send(graph::create_tag(conn, &name));
+        }
+        WriteOp::DeleteTag(id, ack) => {
+            let _ = ack.send(graph::delete_tag(conn, id));
+        }
+        WriteOp::ToggleEntityTag {
+            entity_type,
+            entity_id,
+            tag_id,
+            ack,
+        } => {
+            let _ = ack.send(graph::toggle_entity_tag(conn, &entity_type, entity_id, tag_id));
+        }
+        WriteOp::SaveBookmark {
+            name,
+            route,
+            focus,
+            ack,
+        } => {
+            let _ = ack.send(graph::save_bookmark(conn, &name, &route, &focus));
+        }
+        WriteOp::DeleteBookmark(id, ack) => {
+            let _ = ack.send(graph::delete_bookmark(conn, id));
+        }
+        WriteOp::SaveSmartPlaylist {
+            profile_id,
+            name,
+            focus,
+            ack,
+        } => {
+            let _ = ack.send(graph::save_smart_playlist(conn, profile_id, &name, &focus));
+        }
+        WriteOp::DeleteSmartPlaylist(id, ack) => {
+            let _ = ack.send(graph::delete_smart_playlist(conn, id));
+        }
+        WriteOp::AssignTrackWork {
+            track_id,
+            work_title,
+            composer_name,
+            catalog_no,
+            movement_no,
+            movement_title,
+            ack,
+        } => {
+            let _ = ack.send(graph::assign_track_work(
+                conn,
+                track_id,
+                &work_title,
+                &composer_name,
+                catalog_no.as_deref(),
+                movement_no,
+                movement_title.as_deref(),
+            ));
+        }
+        WriteOp::ToggleTrackFavorite(id, ack) => {
+            let _ = ack.send(graph::toggle_track_favorite(conn, id));
+        }
+        WriteOp::UpsertRadioStation(st, ack) => {
+            let _ = ack.send(graph::upsert_radio_station(conn, &st));
+        }
+        WriteOp::ToggleRadioFavorite(id, ack) => {
+            let _ = ack.send(graph::toggle_radio_favorite(conn, id));
+        }
+        WriteOp::SetMetadataCache {
+            key,
+            provider,
+            payload,
+            ack,
+        } => {
+            let _ = ack.send(graph::set_metadata_cache(conn, &key, &provider, &payload));
+        }
+        WriteOp::SavePersonBio {
+            person_id,
+            bio,
+            ack,
+        } => {
+            let _ = ack.send(graph::save_person_bio(conn, person_id, &bio));
+        }
+        WriteOp::SaveTrackLyrics {
+            track_id,
+            synced_lrc,
+            plain,
+            ack,
+        } => {
+            let _ = ack.send(graph::save_track_lyrics(
+                conn,
+                track_id,
+                synced_lrc.as_deref(),
+                plain.as_deref(),
+            ));
         }
     }
 }
@@ -303,10 +450,36 @@ fn upsert_batch(conn: &mut Connection, batch: &[ScannedFile]) -> CoreResult<()> 
             )
             .map_err(db_err)?;
 
+        let composer_id = match item.composer.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(c) => Some(upsert_person(&tx, &mut caches, c)?),
+            None => None,
+        };
+        let work_id = if let Some(ref wt) = item.work_title {
+            let comp_name = item.composer.as_deref().unwrap_or(album_artist_name);
+            Some(graph::upsert_work_and_performance(
+                &tx,
+                wt,
+                composer_id,
+                comp_name,
+                None,
+                None,
+                album_id,
+                version_id,
+                item.conductor.as_deref(),
+                item.ensemble.as_deref(),
+                item.year,
+                &item.format_badge,
+            )?)
+        } else {
+            None
+        };
+
         let track_id: i64 = tx
             .prepare_cached(
-                "INSERT INTO tracks (file_id, album_id, version_id, artist_id, title, artist_name, disc_no, track_no, genre, duration_secs, format_badge)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                "INSERT INTO tracks (file_id, album_id, version_id, artist_id, title, artist_name, disc_no, track_no, genre, duration_secs, format_badge,
+                                     codec, sample_rate, bit_depth, channels, year, label, root_id,
+                                     composer_id, composer_name, work_id, work_title, movement_no, movement_title)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)
                  ON CONFLICT(file_id) DO UPDATE SET
                    album_id = excluded.album_id,
                    version_id = excluded.version_id,
@@ -317,7 +490,20 @@ fn upsert_batch(conn: &mut Connection, batch: &[ScannedFile]) -> CoreResult<()> 
                    track_no = excluded.track_no,
                    genre = excluded.genre,
                    duration_secs = excluded.duration_secs,
-                   format_badge = excluded.format_badge
+                   format_badge = excluded.format_badge,
+                   codec = excluded.codec,
+                   sample_rate = excluded.sample_rate,
+                   bit_depth = excluded.bit_depth,
+                   channels = excluded.channels,
+                   year = excluded.year,
+                   label = excluded.label,
+                   root_id = excluded.root_id,
+                   composer_id = COALESCE(excluded.composer_id, tracks.composer_id),
+                   composer_name = COALESCE(excluded.composer_name, tracks.composer_name),
+                   work_id = COALESCE(excluded.work_id, tracks.work_id),
+                   work_title = COALESCE(excluded.work_title, tracks.work_title),
+                   movement_no = COALESCE(excluded.movement_no, tracks.movement_no),
+                   movement_title = COALESCE(excluded.movement_title, tracks.movement_title)
                  RETURNING id",
             )
             .map_err(db_err)?
@@ -334,10 +520,46 @@ fn upsert_batch(conn: &mut Connection, batch: &[ScannedFile]) -> CoreResult<()> 
                     item.genre,
                     item.duration_secs,
                     item.format_badge,
+                    item.codec,
+                    item.sample_rate as i64,
+                    item.bit_depth as i64,
+                    item.channels as i64,
+                    item.year,
+                    item.label,
+                    item.root_id,
+                    composer_id,
+                    item.composer,
+                    work_id,
+                    item.work_title,
+                    item.movement_no.map(|n| n as i64),
+                    item.movement_title,
                 ],
                 |r| r.get(0),
             )
             .map_err(db_err)?;
+
+        if !item.credits.is_empty() {
+            tx.prepare_cached("DELETE FROM credits WHERE entity_type = 'track' AND entity_id = ?1")
+                .map_err(db_err)?
+                .execute(params![track_id])
+                .map_err(db_err)?;
+            for (person, cat, role) in &item.credits {
+                let pid = upsert_person(&tx, &mut caches, person)?;
+                tx.prepare_cached(
+                    "INSERT INTO credits (entity_type, entity_id, person_id, role_category, role_name)
+                     VALUES ('track', ?1, ?2, ?3, ?4)",
+                )
+                .map_err(db_err)?
+                .execute(params![track_id, pid, cat, role])
+                .map_err(db_err)?;
+            }
+        }
+        if item.label.is_some() {
+            tx.prepare_cached("UPDATE albums SET label = COALESCE(?1, label) WHERE id = ?2")
+                .map_err(db_err)?
+                .execute(params![item.label, album_id])
+                .map_err(db_err)?;
+        }
 
         upsert_fts_track(
             &tx,
@@ -757,6 +979,11 @@ fn save_analysis(conn: &mut Connection, a: &TrackAnalysis) -> CoreResult<()> {
             .map_err(db_err)?;
     }
 
+    tx.prepare_cached("UPDATE tracks SET dynamic_range = ?1 WHERE id = ?2")
+        .map_err(db_err)?
+        .execute(params![a.dynamic_range, a.track_id])
+        .map_err(db_err)?;
+
     tx.commit().map_err(db_err)
 }
 
@@ -791,6 +1018,12 @@ fn record_play(
         params![profile_id, track_id, path_str, title, artist_name, album_title, art_str, duration_secs, ts],
     )
     .map_err(db_err)?;
+    if let Some(tid) = track_id {
+        let _ = conn.execute(
+            "UPDATE tracks SET play_count = play_count + 1 WHERE id = ?1",
+            params![tid],
+        );
+    }
     Ok(())
 }
 

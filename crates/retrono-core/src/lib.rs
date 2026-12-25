@@ -3,6 +3,7 @@ pub mod audio;
 pub mod dsp;
 pub mod events;
 pub mod library;
+pub mod metadata;
 pub mod nav;
 pub mod traits;
 
@@ -26,6 +27,12 @@ pub use events::{CoreCommand, CoreEvent};
 pub use library::{
     AlbumDetail, AlbumSummary, AlbumVersionInfo, ArtistDetail, ArtistSummary, FolderEntry,
     GenreSummary, LibrarySnapshot, LibraryStats, ScannedFile, SearchResults, StorageRoot, TrackRow,
+};
+pub use metadata::{
+    AlbumWorkGroup, ArtistCreditAppearance, Bookmark, ComposerSummary, CreditEntry, DailyMix,
+    FocusCriterion, FocusFacet, FocusFacetsSummary, FocusLogic, FocusQuery, FocusResult,
+    GraphStateSnapshot, LyricLine, MetadataSettings, NowPlayingEnrichment, PerformanceSummary,
+    RadioStation, SmartPlaylistSummary, TagSummary, TrackLyrics, WorkDetail, WorkSummary,
 };
 pub use nav::{Route, ThemeMode};
 pub use traits::{

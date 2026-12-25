@@ -23,6 +23,7 @@ pub enum Route {
     NowPlaying,
     DisplayMode,
     Dsp,
+    CompositionDetail(i64),
 }
 
 impl Route {
@@ -48,6 +49,7 @@ impl Route {
             Self::NowPlaying => "Now Playing",
             Self::DisplayMode => "Display",
             Self::Dsp => "DSP",
+            Self::CompositionDetail(_) => "Composition",
         }
     }
 
@@ -73,6 +75,7 @@ impl Route {
             Self::NowPlaying => 17,
             Self::DisplayMode => 18,
             Self::Dsp => 19,
+            Self::CompositionDetail(_) => 20,
         }
     }
 }

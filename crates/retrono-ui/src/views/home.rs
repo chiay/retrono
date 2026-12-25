@@ -1,14 +1,16 @@
-use super::{album_card, fmt_total_hours};
+use super::{album_card, artwork_box, fmt_total_hours};
 use crate::{icons::icon, theme::Palette};
-use gpui_kit::{assets::IconName, *};
-use retrono_core::LibrarySnapshot;
+use gpui_kit::{assets::IconName, prelude::FluentBuilder, *};
+use retrono_core::{DailyMix, LibrarySnapshot};
 
 pub fn render_home(
     lib: &LibrarySnapshot,
+    daily_mixes: &[DailyMix],
     palette: Palette,
     on_add_folder: impl Fn(&mut Window, &mut App) + 'static,
     on_rescan: impl Fn(&mut Window, &mut App) + 'static,
     on_open_album: impl Fn(i64, &mut Window, &mut App) + Clone + 'static,
+    on_play_mix: impl Fn(String, &mut Window, &mut App) + Clone + 'static,
 ) -> impl IntoElement {
     let mut recent_row = div().flex().flex_wrap().gap_3();
     for (idx, album) in lib.recent_albums.iter().enumerate() {
@@ -92,6 +94,66 @@ pub fn render_home(
                     recent_row.into_any_element()
                 }),
         )
+        .when(!daily_mixes.is_empty(), |el| {
+            let mut mix_row = div().flex().flex_wrap().gap_3();
+            for (i, m) in daily_mixes.iter().enumerate() {
+                let id = m.id.clone();
+                let cb = on_play_mix.clone();
+                mix_row = mix_row.child(
+                    div()
+                        .id(("home-mix", i))
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .w(px(230.0))
+                        .p_3()
+                        .rounded_lg()
+                        .bg(palette.bg_surface)
+                        .border_1()
+                        .border_color(palette.border_subtle)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(palette.bg_hover))
+                        .on_click(move |_, w, cx| cb(id.clone(), w, cx))
+                        .child(artwork_box(m.artwork_path.as_deref(), 48.0, false, palette))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .min_w_0()
+                                .flex_1()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(palette.text_primary)
+                                        .truncate()
+                                        .child(m.title.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(palette.text_secondary)
+                                        .truncate()
+                                        .child(m.subtitle.clone()),
+                                ),
+                        ),
+                );
+            }
+            el.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(palette.text_primary)
+                            .child("Daily Mixes"),
+                    )
+                    .child(mix_row),
+            )
+        })
 }
 
 fn stat_card(label: &'static str, value: String, palette: Palette) -> impl IntoElement {
