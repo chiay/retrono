@@ -43,9 +43,10 @@ use gpui_kit::{
 use retrono_core::{
     AlbumDetail, AlbumSummary, ArtistDetail, ArtistSummary, CoreCommand, CoreEvent, DeviceInfo,
     DspConfig, DspPreset, DspStageKind, FocusLogic, FocusQuery, FocusResult, FolderEntry,
-    GraphStateSnapshot, LibrarySnapshot, NowPlayingEnrichment, OpraProfile, PlayActionPrefs,
-    PlaybackState, QueueSnapshot, RadioStation, Route, SearchResults, ThemeMode, TrackRow,
-    UserStateSnapshot, VolumeLevelingConfig, WorkDetail,
+    GraphStateSnapshot, LibrarySnapshot, NetworkSettings, NowPlayingEnrichment, OpraProfile,
+    PlayActionPrefs, PlaybackState, QueueSnapshot, RadioStation, Route, SearchResults,
+    ServerStatus, ThemeMode, TrackRow, UserStateSnapshot, VolumeLevelingConfig, WorkDetail,
+    ZonesSnapshot,
 };
 use retrono_server::CoreHandle;
 use std::path::PathBuf;
@@ -70,6 +71,7 @@ struct PlaybarEntity {
     hover_ratio: Option<f32>,
     queue_open: bool,
     dsp_active: bool,
+    zone_group_extra: usize,
     theme_mode: ThemeMode,
 }
 
@@ -95,6 +97,7 @@ impl Render for PlaybarEntity {
             self.hover_ratio,
             self.queue_open,
             self.dsp_active,
+            self.zone_group_extra,
             move |_, _| {
                 let _ = cmd_play.send(CoreCommand::TogglePlayPause);
             },
@@ -211,6 +214,9 @@ pub struct ShellView {
     theme_mode: ThemeMode,
     playback: PlaybackState,
     devices: Vec<DeviceInfo>,
+    zones: ZonesSnapshot,
+    network_settings: NetworkSettings,
+    server_status: ServerStatus,
     device_filter: DeviceBackendFilter,
     library: LibrarySnapshot,
     tracks_arc: Arc<[TrackRow]>,
@@ -279,6 +285,7 @@ impl ShellView {
             hover_ratio: None,
             queue_open: false,
             dsp_active: false,
+            zone_group_extra: 0,
             theme_mode,
         });
         let status_entity = cx.new(|_| StatusBadgeEntity {
@@ -390,6 +397,31 @@ impl ShellView {
                                 view.np_enrichment = Some(enr);
                             }
                             CoreEvent::DevicesUpdated(devices) => view.devices = devices,
+                            CoreEvent::ZonesUpdated(zones) => {
+                                let extra = zones
+                                    .zones
+                                    .iter()
+                                    .find(|z| z.id == zones.active_zone_id)
+                                    .and_then(|z| z.group_id.as_ref())
+                                    .map(|gid| {
+                                        zones
+                                            .zones
+                                            .iter()
+                                            .filter(|z| z.group_id.as_ref() == Some(gid))
+                                            .count()
+                                            .saturating_sub(1)
+                                    })
+                                    .unwrap_or(0);
+                                view.playbar_entity.update(cx, |pb, cx| {
+                                    pb.zone_group_extra = extra;
+                                    cx.notify();
+                                });
+                                view.zones = zones;
+                            }
+                            CoreEvent::NetworkStatusUpdated { settings, status } => {
+                                view.network_settings = settings;
+                                view.server_status = status;
+                            }
                             CoreEvent::LibraryUpdated(snapshot) => {
                                 view.tracks_arc = Arc::from(snapshot.tracks.as_slice());
                                 view.track_paths_arc = Arc::from(
@@ -468,6 +500,9 @@ impl ShellView {
             theme_mode,
             playback: PlaybackState::default(),
             devices: Vec::new(),
+            zones: ZonesSnapshot::default(),
+            network_settings: NetworkSettings::default(),
+            server_status: ServerStatus::default(),
             device_filter: DeviceBackendFilter::All,
             library: LibrarySnapshot::default(),
             tracks_arc: Arc::from([]),
@@ -1160,6 +1195,8 @@ impl ShellView {
                 let v_xf = view.clone();
                 let v_pa = view.clone();
                 let v_meta = view.clone();
+                let v_net = view.clone();
+                let v_net_ref = view.clone();
                 let v_sw = view.clone();
                 let v_cp = view;
                 let profile_count = self.user_state.profiles.len();
@@ -1174,6 +1211,9 @@ impl ShellView {
                     &self.queue.volume_leveling,
                     self.queue.crossfade_secs,
                     &self.graph.metadata_settings,
+                    &self.network_settings,
+                    &self.server_status,
+                    self.zones.discovered_endpoints.len(),
                     &self.user_state,
                     palette,
                     move |_, cx| {
@@ -1210,6 +1250,16 @@ impl ShellView {
                     move |settings, _, cx| {
                         let _ = v_meta.update(cx, |this, _| {
                             this.send_cmd(CoreCommand::SetMetadataSettings(settings));
+                        });
+                    },
+                    move |settings, _, cx| {
+                        let _ = v_net.update(cx, |this, _| {
+                            this.send_cmd(CoreCommand::SetNetworkSettings(settings));
+                        });
+                    },
+                    move |_, cx| {
+                        let _ = v_net_ref.update(cx, |this, _| {
+                            this.send_cmd(CoreCommand::RefreshNetworkEndpoints);
                         });
                     },
                     move |id, _, cx| {
@@ -1362,6 +1412,10 @@ impl Render for ShellView {
         let view_dev_sel = view.clone();
         let view_dev_filter = view.clone();
         let view_asio_panel = view.clone();
+        let view_zone_sel = view.clone();
+        let view_zone_grp = view.clone();
+        let view_zone_ungrp = view.clone();
+        let view_zone_xfer = view.clone();
         let view_q_jump = view.clone();
         let view_q_rm = view.clone();
         let view_q_mv = view.clone();
@@ -1404,6 +1458,7 @@ impl Render for ShellView {
                 Some(
                     render_device_picker(
                         &self.devices,
+                        &self.zones,
                         &self.playback.output_config,
                         self.device_filter,
                         max_popover_h,
@@ -1422,6 +1477,49 @@ impl Render for ShellView {
                         move |dev_id, _, cx| {
                             let _ = view_asio_panel.update(cx, |this, _| {
                                 this.send_cmd(CoreCommand::OpenAsioControlPanel(dev_id));
+                            });
+                        },
+                        move |zone_id, _, cx| {
+                            let _ = view_zone_sel.update(cx, |this, _| {
+                                this.send_cmd(CoreCommand::SelectZone(zone_id));
+                            });
+                        },
+                        move |master_id, member_id, _, cx| {
+                            let _ = view_zone_grp.update(cx, |this, _| {
+                                let mut members = vec![member_id];
+                                if let Some(gid) = this
+                                    .zones
+                                    .zones
+                                    .iter()
+                                    .find(|z| z.id == master_id)
+                                    .and_then(|z| z.group_id.as_ref())
+                                {
+                                    for z in &this.zones.zones {
+                                        if z.group_id.as_ref() == Some(gid)
+                                            && z.id != master_id
+                                            && !members.contains(&z.id)
+                                        {
+                                            members.push(z.id.clone());
+                                        }
+                                    }
+                                }
+                                this.send_cmd(CoreCommand::GroupZones {
+                                    master_id,
+                                    member_ids: members,
+                                });
+                            });
+                        },
+                        move |zone_id, _, cx| {
+                            let _ = view_zone_ungrp.update(cx, |this, _| {
+                                this.send_cmd(CoreCommand::UngroupZone(zone_id));
+                            });
+                        },
+                        move |from_zone_id, to_zone_id, _, cx| {
+                            let _ = view_zone_xfer.update(cx, |this, _| {
+                                this.send_cmd(CoreCommand::TransferZone {
+                                    from_zone_id,
+                                    to_zone_id,
+                                });
                             });
                         },
                         move |_, cx| {

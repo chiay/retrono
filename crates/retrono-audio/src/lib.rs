@@ -15,6 +15,18 @@ use std::sync::Arc;
 
 pub type BackendFactory = Arc<dyn Fn() -> Box<dyn OutputBackend> + Send + Sync>;
 
+#[derive(Debug, Clone)]
+pub struct TransferSnapshot {
+    pub current_path: Option<PathBuf>,
+    pub position_secs: f64,
+    pub playing: bool,
+    pub history: Vec<PathBuf>,
+    pub queue: VecDeque<PathBuf>,
+    pub shuffle: bool,
+    pub repeat: RepeatMode,
+    pub crossfade_secs: f32,
+}
+
 pub struct AudioEngine {
     pipeline: Option<ActivePipeline>,
     history: Vec<PathBuf>,
@@ -334,7 +346,64 @@ impl AudioEngine {
     pub fn set_output_config(&mut self, config: OutputConfig) {
         self.config = config;
         if let Some(current) = self.current_path.clone() {
-            self.start_track(current);
+            let snap = self.capture_transfer();
+            self.restore_transfer(snap);
+            let _ = current;
+        } else {
+            (self.on_update)(self.state());
+        }
+    }
+
+    pub fn set_backend_factory(&mut self, factory: BackendFactory) {
+        self.backend_factory = factory;
+        if self.current_path.is_some() {
+            let snap = self.capture_transfer();
+            self.restore_transfer(snap);
+        }
+    }
+
+    pub fn capture_transfer(&self) -> TransferSnapshot {
+        let st = self.state();
+        TransferSnapshot {
+            current_path: self.current_path.clone(),
+            position_secs: st.position_secs,
+            playing: st.playing,
+            history: self.history.clone(),
+            queue: self.queue.clone(),
+            shuffle: self.shuffle,
+            repeat: self.repeat,
+            crossfade_secs: self.crossfade_secs,
+        }
+    }
+
+    pub fn restore_transfer(&mut self, snap: TransferSnapshot) {
+        if let Some(old) = self.pipeline.take() {
+            old.stop();
+        }
+        self.history = snap.history;
+        self.queue = snap.queue;
+        self.unshuffled_queue = None;
+        self.shuffle = snap.shuffle;
+        self.repeat = snap.repeat;
+        self.crossfade_secs = snap.crossfade_secs.clamp(0.0, 12.0);
+        self.current_path = snap.current_path.clone();
+        if let Some(path) = snap.current_path {
+            let backend = (self.backend_factory)();
+            self.pipeline = Some(ActivePipeline::spawn_at(
+                path,
+                self.queue.clone(),
+                self.config.clone(),
+                backend,
+                self.volume,
+                self.muted,
+                self.crossfade_secs,
+                self.leveling_gain_db,
+                self.repeat == RepeatMode::One,
+                self.dsp_handle.clone(),
+                self.on_update.clone(),
+                snap.position_secs,
+                !snap.playing,
+            ));
         } else {
             (self.on_update)(self.state());
         }

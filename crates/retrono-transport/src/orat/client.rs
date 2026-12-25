@@ -1,0 +1,461 @@
+use crate::framing::{read_frame, write_frame};
+use crate::orat::clock::{ClockSyncEstimator, monotonic_ns};
+use crate::orat::protocol::{
+    FLAG_DSD, FLAG_PCM_I32, FLAG_RETX, ORAT_MAX_PAYLOAD, OratAudioPacket, OratControlMsg,
+};
+use retrono_core::{
+    AudioFormat, CoreError, CoreResult, DeviceInfo, NetworkTransport, OutputBackend, OutputConfig,
+    SignalQuality, SignalStage,
+};
+use std::collections::VecDeque;
+use std::net::{SocketAddr, UdpSocket as StdUdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::net::{TcpStream, UdpSocket};
+use tokio::sync::mpsc;
+
+const RETX_RING_CAP: usize = 512;
+
+pub struct OratTransport;
+
+impl NetworkTransport for OratTransport {
+    fn protocol(&self) -> &'static str {
+        "ORAT"
+    }
+}
+
+struct SharedClientState {
+    offset_ns: AtomicI64,
+    buffered_frames: AtomicU64,
+    target_frames: AtomicU64,
+    drop_every_n: AtomicU32,
+    running: AtomicBool,
+    retx_ring: Mutex<VecDeque<(u32, Vec<u8>)>>,
+}
+
+pub struct OratOutputBackend {
+    endpoint_id: String,
+    endpoint_name: String,
+    control_addr: String,
+    audio_port_hint: u16,
+    shared_play_at_ns: Option<Arc<AtomicU64>>,
+    is_group_slave: bool,
+    drop_every_n: u32,
+    stream_id: u32,
+    seq: u32,
+    frame_offset: u64,
+    channels: usize,
+    rt: Option<tokio::runtime::Runtime>,
+    ctrl_tx: Option<mpsc::Sender<OratControlMsg>>,
+    udp: Option<Arc<StdUdpSocket>>,
+    udp_target: Option<SocketAddr>,
+    shared: Arc<SharedClientState>,
+    pkt_scratch: Vec<u8>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl OratOutputBackend {
+    pub fn new(endpoint_id: String, endpoint_name: String, control_addr: String) -> Self {
+        Self {
+            endpoint_id,
+            endpoint_name,
+            control_addr,
+            audio_port_hint: 0,
+            shared_play_at_ns: None,
+            is_group_slave: false,
+            drop_every_n: 0,
+            stream_id: 1,
+            seq: 0,
+            frame_offset: 0,
+            channels: 2,
+            rt: None,
+            ctrl_tx: None,
+            udp: None,
+            udp_target: None,
+            shared: Arc::new(SharedClientState {
+                offset_ns: AtomicI64::new(0),
+                buffered_frames: AtomicU64::new(0),
+                target_frames: AtomicU64::new(4096),
+                drop_every_n: AtomicU32::new(0),
+                running: AtomicBool::new(false),
+                retx_ring: Mutex::new(VecDeque::with_capacity(RETX_RING_CAP)),
+            }),
+            pkt_scratch: Vec::with_capacity(ORAT_MAX_PAYLOAD + 32),
+            worker: None,
+        }
+    }
+
+    pub fn with_group_sync(mut self, play_at_ns: Arc<AtomicU64>, is_group_slave: bool) -> Self {
+        self.shared_play_at_ns = Some(play_at_ns);
+        self.is_group_slave = is_group_slave;
+        self
+    }
+
+    pub fn with_audio_port(mut self, audio_port: u16) -> Self {
+        self.audio_port_hint = audio_port;
+        self
+    }
+
+    /// Test helper: intentionally skip sending the initial copy of every Nth UDP packet to exercise NACK recovery.
+    pub fn with_simulated_drop_every(mut self, n: u32) -> Self {
+        self.drop_every_n = n;
+        self
+    }
+
+    pub fn clock_offset_us(&self) -> i64 {
+        self.shared.offset_ns.load(Ordering::Relaxed) / 1_000
+    }
+
+    fn send_packet(&mut self, flags: u8, payload: Vec<u8>, frames: u64) -> CoreResult<()> {
+        let (Some(udp), Some(target)) = (self.udp.as_ref(), self.udp_target) else {
+            return Err(CoreError::Backend("ORAT stream not open".into()));
+        };
+        let seq = self.seq;
+        self.seq = self.seq.wrapping_add(1);
+        let pkt = OratAudioPacket {
+            flags,
+            channels: self.channels.min(255) as u8,
+            stream_id: self.stream_id,
+            seq,
+            frame_offset: self.frame_offset,
+            payload,
+        };
+        self.frame_offset += frames;
+        pkt.encode_into(&mut self.pkt_scratch);
+        let wire = self.pkt_scratch.clone();
+        {
+            let mut ring = self.shared.retx_ring.lock().unwrap();
+            if ring.len() == RETX_RING_CAP {
+                ring.pop_front();
+            }
+            ring.push_back((seq, wire.clone()));
+        }
+
+        let drop_n = self.shared.drop_every_n.load(Ordering::Relaxed);
+        if drop_n > 0 && seq > 0 && seq % drop_n == 0 {
+            return Ok(());
+        }
+
+        let _ = udp.send_to(&wire, target);
+        Ok(())
+    }
+
+    fn disconnect(&mut self) {
+        self.shared.running.store(false, Ordering::Release);
+        if let Some(tx) = self.ctrl_tx.take() {
+            let _ = tx.try_send(OratControlMsg::CloseStream {
+                stream_id: self.stream_id,
+            });
+        }
+        if let Some(w) = self.worker.take() {
+            let _ = w.join();
+        }
+        self.udp = None;
+        self.udp_target = None;
+        self.rt = None;
+    }
+}
+
+impl Drop for OratOutputBackend {
+    fn drop(&mut self) {
+        self.disconnect();
+    }
+}
+
+impl OutputBackend for OratOutputBackend {
+    fn name(&self) -> &'static str {
+        "ORAT"
+    }
+
+    fn list_devices(&self) -> CoreResult<Vec<DeviceInfo>> {
+        Ok(vec![DeviceInfo {
+            id: self.endpoint_id.clone(),
+            name: self.endpoint_name.clone(),
+            is_default: false,
+            backend: "ORAT".into(),
+            supports_exclusive: true,
+            supports_control_panel: false,
+        }])
+    }
+
+    fn open(&mut self, format: AudioFormat, _config: &OutputConfig) -> CoreResult<SignalStage> {
+        self.disconnect();
+        self.channels = format.channels.max(1) as usize;
+        self.seq = 0;
+        self.frame_offset = 0;
+        self.shared.drop_every_n.store(self.drop_every_n, Ordering::Relaxed);
+        self.shared.retx_ring.lock().unwrap().clear();
+
+        let std_tcp = std::net::TcpStream::connect(&self.control_addr)
+            .map_err(|e| CoreError::Backend(format!("ORAT connect {} failed: {e}", self.control_addr)))?;
+        let _ = std_tcp.set_nodelay(true);
+        let peer_ip = std_tcp.peer_addr()?.ip();
+        let _ = std_tcp.set_nonblocking(true);
+
+        let std_udp = StdUdpSocket::bind("0.0.0.0:0")?;
+        let udp_send = Arc::new(std_udp.try_clone()?);
+        let _ = std_udp.set_nonblocking(true);
+
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<OratControlMsg>(128);
+        let (open_ack_tx, open_ack_rx) = flume::bounded::<CoreResult<SocketAddr>>(1);
+        let shared = self.shared.clone();
+        shared.running.store(true, Ordering::Release);
+
+        let play_at_base = self.shared_play_at_ns.as_ref().map(|a| {
+            let v = a.load(Ordering::Acquire);
+            if v > 0 { v } else { monotonic_ns() + 120_000_000 }
+        });
+        let stream_id = self.stream_id;
+        let is_group_slave = self.is_group_slave;
+        let is_dsd = matches!(format.encoding, retrono_core::SampleEncoding::Dsd { .. });
+        let audio_port_hint = self.audio_port_hint;
+
+        let worker = std::thread::Builder::new()
+            .name("orat-ctrl".into())
+            .spawn(move || {
+                let Ok(wrt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    let _ = open_ack_tx.send(Err(CoreError::Backend("failed to init orat runtime".into())));
+                    return;
+                };
+                wrt.block_on(async move {
+                    let Ok(mut tcp) = TcpStream::from_std(std_tcp) else {
+                        let _ = open_ack_tx.send(Err(CoreError::Backend("invalid tcp socket".into())));
+                        return;
+                    };
+                    let Ok(udp_retx) = UdpSocket::from_std(std_udp) else {
+                        let _ = open_ack_tx.send(Err(CoreError::Backend("invalid udp socket".into())));
+                        return;
+                    };
+                    if write_frame(
+                        &mut tcp,
+                        &OratControlMsg::Hello {
+                            client_name: "Retrono Core".into(),
+                        },
+                    )
+                    .await
+                    .is_err()
+                    {
+                        let _ = open_ack_tx.send(Err(CoreError::Backend("ORAT Hello failed".into())));
+                        return;
+                    }
+                    let ack_audio_port = match read_frame::<_, OratControlMsg>(&mut tcp).await {
+                        Ok(Some(OratControlMsg::HelloAck { audio_port, .. })) => audio_port,
+                        _ => audio_port_hint,
+                    };
+                    let udp_target = SocketAddr::new(peer_ip, ack_audio_port);
+
+                    let (mut reader, mut writer) = tcp.into_split();
+                    let mut clock = ClockSyncEstimator::new();
+                    let mut ping_seq = 0u32;
+                    let mut ping_tick = tokio::time::interval(Duration::from_millis(200));
+                    let mut opened_notified = false;
+
+                    // Prime clock sync before OpenStream.
+                    let init_ping = OratControlMsg::ClockPing {
+                        seq: ping_seq,
+                        t1_ns: monotonic_ns(),
+                    };
+                    ping_seq = ping_seq.wrapping_add(1);
+                    let _ = write_frame(&mut writer, &init_ping).await;
+                    if let Ok(Some(OratControlMsg::ClockPong { t1_ns, t2_ns, t3_ns, .. })) =
+                        read_frame::<_, OratControlMsg>(&mut reader).await
+                    {
+                        clock.record(t1_ns, t2_ns, t3_ns, monotonic_ns());
+                        shared.offset_ns.store(clock.offset_ns(), Ordering::Relaxed);
+                    }
+                    let offset_ns = shared.offset_ns.load(Ordering::Relaxed);
+                    let mapped_play_at =
+                        play_at_base.map(|t| (t as i128 + offset_ns as i128).max(0) as u64);
+
+                    let _ = write_frame(
+                        &mut writer,
+                        &OratControlMsg::OpenStream {
+                            stream_id,
+                            format,
+                            is_dsd,
+                            play_at_ns: mapped_play_at,
+                            is_group_slave,
+                            jitter_target_ms: 80,
+                        },
+                    )
+                    .await;
+
+                    loop {
+                        if !shared.running.load(Ordering::Acquire) {
+                            break;
+                        }
+                        tokio::select! {
+                            Some(msg) = ctrl_rx.recv() => {
+                                if write_frame(&mut writer, &msg).await.is_err() {
+                                    break;
+                                }
+                            }
+                            res = read_frame::<_, OratControlMsg>(&mut reader) => {
+                                let Ok(Some(msg)) = res else {
+                                    break;
+                                };
+                                match msg {
+                                    OratControlMsg::StreamOpened { .. } => {
+                                        if !opened_notified {
+                                            opened_notified = true;
+                                            let _ = open_ack_tx.send(Ok(udp_target));
+                                        }
+                                    }
+                                    OratControlMsg::StreamError { message, .. } => {
+                                        if !opened_notified {
+                                            opened_notified = true;
+                                            let _ = open_ack_tx.send(Err(CoreError::Backend(message)));
+                                        }
+                                    }
+                                    OratControlMsg::ClockPong { t1_ns, t2_ns, t3_ns, .. } => {
+                                        clock.record(t1_ns, t2_ns, t3_ns, monotonic_ns());
+                                        shared.offset_ns.store(clock.offset_ns(), Ordering::Relaxed);
+                                    }
+                                    OratControlMsg::BufferFeedback {
+                                        buffered_frames,
+                                        target_frames,
+                                        ..
+                                    } => {
+                                        shared.buffered_frames.store(buffered_frames, Ordering::Relaxed);
+                                        shared.target_frames.store(target_frames.max(1024), Ordering::Relaxed);
+                                    }
+                                    OratControlMsg::Nack { missing_seqs, .. } => {
+                                        let to_resend: Vec<Vec<u8>> = {
+                                            let ring = shared.retx_ring.lock().unwrap();
+                                            missing_seqs
+                                                .iter()
+                                                .filter_map(|ms| {
+                                                    ring.iter()
+                                                        .find(|(s, _)| s == ms)
+                                                        .map(|(_, bytes)| {
+                                                            let mut copy = bytes.clone();
+                                                            if copy.len() >= 3 {
+                                                                copy[2] |= FLAG_RETX;
+                                                            }
+                                                            copy
+                                                        })
+                                                })
+                                                .collect()
+                                        };
+                                        for pkt_bytes in to_resend {
+                                            let _ = udp_retx.send_to(&pkt_bytes, udp_target).await;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            _ = ping_tick.tick() => {
+                                let ping = OratControlMsg::ClockPing {
+                                    seq: ping_seq,
+                                    t1_ns: monotonic_ns(),
+                                };
+                                ping_seq = ping_seq.wrapping_add(1);
+                                let _ = write_frame(&mut writer, &ping).await;
+                            }
+                        }
+                    }
+                    if !opened_notified {
+                        let _ = open_ack_tx.send(Err(CoreError::Backend("ORAT control closed".into())));
+                    }
+                });
+            })
+            .map_err(|e| CoreError::Backend(e.to_string()))?;
+
+        let udp_target = open_ack_rx
+            .recv_timeout(Duration::from_secs(3))
+            .map_err(|_| CoreError::Backend("ORAT OpenStream timeout".into()))??;
+
+        self.rt = None;
+        self.ctrl_tx = Some(ctrl_tx);
+        self.udp = Some(udp_send);
+        self.udp_target = Some(udp_target);
+        self.worker = Some(worker);
+
+        let detail = if is_group_slave {
+            format!("ORAT · {} · Synced slave", format.display_badge())
+        } else {
+            format!("ORAT · {} · Clock-slave UDP", format.display_badge())
+        };
+        Ok(SignalStage {
+            name: self.endpoint_name.clone(),
+            detail,
+            quality: if is_group_slave {
+                SignalQuality::Enhanced
+            } else {
+                SignalQuality::Lossless
+            },
+        })
+    }
+
+    fn write_i32(&mut self, samples: &[i32], channels: usize) -> CoreResult<usize> {
+        let ch = channels.max(1);
+        let frame_bytes = ch * 4;
+        let max_frames = (ORAT_MAX_PAYLOAD / frame_bytes).max(1);
+        let total_frames = samples.len() / ch;
+        let mut written = 0usize;
+
+        while written < total_frames {
+            let take_frames = (total_frames - written).min(max_frames);
+            let start = written * ch;
+            let end = start + take_frames * ch;
+            let mut payload = Vec::with_capacity(take_frames * frame_bytes);
+            for &s in &samples[start..end] {
+                payload.extend_from_slice(&s.to_le_bytes());
+            }
+            self.send_packet(FLAG_PCM_I32, payload, take_frames as u64)?;
+            written += take_frames;
+        }
+        Ok(written)
+    }
+
+    fn supports_native_dsd(&self) -> bool {
+        true
+    }
+
+    fn write_dsd_bytes(&mut self, bytes: &[u8], channels: usize) -> CoreResult<usize> {
+        let ch = channels.max(1);
+        let pair_bytes = ch * 2;
+        let max_chunk = (ORAT_MAX_PAYLOAD / pair_bytes).max(1) * pair_bytes;
+        let mut pos = 0usize;
+        while pos < bytes.len() {
+            let end = (pos + max_chunk).min(bytes.len());
+            let frames = ((end - pos) / pair_bytes) as u64;
+            self.send_packet(FLAG_DSD, bytes[pos..end].to_vec(), frames)?;
+            pos = end;
+        }
+        Ok(pos)
+    }
+
+    fn pause(&mut self) {
+        if let Some(tx) = self.ctrl_tx.as_ref() {
+            let _ = tx.try_send(OratControlMsg::Pause {
+                stream_id: self.stream_id,
+            });
+        }
+    }
+
+    fn resume(&mut self) {
+        if let Some(tx) = self.ctrl_tx.as_ref() {
+            let _ = tx.try_send(OratControlMsg::Resume {
+                stream_id: self.stream_id,
+            });
+        }
+    }
+
+    fn drain(&mut self) {
+        if let Some(tx) = self.ctrl_tx.as_ref() {
+            let _ = tx.try_send(OratControlMsg::Drain {
+                stream_id: self.stream_id,
+            });
+        }
+        std::thread::sleep(Duration::from_millis(60));
+    }
+
+    fn close(&mut self) {
+        self.disconnect();
+    }
+}

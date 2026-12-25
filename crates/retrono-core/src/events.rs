@@ -11,6 +11,7 @@ use crate::metadata::{
     RadioStation, WorkDetail,
 };
 use crate::nav::Route;
+use crate::network::{NetworkSettings, ServerStatus, ZonesSnapshot};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -127,6 +128,26 @@ pub enum CoreCommand {
     SetMetadataSettings(MetadataSettings),
     EnrichCurrentTrack,
     IdentifyTrackAcoustId(PathBuf),
+    SelectZone(String),
+    GroupZones {
+        master_id: String,
+        member_ids: Vec<String>,
+    },
+    UngroupZone(String),
+    TransferZone {
+        from_zone_id: String,
+        to_zone_id: String,
+    },
+    SetZoneVolume {
+        zone_id: String,
+        volume: f32,
+    },
+    SetZoneClockPriority {
+        zone_id: String,
+        priority: u8,
+    },
+    SetNetworkSettings(NetworkSettings),
+    RefreshNetworkEndpoints,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -172,5 +193,10 @@ pub enum CoreEvent {
     },
     RadioDirectoryLoaded(Vec<RadioStation>),
     NowPlayingEnriched(NowPlayingEnrichment),
+    ZonesUpdated(ZonesSnapshot),
+    NetworkStatusUpdated {
+        settings: NetworkSettings,
+        status: ServerStatus,
+    },
     Error(String),
 }

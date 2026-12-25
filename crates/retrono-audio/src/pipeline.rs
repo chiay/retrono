@@ -84,8 +84,41 @@ impl ActivePipeline {
         dsp_handle: DspHandle,
         on_update: Arc<dyn Fn(PlaybackState) + Send + Sync>,
     ) -> Self {
+        Self::spawn_at(
+            initial_path,
+            initial_queue,
+            output_config,
+            backend,
+            initial_volume,
+            initial_muted,
+            initial_crossfade_secs,
+            initial_leveling_db,
+            initial_repeat_one,
+            dsp_handle,
+            on_update,
+            0.0,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_at(
+        initial_path: PathBuf,
+        initial_queue: VecDeque<PathBuf>,
+        output_config: OutputConfig,
+        backend: Box<dyn OutputBackend>,
+        initial_volume: f32,
+        initial_muted: bool,
+        initial_crossfade_secs: f32,
+        initial_leveling_db: f32,
+        initial_repeat_one: bool,
+        dsp_handle: DspHandle,
+        on_update: Arc<dyn Fn(PlaybackState) + Send + Sync>,
+        initial_seek_secs: f64,
+        start_paused: bool,
+    ) -> Self {
         let (ctrl_tx, ctrl_rx) = flume::unbounded();
-        let paused = Arc::new(AtomicBool::new(false));
+        let paused = Arc::new(AtomicBool::new(start_paused));
         let stopped = Arc::new(AtomicBool::new(false));
         let played_frames = Arc::new(AtomicU64::new(0));
         let active_out_rate = Arc::new(AtomicU32::new(44_100));
@@ -96,7 +129,8 @@ impl ActivePipeline {
         let repeat_one = Arc::new(AtomicBool::new(initial_repeat_one));
 
         let initial_state = PlaybackState {
-            playing: true,
+            playing: !start_paused,
+            position_secs: initial_seek_secs.max(0.0),
             volume: initial_volume,
             muted: initial_muted,
             volume_leveling_db: if initial_leveling_db.abs() > 0.01 {
@@ -144,6 +178,7 @@ impl ActivePipeline {
                     dsp_c,
                     state_c,
                     on_update,
+                    initial_seek_secs,
                 );
             })
             .expect("failed to spawn decode thread");
@@ -418,6 +453,7 @@ fn run_pipeline(
     dsp_handle: DspHandle,
     state: Arc<Mutex<PlaybackState>>,
     on_update: Arc<dyn Fn(PlaybackState) + Send + Sync>,
+    mut pending_initial_seek_secs: f64,
 ) {
     let backend_name = backend.name();
     let (mut prod, cons): (Producer<i32>, Consumer<i32>) = RingBuffer::new(RING_CAPACITY_SAMPLES);
@@ -577,12 +613,24 @@ fn run_pipeline(
         let mut fade_ctx: Option<CrossfadeState> = None;
         let mut xf_handed_off = false;
 
-        played_frames.store(0, Ordering::Relaxed);
+        let init_pos = if pending_initial_seek_secs > 0.05 {
+            let clamped = pending_initial_seek_secs.clamp(0.0, duration_secs.max(0.0));
+            let _ = decoder.seek(clamped);
+            let target_frame = (clamped * out_fmt.sample_rate as f64) as u64;
+            played_frames.store(target_frame, Ordering::Relaxed);
+            decoded_frames = target_frame;
+            pending_initial_seek_secs = 0.0;
+            clamped
+        } else {
+            pending_initial_seek_secs = 0.0;
+            played_frames.store(0, Ordering::Relaxed);
+            0.0
+        };
         {
             let mut s = state.lock().unwrap();
             s.playing = !paused.load(Ordering::Relaxed);
             s.duration_secs = duration_secs;
-            s.position_secs = 0.0;
+            s.position_secs = init_pos;
             s.queue_len = queue.len();
             s.volume_leveling_db = leveling_opt(&leveling_bits);
             s.crossfade_secs = f32::from_bits(crossfade_bits.load(Ordering::Relaxed));

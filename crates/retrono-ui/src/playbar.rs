@@ -14,6 +14,7 @@ pub fn render_playbar(
     hover_ratio: Option<f32>,
     queue_open: bool,
     dsp_active: bool,
+    zone_group_extra: usize,
     on_toggle_play: impl Fn(&mut Window, &mut App) + 'static,
     on_prev: impl Fn(&mut Window, &mut App) + 'static,
     on_next: impl Fn(&mut Window, &mut App) + 'static,
@@ -64,10 +65,15 @@ pub fn render_playbar(
             &[][..],
         ),
     };
-    let zone_label = playback
+    let base_zone = playback
         .active_device
         .clone()
         .unwrap_or_else(|| "Zone".into());
+    let zone_label = if zone_group_extra > 0 {
+        format!("{base_zone} +{zone_group_extra}")
+    } else {
+        base_zone
+    };
 
     div()
         .flex()

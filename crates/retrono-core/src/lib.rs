@@ -5,6 +5,7 @@ pub mod events;
 pub mod library;
 pub mod metadata;
 pub mod nav;
+pub mod network;
 pub mod traits;
 
 pub use analysis::{
@@ -35,6 +36,10 @@ pub use metadata::{
     RadioStation, SmartPlaylistSummary, TagSummary, TrackLyrics, WorkDetail, WorkSummary,
 };
 pub use nav::{Route, ThemeMode};
+pub use network::{
+    EndpointCapabilities, EndpointKind, NetworkEndpoint, NetworkSettings, ServerStatus,
+    ZoneSummary, ZonesSnapshot,
+};
 pub use traits::{
     AudioDecoder, CoreError, CoreResult, DecodedChunk, DspStage, LibraryStore, MetadataProvider,
     NetworkTransport, OutputBackend,

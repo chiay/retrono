@@ -108,7 +108,7 @@ Every sample travelling from disk to DAC is tracked in real time. Open the **Sig
   </tr>
 </table>
 
-> **Coming Next (M6):** Dual-protocol multi-room streaming with **ORAT** (*Open Retrono Audio Transport* for `retrono-server` / `retrono-bridge` & `--remote` UI) and built-in **SlimProto (Squeezelite server)** compatibility for WiiM, RoPieee, piCorePlayer, and Volumio streamers.
+> **Coming Next (M7):** Atomic database backup/restore (`VACUUM INTO`), library cleanup, in-app tag editor & album identifier, remappable keyboard shortcuts, and cross-platform installers (Windows `.msi`/`.exe`, macOS Universal `.dmg`, Linux `.AppImage`/`.deb`/Flatpak).
 
 ---
 
@@ -128,12 +128,12 @@ Retrono is structured as a modular Cargo workspace with strict trait boundaries 
 | `retrono-dsp` | Atomic-swap (`arc-swap`) 64-bit `f64` DSP suite: Headroom, `rubato` SRC, PEQ, OPRA, `realfft` Convolution, Speaker Setup, Crossfeed, Procedural EQ, TPDF dither. |
 | `retrono-library` | Parallel `lofty` scanner, `notify` live watcher, artwork cache, `ebur128` + 23D acoustic analyzer, and classical Work/Movement parser. |
 | `retrono-metadata` | Optional, offline-cached enrichers: MusicBrainz, Cover Art Archive, Wikipedia, LRCLIB, Radio Browser, `rusty-chromaprint` AcoustID, Discogs/Last.fm. |
-| `retrono-transport` | Network audio protocols: **ORAT** and **SlimProto** server *(planned in M6)*. |
-| `retrono-server` | Embedded/headless core runtime bridging async `tokio` services and the UI over `flume`, plus `souvlaki` OS media controls. |
-| `retrono-ui` | GPUI desktop client (`gpui-kit`) with virtualized views, custom GPU `canvas` waveform & EQ editors, Signal Path popover, and Dark/Light themes. |
-| `apps/retrono` | Unified desktop application (zero sign-in, local-first mode). |
-| `apps/retrono-server` | Standalone headless core daemon (`retrono-server-app`, M6). |
-| `apps/retrono-bridge` | Lightweight network endpoint daemon (`retrono-bridge`, M6). |
+| `retrono-transport` | Network audio protocols: **ORAT** (mDNS, TCP `postcard` control, UDP NACK audio, `rubato` drift sync), built-in **SlimProto** server, multi-room `GroupOutputBackend`, and feature-gated AirPlay 2 / Chromecast / UPnP plugins. |
+| `retrono-server` | Embedded/headless core runtime bridging async `tokio` services and the UI over `flume`, multi-zone manager, remote ORAT server, WebSocket JSON-RPC Extension API, and `souvlaki` OS media controls. |
+| `retrono-ui` | GPUI desktop client (`gpui-kit`) with virtualized views, custom GPU `canvas` waveform & EQ editors, Signal Path popover, Zone Grouping/Transfer picker, and Dark/Light themes. |
+| `apps/retrono` | Unified desktop application (`--remote <host:port>` for remote core, zero sign-in default local mode). |
+| `apps/retrono-server` | Standalone headless core daemon (`retrono-server-app`). |
+| `apps/retrono-bridge` | Lightweight ORAT network endpoint daemon (`retrono-bridge`, `~8.2 MB` RSS streaming). |
 
 ---
 
@@ -147,7 +147,7 @@ Retrono is structured as a modular Cargo workspace with strict trait boundaries 
 | **M3: Audio Analysis, Waveforms & Queue** | `ebur128` + 23D acoustic vectors, GPU waveform seekbar, Queue, Now Playing, Display Mode, Profiles, `souvlaki`. | Done | [#3](https://github.com/chiay/retrono/issues/3) |
 | **M4: Retrono DSP Suite, OPRA & Windows ASIO** | 64-bit `f64` DSP (8 stages), GPU EQ canvas, OPRA sync, `realfft` convolution, `rubato` SRC, pure-Rust COM ASIO (PCM + Native DSD/DoP). | Done | [#4](https://github.com/chiay/retrono/issues/4) |
 | **M5: Graph Metadata, Classical & Focus** | Offline-first open enrichers, Credits, Composers/Compositions/Performances, sub-15 ms Focus, Bookmarks, Tags, Smart Playlists, Local Radio. | Done | [#5](https://github.com/chiay/retrono/issues/5) |
-| **M6: Multi-Room & Network Protocols** | ORAT, SlimProto server, headless `retrono-server` / `retrono-bridge`, Zone Grouping & Transfer, WebSocket JSON-RPC API. | Planned | [#6](https://github.com/chiay/retrono/issues/6) |
+| **M6: Multi-Room & Network Protocols** | ORAT, SlimProto server, headless `retrono-server` / `retrono-bridge` (`8.22 MB` RSS), `--remote` UI, Zone Grouping (`14 µs` skew) & Transfer, WebSocket JSON-RPC API, feature-gated AirPlay/Chromecast/UPnP. | Done | [#6](https://github.com/chiay/retrono/issues/6) |
 | **M7: Polish, Packaging & Release** | Atomic DB backup/restore, tag editor, keybindings, Windows/macOS/Linux installers, accessibility & QA audit. | Planned | [#7](https://github.com/chiay/retrono/issues/7) |
 
 ---
@@ -178,9 +178,14 @@ cd retrono
 # Launch the desktop application (zero sign-in, unified local mode)
 cargo run -p retrono
 
-# Build & run the headless server / bridge stubs (M6)
-cargo run -p retrono-server-app
-cargo run -p retrono-bridge
+# Connect desktop UI to a remote headless retrono-server
+cargo run -p retrono -- --remote 192.168.1.50:9400
+
+# Run the headless Core daemon (ORAT :9400, SlimProto :3483, WS JSON-RPC :9402)
+cargo run -p retrono-server-app -- --name "Studio Core"
+
+# Run the lightweight ORAT audio endpoint daemon (< 15 MB RSS)
+cargo run --release -p retrono-bridge -- --name "Living Room" --port 9410 --audio-port 9411
 
 # Run the full workspace test suite
 cargo test --workspace

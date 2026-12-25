@@ -13,7 +13,7 @@ flowchart LR
     M2 --> M3["M3: Analysis, Waveforms\n& Queue (Done)"]
     M3 --> M4["M4: Retrono DSP, OPRA\n& Windows ASIO (Done)"]
     M4 --> M5["M5: Graph Metadata,\nClassical & Focus (Done)"]
-    M5 --> M6["M6: Multi-Room,\nORAT & SlimProto"]
+    M5 --> M6["M6: Multi-Room,\nORAT & SlimProto (Done)"]
     M6 --> M7["M7: Polish, Packaging\n& Release"]
 ```
 
@@ -125,7 +125,7 @@ flowchart LR
 
 ---
 
-## M6: Multi-Room & Network Protocols (`ORAT` + `SlimProto`)
+## M6: Multi-Room & Network Protocols (`ORAT` + `SlimProto`) *(Completed)*
 **Goal:** Unlock distributed Core / Control / Endpoint topology and day-one compatibility with existing audiophile streamers over open local-network protocols.
 
 - **Scope & Deliverables:**

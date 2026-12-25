@@ -5,5 +5,24 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = []
+airplay = []
+chromecast = []
+upnp = []
+
 [dependencies]
+audioadapter-buffers.workspace = true
+flume.workspace = true
+mdns-sd.workspace = true
+postcard.workspace = true
+retrono-audio.workspace = true
 retrono-core.workspace = true
+rtrb.workspace = true
+rubato.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+sha2.workspace = true

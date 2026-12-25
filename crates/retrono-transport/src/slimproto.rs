@@ -1,0 +1,620 @@
+use retrono_core::{
+    AudioFormat, CoreError, CoreResult, DeviceInfo, EndpointCapabilities, EndpointKind,
+    NetworkEndpoint, NetworkTransport, OutputBackend, OutputConfig, SampleEncoding, SignalQuality,
+    SignalStage,
+};
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
+
+pub const SLIMPROTO_DEFAULT_PORT: u16 = 3483;
+pub const SLIMPROTO_HTTP_DEFAULT_PORT: u16 = 9000;
+
+pub struct SlimProtoTransport;
+
+impl NetworkTransport for SlimProtoTransport {
+    fn protocol(&self) -> &'static str {
+        "SlimProto"
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SlimPlayerInfo {
+    pub mac: String,
+    pub name: String,
+    pub device_id: u8,
+    pub max_sample_rate: u32,
+    pub supports_dsd: bool,
+    pub supports_dop: bool,
+}
+
+struct PlayerSession {
+    info: SlimPlayerInfo,
+    cmd_tx: mpsc::Sender<Vec<u8>>,
+    stream_tx: Option<flume::Sender<Vec<u8>>>,
+    active_ext: String,
+}
+
+pub struct SlimProtoServer {
+    control_addr: SocketAddr,
+    http_addr: SocketAddr,
+    players: Arc<Mutex<HashMap<String, PlayerSession>>>,
+    shutdown: Arc<AtomicBool>,
+    ctrl_task: Option<tokio::task::JoinHandle<()>>,
+    http_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl SlimProtoServer {
+    pub fn start(
+        bind_ip: IpAddr,
+        control_port: u16,
+        http_port: u16,
+        on_players_changed: Arc<dyn Fn() + Send + Sync>,
+    ) -> CoreResult<Self> {
+        let ctrl_std = std::net::TcpListener::bind(SocketAddr::new(bind_ip, control_port))?;
+        ctrl_std.set_nonblocking(true)?;
+        let control_addr = ctrl_std.local_addr()?;
+        let ctrl_listener = TcpListener::from_std(ctrl_std)?;
+
+        let http_std = std::net::TcpListener::bind(SocketAddr::new(bind_ip, http_port))?;
+        http_std.set_nonblocking(true)?;
+        let http_addr = http_std.local_addr()?;
+        let http_listener = TcpListener::from_std(http_std)?;
+
+        let players: Arc<Mutex<HashMap<String, PlayerSession>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let shutdown = Arc::new(AtomicBool::new(false));
+
+        let p_ctrl = players.clone();
+        let s_ctrl = shutdown.clone();
+        let cb_ctrl = on_players_changed;
+        let ctrl_task = tokio::spawn(async move {
+            loop {
+                if s_ctrl.load(Ordering::Acquire) {
+                    break;
+                }
+                match ctrl_listener.accept().await {
+                    Ok((stream, _)) => {
+                        let pm = p_ctrl.clone();
+                        let cb = cb_ctrl.clone();
+                        tokio::spawn(async move {
+                            let _ = handle_slim_player(stream, pm, cb).await;
+                        });
+                    }
+                    Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+                }
+            }
+        });
+
+        let p_http = players.clone();
+        let s_http = shutdown.clone();
+        let http_task = tokio::spawn(async move {
+            loop {
+                if s_http.load(Ordering::Acquire) {
+                    break;
+                }
+                match http_listener.accept().await {
+                    Ok((stream, _)) => {
+                        let pm = p_http.clone();
+                        tokio::spawn(async move {
+                            let _ = handle_http_stream(stream, pm).await;
+                        });
+                    }
+                    Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+                }
+            }
+        });
+
+        Ok(Self {
+            control_addr,
+            http_addr,
+            players,
+            shutdown,
+            ctrl_task: Some(ctrl_task),
+            http_task: Some(http_task),
+        })
+    }
+
+    pub fn control_addr(&self) -> SocketAddr {
+        self.control_addr
+    }
+
+    pub fn http_addr(&self) -> SocketAddr {
+        self.http_addr
+    }
+
+    pub fn endpoints(&self) -> Vec<NetworkEndpoint> {
+        let map = self.players.lock().unwrap();
+        map.values()
+            .map(|s| NetworkEndpoint {
+                id: format!("slim:{}", s.info.mac),
+                name: s.info.name.clone(),
+                kind: EndpointKind::SlimProto,
+                host: self.control_addr.ip().to_string(),
+                control_port: self.control_addr.port(),
+                audio_port: self.http_addr.port(),
+                capabilities: EndpointCapabilities {
+                    max_sample_rate: s.info.max_sample_rate,
+                    max_bit_depth: 32,
+                    supports_native_dsd: s.info.supports_dsd,
+                    supports_dop: s.info.supports_dop,
+                    supports_hardware_volume: true,
+                    hardware_delay_ms: 0,
+                    clock_priority: 40,
+                },
+                online: true,
+            })
+            .collect()
+    }
+
+    pub fn create_backend(&self, mac: &str) -> Option<SlimProtoOutputBackend> {
+        let map = self.players.lock().unwrap();
+        let sess = map.get(mac)?;
+        Some(SlimProtoOutputBackend {
+            mac: mac.to_string(),
+            name: sess.info.name.clone(),
+            http_port: self.http_addr.port(),
+            players: self.players.clone(),
+            stream_tx: None,
+            bit_depth: 24,
+            is_dsd: false,
+            active_format: None,
+        })
+    }
+
+    pub fn shutdown(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        if let Some(t) = self.ctrl_task.take() {
+            t.abort();
+        }
+        if let Some(t) = self.http_task.take() {
+            t.abort();
+        }
+    }
+}
+
+impl Drop for SlimProtoServer {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Outgoing SlimProto frame: `[len: u16 BE = 4 + payload.len()][opcode: 4B][payload]`.
+pub fn encode_slim_frame(opcode: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+    let total_len = (4 + payload.len()) as u16;
+    let mut out = Vec::with_capacity(2 + 4 + payload.len());
+    out.extend_from_slice(&total_len.to_be_bytes());
+    out.extend_from_slice(opcode);
+    out.extend_from_slice(payload);
+    out
+}
+
+pub fn encode_strm_cmd(
+    command: u8,
+    format_byte: u8,
+    pcm_sample_size: u8,
+    pcm_sample_rate: u8,
+    pcm_channels: u8,
+    pcm_endianness: u8,
+    server_port: u16,
+    http_request: &str,
+) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(24 + http_request.len());
+    payload.push(command); // 's', 'p', 'u', 'q', 't'
+    payload.push(b'0'); // autostart: '0' off / '1' on
+    payload.push(format_byte); // 'p' PCM, 'f' FLAC, 'o' OGG, etc.
+    payload.push(pcm_sample_size); // '0'=8,'1'=16,'2'=20,'3'=32,'4'=24
+    payload.push(pcm_sample_rate); // '0'=11k .. '9'=96k, ':'=176.4k, ';'=192k, '<'=352.8k, '='=384k
+    payload.push(pcm_channels); // '1' mono, '2' stereo
+    payload.push(pcm_endianness); // '0' BE, '1' LE
+    payload.push(0); // threshold
+    payload.push(0); // spdif_enable
+    payload.push(0); // trans_period
+    payload.push(b'0'); // trans_type
+    payload.push(0); // flags
+    payload.push(0); // output_threshold
+    payload.push(0); // reserved
+    payload.extend_from_slice(&0u32.to_be_bytes()); // replay_gain
+    payload.extend_from_slice(&server_port.to_be_bytes());
+    payload.extend_from_slice(&0u32.to_be_bytes()); // server_ip (0 = control peer)
+    payload.extend_from_slice(http_request.as_bytes());
+    encode_slim_frame(b"strm", &payload)
+}
+
+pub fn encode_audg_cmd(gain: u32, muted: bool) -> Vec<u8> {
+    let g = if muted { 0u32 } else { gain };
+    let mut payload = Vec::with_capacity(18);
+    payload.extend_from_slice(&g.to_be_bytes()); // old left
+    payload.extend_from_slice(&g.to_be_bytes()); // old right
+    payload.push(1); // adjust
+    payload.push(0xFF); // preamp
+    payload.extend_from_slice(&g.to_be_bytes()); // new left (16.16 fixed)
+    payload.extend_from_slice(&g.to_be_bytes()); // new right (16.16 fixed)
+    encode_slim_frame(b"audg", &payload)
+}
+
+fn rate_to_slim_code(rate: u32) -> u8 {
+    match rate {
+        11_025 => b'0',
+        22_050 => b'1',
+        32_000 => b'2',
+        44_100 => b'3',
+        48_000 => b'4',
+        8_000 => b'5',
+        12_000 => b'6',
+        16_000 => b'7',
+        24_000 => b'8',
+        96_000 => b'9',
+        88_200 => b'?',
+        176_400 => b':',
+        192_000 => b';',
+        352_800 => b'<',
+        384_000 => b'=',
+        _ => b'3',
+    }
+}
+
+fn depth_to_slim_code(bits: u8) -> u8 {
+    match bits {
+        8 => b'0',
+        16 => b'1',
+        20 => b'2',
+        24 => b'4',
+        32 => b'3',
+        _ => b'4',
+    }
+}
+
+fn parse_helo(payload: &[u8]) -> Option<SlimPlayerInfo> {
+    if payload.len() < 10 {
+        return None;
+    }
+    let device_id = payload[0];
+    let mac = format!(
+        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+        payload[2], payload[3], payload[4], payload[5], payload[6], payload[7]
+    );
+    let caps_str = if payload.len() > 36 {
+        String::from_utf8_lossy(&payload[36..]).to_string()
+    } else {
+        String::new()
+    };
+    let mut name = format!("Squeezelite ({})", &mac[9..]);
+    let mut max_sample_rate = 192_000u32;
+    let mut supports_dsd = false;
+    let mut supports_dop = false;
+
+    for part in caps_str.split(',') {
+        let p = part.trim();
+        if let Some(val) = p.strip_prefix("Name=") {
+            if !val.is_empty() {
+                name = val.to_string();
+            }
+        } else if let Some(val) = p.strip_prefix("MaxSampleRate=") {
+            if let Ok(sr) = val.parse::<u32>() {
+                max_sample_rate = sr;
+            }
+        } else if p.eq_ignore_ascii_case("dsf") || p.eq_ignore_ascii_case("dff") {
+            supports_dsd = true;
+        } else if p.eq_ignore_ascii_case("dop") {
+            supports_dop = true;
+        }
+    }
+
+    Some(SlimPlayerInfo {
+        mac,
+        name,
+        device_id,
+        max_sample_rate,
+        supports_dsd,
+        supports_dop,
+    })
+}
+
+async fn handle_slim_player(
+    stream: TcpStream,
+    players: Arc<Mutex<HashMap<String, PlayerSession>>>,
+    on_players_changed: Arc<dyn Fn() + Send + Sync>,
+) -> CoreResult<()> {
+    let _ = stream.set_nodelay(true);
+    let (mut reader, mut writer) = stream.into_split();
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<Vec<u8>>(64);
+
+    let writer_task = tokio::spawn(async move {
+        while let Some(frame) = cmd_rx.recv().await {
+            if writer.write_all(&frame).await.is_err() {
+                break;
+            }
+            let _ = writer.flush().await;
+        }
+    });
+
+    let mut registered_mac: Option<String> = None;
+    let mut hdr = [0u8; 8];
+    loop {
+        if reader.read_exact(&mut hdr).await.is_err() {
+            break;
+        }
+        let op = &hdr[0..4];
+        let len = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
+        if len > 65_536 {
+            break;
+        }
+        let mut payload = vec![0u8; len];
+        if len > 0 && reader.read_exact(&mut payload).await.is_err() {
+            break;
+        }
+        match op {
+            b"HELO" => {
+                if let Some(info) = parse_helo(&payload) {
+                    let mac = info.mac.clone();
+                    players.lock().unwrap().insert(
+                        mac.clone(),
+                        PlayerSession {
+                            info,
+                            cmd_tx: cmd_tx.clone(),
+                            stream_tx: None,
+                            active_ext: "pcm".into(),
+                        },
+                    );
+                    registered_mac = Some(mac);
+                    on_players_changed();
+                }
+            }
+            b"STAT" => {
+                if payload.len() >= 4 && &payload[0..4] == b"STMt" {
+                    let keep = encode_strm_cmd(b't', b'p', b'0', b'0', b'2', b'1', 0, "");
+                    let _ = cmd_tx.try_send(keep);
+                }
+            }
+            b"BYE!" => break,
+            _ => {}
+        }
+    }
+
+    if let Some(mac) = registered_mac {
+        players.lock().unwrap().remove(&mac);
+        on_players_changed();
+    }
+    drop(cmd_tx);
+    let _ = writer_task.await;
+    Ok(())
+}
+
+async fn handle_http_stream(
+    mut stream: TcpStream,
+    players: Arc<Mutex<HashMap<String, PlayerSession>>>,
+) -> CoreResult<()> {
+    let mut req_buf = [0u8; 1024];
+    let n = stream.read(&mut req_buf).await?;
+    if n == 0 {
+        return Ok(());
+    }
+    let req = String::from_utf8_lossy(&req_buf[..n]);
+    let first_line = req.lines().next().unwrap_or("");
+    let path = first_line.split_whitespace().nth(1).unwrap_or("");
+    let mac = path
+        .strip_prefix("/stream/")
+        .and_then(|s| s.split('.').next())
+        .unwrap_or("");
+
+    let rx = {
+        let mut map = players.lock().unwrap();
+        map.get_mut(mac).map(|sess| {
+            let (tx, rx) = flume::bounded::<Vec<u8>>(128);
+            sess.stream_tx = Some(tx);
+            rx
+        })
+    };
+    let Some(rx) = rx else {
+        let _ = stream
+            .write_all(b"HTTP/1.0 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+            .await;
+        return Ok(());
+    };
+
+    let content_type = if path.ends_with(".dsf") {
+        "audio/dsd"
+    } else {
+        "audio/L24"
+    };
+    let resp = format!(
+        "HTTP/1.0 200 OK\r\nContent-Type: {content_type}\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(resp.as_bytes()).await?;
+    stream.flush().await?;
+
+    while let Ok(chunk) = rx.recv_async().await {
+        if stream.write_all(&chunk).await.is_err() {
+            break;
+        }
+    }
+    let _ = stream.shutdown().await;
+    Ok(())
+}
+
+pub struct SlimProtoOutputBackend {
+    mac: String,
+    name: String,
+    http_port: u16,
+    players: Arc<Mutex<HashMap<String, PlayerSession>>>,
+    stream_tx: Option<flume::Sender<Vec<u8>>>,
+    bit_depth: u8,
+    is_dsd: bool,
+    active_format: Option<AudioFormat>,
+}
+
+impl SlimProtoOutputBackend {
+    fn send_cmd(&self, frame: Vec<u8>) -> CoreResult<()> {
+        let map = self.players.lock().unwrap();
+        let sess = map
+            .get(&self.mac)
+            .ok_or_else(|| CoreError::Backend("SlimProto player disconnected".into()))?;
+        sess.cmd_tx
+            .try_send(frame)
+            .map_err(|_| CoreError::Backend("SlimProto control queue full".into()))
+    }
+
+    fn ensure_stream_tx(&mut self) -> Option<flume::Sender<Vec<u8>>> {
+        if let Some(ref tx) = self.stream_tx {
+            if !tx.is_disconnected() {
+                return Some(tx.clone());
+            }
+        }
+        let map = self.players.lock().unwrap();
+        let tx = map.get(&self.mac).and_then(|s| s.stream_tx.clone());
+        if tx.is_some() {
+            self.stream_tx = tx.clone();
+        }
+        tx
+    }
+}
+
+impl OutputBackend for SlimProtoOutputBackend {
+    fn name(&self) -> &'static str {
+        "SlimProto"
+    }
+
+    fn list_devices(&self) -> CoreResult<Vec<DeviceInfo>> {
+        Ok(vec![DeviceInfo {
+            id: format!("slim:{}", self.mac),
+            name: self.name.clone(),
+            is_default: false,
+            backend: "SlimProto".into(),
+            supports_exclusive: true,
+            supports_control_panel: false,
+        }])
+    }
+
+    fn open(&mut self, format: AudioFormat, _config: &OutputConfig) -> CoreResult<SignalStage> {
+        self.active_format = Some(format);
+        self.is_dsd = matches!(format.encoding, SampleEncoding::Dsd { .. });
+        self.bit_depth = match format.bit_depth {
+            16 => 16,
+            24 => 24,
+            _ => 32,
+        };
+        let ext = if self.is_dsd { "dsf" } else { "pcm" };
+        {
+            let mut map = self.players.lock().unwrap();
+            let sess = map
+                .get_mut(&self.mac)
+                .ok_or_else(|| CoreError::Backend("SlimProto player not connected".into()))?;
+            sess.stream_tx = None;
+            sess.active_ext = ext.into();
+        }
+        self.stream_tx = None;
+
+        let _ = self.send_cmd(encode_strm_cmd(b'q', b'p', b'0', b'0', b'2', b'1', 0, ""));
+        let http_req = format!("GET /stream/{}.{ext} HTTP/1.0\r\n\r\n", self.mac);
+        let fmt_byte = if self.is_dsd { b'd' } else { b'p' };
+        let start = encode_strm_cmd(
+            b's',
+            fmt_byte,
+            depth_to_slim_code(self.bit_depth),
+            rate_to_slim_code(format.sample_rate),
+            if format.channels == 1 { b'1' } else { b'2' },
+            b'1', // little-endian PCM
+            self.http_port,
+            &http_req,
+        );
+        self.send_cmd(start)?;
+
+        let detail = if self.is_dsd {
+            format!("SlimProto · {} · Native DSD", format.display_badge())
+        } else {
+            format!("SlimProto · {} · Bit-perfect PCM", format.display_badge())
+        };
+        Ok(SignalStage {
+            name: self.name.clone(),
+            detail,
+            quality: SignalQuality::Lossless,
+        })
+    }
+
+    fn write_i32(&mut self, samples: &[i32], channels: usize) -> CoreResult<usize> {
+        let mut waited = 0;
+        let tx = loop {
+            if let Some(tx) = self.ensure_stream_tx() {
+                break tx;
+            }
+            if waited >= 200 {
+                return Ok(0);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+            waited += 1;
+        };
+
+        let mut bytes = Vec::with_capacity(samples.len() * (self.bit_depth as usize / 8));
+        match self.bit_depth {
+            16 => {
+                for &s in samples {
+                    bytes.extend_from_slice(&((s >> 16) as i16).to_le_bytes());
+                }
+            }
+            24 => {
+                for &s in samples {
+                    let v = s >> 8;
+                    let le = v.to_le_bytes();
+                    bytes.extend_from_slice(&le[0..3]);
+                }
+            }
+            _ => {
+                for &s in samples {
+                    bytes.extend_from_slice(&s.to_le_bytes());
+                }
+            }
+        }
+        let _ = tx.send(bytes);
+        Ok(samples.len() / channels.max(1))
+    }
+
+    fn supports_native_dsd(&self) -> bool {
+        self.players
+            .lock()
+            .unwrap()
+            .get(&self.mac)
+            .is_some_and(|s| s.info.supports_dsd)
+    }
+
+    fn write_dsd_bytes(&mut self, bytes: &[u8], _channels: usize) -> CoreResult<usize> {
+        let mut waited = 0;
+        let tx = loop {
+            if let Some(tx) = self.ensure_stream_tx() {
+                break tx;
+            }
+            if waited >= 200 {
+                return Ok(0);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+            waited += 1;
+        };
+        let _ = tx.send(bytes.to_vec());
+        Ok(bytes.len())
+    }
+
+    fn pause(&mut self) {
+        let _ = self.send_cmd(encode_strm_cmd(b'p', b'p', b'0', b'0', b'2', b'1', 0, ""));
+    }
+
+    fn resume(&mut self) {
+        let _ = self.send_cmd(encode_strm_cmd(b'u', b'p', b'0', b'0', b'2', b'1', 0, ""));
+    }
+
+    fn drain(&mut self) {
+        self.stream_tx = None;
+        if let Some(sess) = self.players.lock().unwrap().get_mut(&self.mac) {
+            sess.stream_tx = None;
+        }
+    }
+
+    fn close(&mut self) {
+        self.drain();
+        let _ = self.send_cmd(encode_strm_cmd(b'q', b'p', b'0', b'0', b'2', b'1', 0, ""));
+    }
+}

@@ -1,6 +1,6 @@
 use crate::{icons::icon, theme::Palette};
 use gpui_kit::{assets::IconName, prelude::FluentBuilder, *};
-use retrono_core::{DeviceInfo, DsdStrategy, OutputConfig, OutputMode};
+use retrono_core::{DeviceInfo, DsdStrategy, OutputConfig, OutputMode, ZonesSnapshot};
 
 const RESYNC_PRESETS_MS: &[u32] = &[0, 100, 500, 1000];
 const ASIO_BUFFERS: &[Option<u32>] = &[None, Some(128), Some(256), Some(512), Some(1024)];
@@ -11,11 +11,13 @@ pub enum DeviceBackendFilter {
     All,
     Wasapi,
     Asio,
+    Network,
 }
 
 #[allow(clippy::too_many_arguments)]
 pub fn render_device_picker(
     devices: &[DeviceInfo],
+    zones: &ZonesSnapshot,
     config: &OutputConfig,
     filter: DeviceBackendFilter,
     max_height: f32,
@@ -23,6 +25,10 @@ pub fn render_device_picker(
     on_filter: impl Fn(DeviceBackendFilter, &mut Window, &mut App) + Clone + 'static,
     on_select: impl Fn(OutputConfig, &mut Window, &mut App) + Clone + 'static,
     on_open_asio_panel: impl Fn(Option<String>, &mut Window, &mut App) + Clone + 'static,
+    on_select_zone: impl Fn(String, &mut Window, &mut App) + Clone + 'static,
+    on_group_zone: impl Fn(String, String, &mut Window, &mut App) + Clone + 'static,
+    on_ungroup_zone: impl Fn(String, &mut Window, &mut App) + Clone + 'static,
+    on_transfer_zone: impl Fn(String, String, &mut Window, &mut App) + Clone + 'static,
     on_close: impl Fn(&mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let wasapi_count = devices
@@ -33,7 +39,17 @@ pub fn render_device_picker(
         .iter()
         .filter(|d| d.backend.eq_ignore_ascii_case("ASIO"))
         .count();
-    let multi_backend = wasapi_count > 0 && asio_count > 0;
+    let network_count = devices
+        .iter()
+        .filter(|d| {
+            matches!(
+                d.backend.as_str(),
+                "ORAT" | "SlimProto" | "AirPlay 2" | "Chromecast" | "UPnP/DLNA"
+            )
+        })
+        .count()
+        + zones.discovered_endpoints.len();
+    let multi_backend = (wasapi_count > 0 && asio_count > 0) || network_count > 0;
 
     let active_filter = if multi_backend {
         filter
@@ -47,6 +63,10 @@ pub fn render_device_picker(
             DeviceBackendFilter::All => true,
             DeviceBackendFilter::Wasapi => d.backend.eq_ignore_ascii_case("WASAPI"),
             DeviceBackendFilter::Asio => d.backend.eq_ignore_ascii_case("ASIO"),
+            DeviceBackendFilter::Network => matches!(
+                d.backend.as_str(),
+                "ORAT" | "SlimProto" | "AirPlay 2" | "Chromecast" | "UPnP/DLNA"
+            ),
         })
         .collect();
 
@@ -60,21 +80,36 @@ pub fn render_device_picker(
             .as_deref()
             .is_some_and(|id| id.starts_with("asio:"));
 
+    let zones_h = if zones.zones.len() > 1 {
+        (zones.zones.len() as f32 * 38.0 + 28.0).min(148.0)
+    } else {
+        0.0
+    };
+
     // GPUI/Taffy requires a definite height on the outer card for `.flex_1().min_h_0().overflow_y_scroll()`
     // to create a real scroll viewport instead of overflowing or squishing rows.
     let chrome_h = 52.0
         + if multi_backend { 34.0 } else { 0.0 }
+        + zones_h
         + if is_asio { 168.0 } else { 132.0 };
     let list_content_h = (filtered.len().max(1) as f32 * 40.0 + 8.0).max(56.0);
     let card_h = (chrome_h + list_content_h).min(max_height).max(260.0);
 
     let filter_bar = if multi_backend {
         let mut row = div().flex().flex_shrink_0().items_center().gap_1p5();
-        for (id, label, target) in [
+        let mut tabs = vec![
             ("dp-f-all", format!("All ({})", devices.len()), DeviceBackendFilter::All),
             ("dp-f-wasapi", format!("WASAPI ({wasapi_count})"), DeviceBackendFilter::Wasapi),
             ("dp-f-asio", format!("ASIO ({asio_count})"), DeviceBackendFilter::Asio),
-        ] {
+        ];
+        if network_count > 0 {
+            tabs.push((
+                "dp-f-net",
+                format!("Network ({network_count})"),
+                DeviceBackendFilter::Network,
+            ));
+        }
+        for (id, label, target) in tabs {
             let active = active_filter == target;
             let cb = on_filter.clone();
             row = row.child(
@@ -98,6 +133,158 @@ pub fn render_device_picker(
             );
         }
         Some(row)
+    } else {
+        None
+    };
+
+    let zones_section = if zones.zones.len() > 1 {
+        let active_id = zones.active_zone_id.clone();
+        let mut zlist = div()
+            .id("dp-zones-list")
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .max_h(px(120.0))
+            .overflow_y_scroll()
+            .gap_1();
+        for (zi, z) in zones.zones.iter().enumerate() {
+            let is_active = z.id == active_id;
+            let is_grouped = z.group_id.is_some();
+            let zid = z.id.clone();
+            let zid_grp = z.id.clone();
+            let zid_ungrp = z.id.clone();
+            let zid_xfer = z.id.clone();
+            let master_id = active_id.clone();
+            let from_id = active_id.clone();
+            let cb_sel = on_select_zone.clone();
+            let cb_grp = on_group_zone.clone();
+            let cb_ungrp = on_ungroup_zone.clone();
+            let cb_xfer = on_transfer_zone.clone();
+            let badge = if z.is_group_master {
+                "Master".to_string()
+            } else if is_grouped {
+                if let Some(d) = z.sync_drift_us {
+                    format!("Sync {d}µs")
+                } else {
+                    "Grouped".to_string()
+                }
+            } else {
+                z.backend.clone()
+            };
+            zlist = zlist.child(
+                div()
+                    .id(("zone-row", zi))
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_between()
+                    .h(px(32.0))
+                    .px_2()
+                    .gap_1p5()
+                    .rounded_sm()
+                    .bg(if is_active {
+                        palette.bg_hover
+                    } else {
+                        palette.bg_sidebar
+                    })
+                    .child(
+                        div()
+                            .id(("zone-sel", zi))
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .flex_1()
+                            .min_w_0()
+                            .cursor_pointer()
+                            .on_click(move |_, w, cx| cb_sel(zid.clone(), w, cx))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(if is_active {
+                                        palette.accent_primary
+                                    } else {
+                                        palette.text_primary
+                                    })
+                                    .child(z.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(palette.text_secondary)
+                                    .child(badge),
+                            ),
+                    )
+                    .when(!is_active, |el| {
+                        el.child(
+                            div()
+                                .id(("zone-xfer", zi))
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .text_xs()
+                                .bg(palette.bg_surface)
+                                .text_color(palette.text_secondary)
+                                .hover(|s| s.bg(palette.bg_hover))
+                                .on_click(move |_, w, cx| {
+                                    cb_xfer(from_id.clone(), zid_xfer.clone(), w, cx);
+                                })
+                                .child("Transfer"),
+                        )
+                        .child(if is_grouped {
+                            div()
+                                .id(("zone-ungrp", zi))
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .text_xs()
+                                .bg(palette.bg_surface)
+                                .text_color(palette.accent_primary)
+                                .on_click(move |_, w, cx| cb_ungrp(zid_ungrp.clone(), w, cx))
+                                .child("Ungroup")
+                                .into_any_element()
+                        } else {
+                            div()
+                                .id(("zone-grp", zi))
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .text_xs()
+                                .bg(palette.bg_surface)
+                                .text_color(palette.text_secondary)
+                                .hover(|s| s.bg(palette.bg_hover))
+                                .on_click(move |_, w, cx| {
+                                    cb_grp(master_id.clone(), zid_grp.clone(), w, cx);
+                                })
+                                .child("Group")
+                                .into_any_element()
+                        })
+                    }),
+            );
+        }
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .flex_shrink_0()
+                .gap_1()
+                .pb_2()
+                .border_b_1()
+                .border_color(palette.border_subtle)
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.text_secondary)
+                        .child("Zones & Multi-Room"),
+                )
+                .child(zlist),
+        )
     } else {
         None
     };
@@ -449,6 +636,7 @@ pub fn render_device_picker(
                 ),
         )
         .children(filter_bar)
+        .children(zones_section)
         .child(list)
         .child(footer)
 }

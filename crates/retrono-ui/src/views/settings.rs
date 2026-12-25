@@ -1,8 +1,8 @@
 use crate::{icons::icon, theme::Palette};
 use gpui_kit::{assets::IconName, prelude::FluentBuilder, *};
 use retrono_core::{
-    MetadataSettings, PlayAction, StorageRoot, UserStateSnapshot, VolumeLevelingConfig,
-    VolumeLevelingMode,
+    MetadataSettings, NetworkSettings, PlayAction, ServerStatus, StorageRoot, UserStateSnapshot,
+    VolumeLevelingConfig, VolumeLevelingMode,
 };
 
 const CROSSFADE_PRESETS: &[f32] = &[0.0, 2.0, 5.0, 8.0];
@@ -31,6 +31,9 @@ pub fn render_settings(
     volume_leveling: &VolumeLevelingConfig,
     crossfade_secs: f32,
     metadata_settings: &MetadataSettings,
+    network_settings: &NetworkSettings,
+    server_status: &ServerStatus,
+    discovered_endpoints: usize,
     user_state: &UserStateSnapshot,
     palette: Palette,
     on_add_folder: impl Fn(&mut Window, &mut App) + 'static,
@@ -41,6 +44,8 @@ pub fn render_settings(
     on_set_crossfade: impl Fn(f32, &mut Window, &mut App) + Clone + 'static,
     on_set_play_action: impl Fn(PlayAction, &mut Window, &mut App) + Clone + 'static,
     on_set_metadata: impl Fn(MetadataSettings, &mut Window, &mut App) + Clone + 'static,
+    on_set_network: impl Fn(NetworkSettings, &mut Window, &mut App) + Clone + 'static,
+    on_refresh_network: impl Fn(&mut Window, &mut App) + 'static,
     on_switch_profile: impl Fn(i64, &mut Window, &mut App) + Clone + 'static,
     on_create_profile: impl Fn(&mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
@@ -354,6 +359,78 @@ pub fn render_settings(
                 }
                 row
             },
+        ))
+        .child(section_card(
+            "Network, Multi-Room & Extensions",
+            palette,
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_3()
+                        .text_xs()
+                        .text_color(palette.text_secondary)
+                        .child(format!("Core Mode: {}", server_status.mode))
+                        .child(format!(
+                            "ORAT: {}",
+                            server_status.orat_listening.as_deref().unwrap_or("off")
+                        ))
+                        .child(format!(
+                            "SlimProto: {}",
+                            server_status.slimproto_listening.as_deref().unwrap_or("off")
+                        ))
+                        .child(format!(
+                            "WS JSON-RPC: {}",
+                            server_status.ws_rpc_listening.as_deref().unwrap_or("off")
+                        ))
+                        .child(format!("Endpoints: {discovered_endpoints}"))
+                        .child(format!("Remote Clients: {}", server_status.connected_clients)),
+                )
+                .child({
+                    let mut row = div().flex().flex_wrap().items_center().gap_1p5();
+                    let net_toggles: [(&str, bool, usize); 3] = [
+                        ("SlimProto", network_settings.slimproto_enabled, 0),
+                        ("WS JSON-RPC", network_settings.ws_rpc_enabled, 1),
+                        ("mDNS Discovery", network_settings.mdns_enabled, 2),
+                    ];
+                    for (label, enabled, idx) in net_toggles {
+                        let mut next = network_settings.clone();
+                        match idx {
+                            0 => next.slimproto_enabled = !next.slimproto_enabled,
+                            1 => next.ws_rpc_enabled = !next.ws_rpc_enabled,
+                            _ => next.mdns_enabled = !next.mdns_enabled,
+                        }
+                        let cb = on_set_network.clone();
+                        row = row.child(chip_btn(
+                            ("net-t", idx).into(),
+                            label,
+                            enabled,
+                            palette,
+                            move |w, cx| cb(next.clone(), w, cx),
+                        ));
+                    }
+                    row.child(
+                        div()
+                            .id("net-refresh")
+                            .px_2p5()
+                            .py_1()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .bg(palette.bg_sidebar)
+                            .border_1()
+                            .border_color(palette.border_subtle)
+                            .text_xs()
+                            .text_color(palette.text_primary)
+                            .hover(|s| s.bg(palette.bg_hover))
+                            .on_click(move |_, w, cx| on_refresh_network(w, cx))
+                            .child("Refresh Endpoints"),
+                    )
+                }),
         ))
         .child(section_card("Local Profiles", palette, prof_row))
 }

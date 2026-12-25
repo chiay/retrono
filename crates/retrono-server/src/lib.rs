@@ -1,19 +1,25 @@
-use retrono_audio::AudioEngine;
+mod ws_rpc;
+
+use retrono_audio::{AudioEngine, BackendFactory};
 use retrono_core::{
-    CoreCommand, CoreEvent, DspConfig, DspPreset, GraphStateSnapshot,
-    MetadataSettings, OpraProfile, OutputConfig, PlayActionPrefs, PlaybackState, QueueEntry,
-    QueueSnapshot, RadioStation, VolumeLevelingConfig, VolumeLevelingMode,
+    CoreCommand, CoreEvent, CoreResult, DspConfig, DspPreset, EndpointKind, GraphStateSnapshot,
+    MetadataSettings, NetworkSettings, OpraProfile, OutputConfig, PlayActionPrefs, PlaybackState,
+    QueueEntry, QueueSnapshot, RadioStation, ServerStatus, VolumeLevelingConfig,
+    VolumeLevelingMode, ZoneSummary, ZonesSnapshot,
 };
 use retrono_db::SqliteStore;
 use retrono_dsp::opra::{OPRA_DATABASE_URL, builtin_opra_profiles, parse_opra_jsonl, search_opra};
 use retrono_library::{LibraryManager, analysis::compute_album_lufs, artwork::ArtworkCache};
 use retrono_metadata::{Enricher, radio_browser::builtin_radio_stations};
-use retrono_transport::TransportManager;
-use std::collections::HashSet;
+use retrono_transport::{GroupOutputBackend, OratRemoteServer, TransportManager};
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::sync::broadcast;
+use ws_rpc::{RpcStateSnapshot, WsRpcServer};
 
 #[derive(Clone)]
 struct ResolvedTrack {
@@ -149,6 +155,65 @@ fn compute_leveling_gain(meta: &ResolvedTrack, cfg: &VolumeLevelingConfig) -> f3
 }
 
 #[derive(Clone)]
+pub struct ServerConfig {
+    pub data_dir: PathBuf,
+    pub bind_ip: IpAddr,
+    pub slimproto_http_port: u16,
+    pub network: NetworkSettings,
+    pub enable_network_listeners: bool,
+    pub mode_label: String,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            data_dir: default_data_dir(),
+            bind_ip: "0.0.0.0".parse().unwrap(),
+            slimproto_http_port: retrono_transport::SLIMPROTO_HTTP_DEFAULT_PORT,
+            network: NetworkSettings::default(),
+            enable_network_listeners: true,
+            mode_label: "Headless".into(),
+        }
+    }
+}
+
+pub struct HeadlessServer {
+    pub core: CoreHandle,
+    pub orat_addr: Option<SocketAddr>,
+    pub slimproto_addr: Option<SocketAddr>,
+    pub slimproto_http_addr: Option<SocketAddr>,
+    pub ws_rpc_addr: Option<SocketAddr>,
+    shutdown_tx: flume::Sender<()>,
+}
+
+impl HeadlessServer {
+    pub fn shutdown(self) {
+        let _ = self.shutdown_tx.send(());
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ZoneMeta {
+    id: String,
+    name: String,
+    backend: String,
+    kind: EndpointKind,
+    clock_priority: u8,
+    group_id: Option<String>,
+    is_group_master: bool,
+    sync_drift_us: Option<i64>,
+}
+
+#[derive(Clone)]
+struct CoreSharedState {
+    playback: Arc<Mutex<PlaybackState>>,
+    queue: Arc<Mutex<QueueSnapshot>>,
+    zones: Arc<Mutex<ZonesSnapshot>>,
+    db: SqliteStore,
+    evt_bcast: broadcast::Sender<CoreEvent>,
+}
+
+#[derive(Clone)]
 pub struct CoreHandle {
     pub cmd_tx: flume::Sender<CoreCommand>,
     pub evt_rx: flume::Receiver<CoreEvent>,
@@ -157,6 +222,10 @@ pub struct CoreHandle {
 struct CoreRuntime {
     data_dir: PathBuf,
     audio: AudioEngine,
+    active_zone_id: String,
+    zones_meta: Vec<ZoneMeta>,
+    zone_engines: HashMap<String, AudioEngine>,
+    playback_tx: flume::Sender<PlaybackState>,
     library: LibraryManager,
     meta_resolver: TrackMetaResolver,
     active_profile_id: i64,
@@ -173,16 +242,22 @@ struct CoreRuntime {
     last_logged_path: Arc<Mutex<Option<PathBuf>>>,
     local_radio_enabled: bool,
     metadata_settings: MetadataSettings,
+    network_settings: NetworkSettings,
+    server_status: ServerStatus,
     enricher: Enricher,
-    _transport: TransportManager,
+    transport: Arc<Mutex<TransportManager>>,
+    shared: CoreSharedState,
     evt_tx: flume::Sender<CoreEvent>,
 }
 
 impl CoreRuntime {
     fn new(
         data_dir: PathBuf,
+        network_settings: NetworkSettings,
+        mode_label: String,
         evt_tx: flume::Sender<CoreEvent>,
         playback_tx: flume::Sender<PlaybackState>,
+        evt_bcast: broadcast::Sender<CoreEvent>,
     ) -> Self {
         let _ = std::fs::create_dir_all(&data_dir);
         let db = SqliteStore::open(data_dir.join("library.db"))
@@ -275,7 +350,7 @@ impl CoreRuntime {
             }
         }));
 
-        let cb_tx = playback_tx;
+        let cb_tx = playback_tx.clone();
         let on_update: Arc<dyn Fn(PlaybackState) + Send + Sync> = Arc::new(move |state| {
             // Never touch SQLite, lofty, or image files on the audio thread.
             let _ = cb_tx.try_send(state);
@@ -288,9 +363,35 @@ impl CoreRuntime {
             audio.set_output_config(cfg);
         }
 
+        let shared = CoreSharedState {
+            playback: Arc::new(Mutex::new(PlaybackState::default())),
+            queue: Arc::new(Mutex::new(QueueSnapshot::default())),
+            zones: Arc::new(Mutex::new(ZonesSnapshot::default())),
+            db: library.db().clone(),
+            evt_bcast,
+        };
+        let local_zone = ZoneMeta {
+            id: "local".into(),
+            name: "This Computer".into(),
+            backend: "Local".into(),
+            kind: EndpointKind::Local,
+            clock_priority: 60,
+            group_id: None,
+            is_group_master: false,
+            sync_drift_us: None,
+        };
+        let server_status = ServerStatus {
+            mode: mode_label,
+            ..Default::default()
+        };
+
         Self {
             data_dir,
             audio,
+            active_zone_id: "local".into(),
+            zones_meta: vec![local_zone],
+            zone_engines: HashMap::new(),
+            playback_tx,
             library,
             meta_resolver,
             active_profile_id,
@@ -307,10 +408,280 @@ impl CoreRuntime {
             last_logged_path: Arc::new(Mutex::new(None)),
             local_radio_enabled,
             metadata_settings,
+            network_settings,
+            server_status,
             enricher,
-            _transport: TransportManager::new(),
+            transport: Arc::new(Mutex::new(TransportManager::new())),
+            shared,
             evt_tx,
         }
+    }
+
+    fn emit(&self, ev: CoreEvent) {
+        match &ev {
+            CoreEvent::PlaybackUpdated(st) => {
+                *self.shared.playback.lock().unwrap() = st.clone();
+            }
+            CoreEvent::QueueUpdated(q) => {
+                *self.shared.queue.lock().unwrap() = q.clone();
+            }
+            CoreEvent::ZonesUpdated(z) => {
+                *self.shared.zones.lock().unwrap() = z.clone();
+            }
+            _ => {}
+        }
+        let _ = self.shared.evt_bcast.send(ev.clone());
+        let _ = self.evt_tx.send(ev);
+    }
+
+    fn make_playback_cb(&self) -> Arc<dyn Fn(PlaybackState) + Send + Sync> {
+        let cb_tx = self.playback_tx.clone();
+        Arc::new(move |state| {
+            let _ = cb_tx.try_send(state);
+        })
+    }
+
+    fn backend_factory_for_zone(&self, zone_id: &str) -> BackendFactory {
+        if zone_id == "local" {
+            return Arc::new(retrono_audio::output::default_backend);
+        }
+        let t = self.transport.clone();
+        let id = zone_id.to_string();
+        Arc::new(move || {
+            t.lock()
+                .unwrap()
+                .create_endpoint_backend(&id, None)
+                .unwrap_or_else(retrono_audio::output::default_backend)
+        })
+    }
+
+    fn sync_discovered_zones(&mut self) {
+        let endpoints = self.transport.lock().unwrap().discovered_endpoints();
+        for ep in &endpoints {
+            if !self.zones_meta.iter().any(|z| z.id == ep.id) {
+                self.zones_meta.push(ZoneMeta {
+                    id: ep.id.clone(),
+                    name: ep.name.clone(),
+                    backend: ep.kind.label().into(),
+                    kind: ep.kind,
+                    clock_priority: ep.capabilities.clock_priority,
+                    group_id: None,
+                    is_group_master: false,
+                    sync_drift_us: None,
+                });
+                let factory = self.backend_factory_for_zone(&ep.id);
+                self.zone_engines
+                    .insert(ep.id.clone(), AudioEngine::with_backend_factory(factory, self.make_playback_cb()));
+            }
+        }
+        // Keep local and currently active zone; drop offline endpoints that disappeared.
+        let online_ids: HashSet<&str> = endpoints.iter().map(|e| e.id.as_str()).collect();
+        self.zones_meta.retain(|z| {
+            z.id == "local" || z.id == self.active_zone_id || online_ids.contains(z.id.as_str())
+        });
+    }
+
+    fn build_zones_snapshot(&self) -> ZonesSnapshot {
+        let discovered = self.transport.lock().unwrap().discovered_endpoints();
+        let zones = self
+            .zones_meta
+            .iter()
+            .map(|zm| {
+                let st = if zm.id == self.active_zone_id {
+                    self.audio.state()
+                } else if let Some(eng) = self.zone_engines.get(&zm.id) {
+                    eng.state()
+                } else {
+                    PlaybackState::default()
+                };
+                ZoneSummary {
+                    id: zm.id.clone(),
+                    name: zm.name.clone(),
+                    backend: zm.backend.clone(),
+                    kind: zm.kind,
+                    playing: st.playing,
+                    current_title: st.current_track.map(|t| t.title),
+                    volume: st.volume,
+                    muted: st.muted,
+                    group_id: zm.group_id.clone(),
+                    is_group_master: zm.is_group_master,
+                    clock_priority: zm.clock_priority,
+                    sync_drift_us: zm.sync_drift_us,
+                    output_config: st.output_config,
+                }
+            })
+            .collect();
+        ZonesSnapshot {
+            active_zone_id: self.active_zone_id.clone(),
+            zones,
+            discovered_endpoints: discovered,
+        }
+    }
+
+    fn emit_zones(&mut self) {
+        self.sync_discovered_zones();
+        let snap = self.build_zones_snapshot();
+        self.emit(CoreEvent::ZonesUpdated(snap));
+    }
+
+    fn emit_network_status(&self) {
+        self.emit(CoreEvent::NetworkStatusUpdated {
+            settings: self.network_settings.clone(),
+            status: self.server_status.clone(),
+        });
+    }
+
+    fn select_zone(&mut self, zone_id: &str) {
+        if zone_id == self.active_zone_id {
+            return;
+        }
+        if !self.zones_meta.iter().any(|z| z.id == zone_id) {
+            return;
+        }
+        let target_engine = self.zone_engines.remove(zone_id).unwrap_or_else(|| {
+            let factory = self.backend_factory_for_zone(zone_id);
+            AudioEngine::with_backend_factory(factory, self.make_playback_cb())
+        });
+        let prev_id = std::mem::replace(&mut self.active_zone_id, zone_id.to_string());
+        let prev_engine = std::mem::replace(&mut self.audio, target_engine);
+        self.zone_engines.insert(prev_id, prev_engine);
+        let mut st = self.audio.state();
+        self.meta_resolver.enrich(&mut st);
+        self.emit(CoreEvent::PlaybackUpdated(st));
+        self.emit_queue();
+        self.emit_zones();
+    }
+
+    fn transfer_zone(&mut self, from_zone_id: &str, to_zone_id: &str) {
+        if from_zone_id == to_zone_id {
+            return;
+        }
+        if !self.zones_meta.iter().any(|z| z.id == to_zone_id) {
+            return;
+        }
+        let snap = if from_zone_id == self.active_zone_id {
+            let s = self.audio.capture_transfer();
+            self.audio.stop();
+            s
+        } else if let Some(eng) = self.zone_engines.get_mut(from_zone_id) {
+            let s = eng.capture_transfer();
+            eng.stop();
+            s
+        } else {
+            return;
+        };
+
+        if to_zone_id != self.active_zone_id {
+            self.select_zone(to_zone_id);
+        }
+        self.audio.restore_transfer(snap);
+        let mut st = self.audio.state();
+        self.meta_resolver.enrich(&mut st);
+        self.emit(CoreEvent::PlaybackUpdated(st));
+        self.emit_queue();
+        self.emit_zones();
+    }
+
+    fn group_zones(&mut self, master_id: &str, member_ids: Vec<String>) {
+        if !self.zones_meta.iter().any(|z| z.id == master_id) {
+            return;
+        }
+        let mut all_members: Vec<String> = vec![master_id.to_string()];
+        for id in member_ids {
+            if id != master_id
+                && self.zones_meta.iter().any(|z| z.id == id)
+                && !all_members.contains(&id)
+            {
+                all_members.push(id);
+            }
+        }
+        if all_members.len() < 2 {
+            self.ungroup_zone(master_id);
+            return;
+        }
+        let group_id = format!("grp-{master_id}");
+        for z in &mut self.zones_meta {
+            if all_members.contains(&z.id) {
+                z.group_id = Some(group_id.clone());
+                z.is_group_master = z.id == master_id;
+                z.sync_drift_us = Some(0);
+            } else if z.group_id.as_deref() == Some(group_id.as_str()) {
+                z.group_id = None;
+                z.is_group_master = false;
+                z.sync_drift_us = None;
+            }
+        }
+        let t_arc = self.transport.clone();
+        let members_c = all_members.clone();
+        let master_c = master_id.to_string();
+        let group_name = format!("Group ({} zones)", all_members.len());
+        let factory: BackendFactory = Arc::new(move || {
+            let shared_play_at = Arc::new(AtomicU64::new(0));
+            let mut backends = Vec::new();
+            let mut has_slave = false;
+            for zid in &members_c {
+                let is_slave = zid != &master_c;
+                if is_slave {
+                    has_slave = true;
+                }
+                let b = if zid == "local" {
+                    retrono_audio::output::default_backend()
+                } else {
+                    t_arc
+                        .lock()
+                        .unwrap()
+                        .create_endpoint_backend(zid, Some((shared_play_at.clone(), is_slave)))
+                        .unwrap_or_else(retrono_audio::output::default_backend)
+                };
+                backends.push((zid.clone(), b));
+            }
+            Box::new(GroupOutputBackend::new(
+                group_name.clone(),
+                backends,
+                shared_play_at,
+                has_slave,
+            ))
+        });
+
+        if master_id == self.active_zone_id {
+            self.audio.set_backend_factory(factory);
+        } else if let Some(eng) = self.zone_engines.get_mut(master_id) {
+            eng.set_backend_factory(factory);
+        }
+        self.emit_zones();
+    }
+
+    fn ungroup_zone(&mut self, zone_id: &str) {
+        let old_group = self
+            .zones_meta
+            .iter()
+            .find(|z| z.id == zone_id)
+            .and_then(|z| z.group_id.clone());
+        let Some(gid) = old_group else {
+            return;
+        };
+        let mut former_master = None;
+        for z in &mut self.zones_meta {
+            if z.group_id.as_deref() == Some(gid.as_str()) {
+                if z.is_group_master {
+                    former_master = Some(z.id.clone());
+                }
+                if z.id == zone_id || z.is_group_master {
+                    z.group_id = None;
+                    z.is_group_master = false;
+                    z.sync_drift_us = None;
+                }
+            }
+        }
+        if let Some(mid) = former_master {
+            let factory = self.backend_factory_for_zone(&mid);
+            if mid == self.active_zone_id {
+                self.audio.set_backend_factory(factory);
+            } else if let Some(eng) = self.zone_engines.get_mut(&mid) {
+                eng.set_backend_factory(factory);
+            }
+        }
+        self.emit_zones();
     }
 
     fn emit_devices(&self) {
@@ -372,7 +743,7 @@ impl CoreRuntime {
             crossfade_secs: self.audio.crossfade_secs(),
             volume_leveling: self.volume_leveling.clone(),
         };
-        let _ = self.evt_tx.send(CoreEvent::QueueUpdated(snap));
+        let _ = self.emit(CoreEvent::QueueUpdated(snap));
     }
 
     fn emit_user_state(&self) {
@@ -1378,6 +1749,42 @@ impl CoreRuntime {
                     }
                 });
             }
+            CoreCommand::SelectZone(zone_id) => self.select_zone(&zone_id),
+            CoreCommand::GroupZones {
+                master_id,
+                member_ids,
+            } => self.group_zones(&master_id, member_ids),
+            CoreCommand::UngroupZone(zone_id) => self.ungroup_zone(&zone_id),
+            CoreCommand::TransferZone {
+                from_zone_id,
+                to_zone_id,
+            } => self.transfer_zone(&from_zone_id, &to_zone_id),
+            CoreCommand::SetZoneVolume { zone_id, volume } => {
+                if zone_id == self.active_zone_id {
+                    self.audio.set_volume(volume);
+                } else if let Some(eng) = self.zone_engines.get_mut(&zone_id) {
+                    eng.set_volume(volume);
+                }
+                self.emit_zones();
+            }
+            CoreCommand::SetZoneClockPriority { zone_id, priority } => {
+                if let Some(zm) = self.zones_meta.iter_mut().find(|z| z.id == zone_id) {
+                    zm.clock_priority = priority;
+                }
+                self.emit_zones();
+            }
+            CoreCommand::SetNetworkSettings(settings) => {
+                if let Ok(json) = serde_json::to_string(&settings) {
+                    let _ = self
+                        .library
+                        .db()
+                        .set_pref("network_settings_json".into(), json);
+                }
+                self.network_settings = settings;
+                self.emit_network_status();
+                self.emit_zones();
+            }
+            CoreCommand::RefreshNetworkEndpoints => self.emit_zones(),
         }
     }
 }
@@ -1388,13 +1795,49 @@ pub fn default_data_dir() -> PathBuf {
         .join("retrono")
 }
 
+pub fn connect_remote(addr: &str) -> CoreResult<CoreHandle> {
+    let (cmd_tx, evt_rx) = retrono_transport::connect_remote(addr)?;
+    Ok(CoreHandle { cmd_tx, evt_rx })
+}
+
 pub fn start_embedded() -> CoreHandle {
-    start_embedded_in(default_data_dir())
+    let cfg = ServerConfig {
+        data_dir: default_data_dir(),
+        enable_network_listeners: true,
+        mode_label: "Embedded".into(),
+        ..Default::default()
+    };
+    start_with_config(cfg).map(|h| h.core).unwrap_or_else(|_| {
+        start_embedded_in(default_data_dir())
+    })
 }
 
 pub fn start_embedded_in(data_dir: PathBuf) -> CoreHandle {
+    let cfg = ServerConfig {
+        data_dir,
+        enable_network_listeners: false,
+        mode_label: "Embedded".into(),
+        ..Default::default()
+    };
+    start_with_config(cfg).expect("embedded core failed").core
+}
+
+pub fn start_headless(cfg: ServerConfig) -> CoreResult<HeadlessServer> {
+    start_with_config(cfg)
+}
+
+fn start_with_config(cfg: ServerConfig) -> CoreResult<HeadlessServer> {
     let (cmd_tx, cmd_rx) = flume::unbounded();
     let (evt_tx, evt_rx) = flume::unbounded();
+    let (shutdown_tx, shutdown_rx) = flume::bounded::<()>(1);
+    let (ready_tx, ready_rx) = flume::bounded::<(
+        Option<SocketAddr>,
+        Option<SocketAddr>,
+        Option<SocketAddr>,
+        Option<SocketAddr>,
+    )>(1);
+    let cmd_tx_c = cmd_tx.clone();
+    let evt_tx_c = evt_tx.clone();
 
     // Keep tokio isolated inside backend crates; retrono-ui talks only through flume.
     std::thread::Builder::new()
@@ -1408,7 +1851,103 @@ pub fn start_embedded_in(data_dir: PathBuf) -> CoreHandle {
 
             rt.block_on(async move {
                 let (playback_tx, playback_rx) = flume::bounded::<PlaybackState>(64);
-                let mut core = CoreRuntime::new(data_dir, evt_tx.clone(), playback_tx);
+                let (evt_bcast, _) = broadcast::channel::<CoreEvent>(256);
+                let mut core = CoreRuntime::new(
+                    cfg.data_dir,
+                    cfg.network.clone(),
+                    cfg.mode_label.clone(),
+                    evt_tx_c.clone(),
+                    playback_tx,
+                    evt_bcast.clone(),
+                );
+
+                let mut orat_srv: Option<OratRemoteServer> = None;
+                let mut ws_srv: Option<WsRpcServer> = None;
+                let mut orat_addr = None;
+                let mut slim_addr = None;
+                let mut slim_http_addr = None;
+                let mut ws_addr = None;
+
+                if cfg.enable_network_listeners {
+                    let refresh_tx = cmd_tx_c.clone();
+                    let on_ep_change: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                        let _ = refresh_tx.send(CoreCommand::RefreshNetworkEndpoints);
+                    });
+                    if cfg.network.slimproto_enabled {
+                        if let Ok((ctrl_a, http_a)) = core.transport.lock().unwrap().start_slimproto(
+                            cfg.bind_ip,
+                            cfg.network.slimproto_port,
+                            cfg.slimproto_http_port,
+                            on_ep_change.clone(),
+                        ) {
+                            slim_addr = Some(ctrl_a);
+                            slim_http_addr = Some(http_a);
+                            core.server_status.slimproto_listening = Some(ctrl_a.to_string());
+                        }
+                    }
+
+                    let shared_init = core.shared.clone();
+                    let init_fn: Arc<dyn Fn() -> Vec<CoreEvent> + Send + Sync> = Arc::new(move || {
+                        let mut out = vec![
+                            CoreEvent::PlaybackUpdated(shared_init.playback.lock().unwrap().clone()),
+                            CoreEvent::QueueUpdated(shared_init.queue.lock().unwrap().clone()),
+                            CoreEvent::ZonesUpdated(shared_init.zones.lock().unwrap().clone()),
+                        ];
+                        if let Ok(snap) = shared_init.db.snapshot() {
+                            out.push(CoreEvent::LibraryUpdated(snap));
+                        }
+                        out
+                    });
+                    let bind_orat = SocketAddr::new(cfg.bind_ip, cfg.network.orat_port);
+                    if let Ok(srv) = OratRemoteServer::start(
+                        bind_orat,
+                        cmd_tx_c.clone(),
+                        evt_bcast.clone(),
+                        init_fn,
+                    ) {
+                        orat_addr = Some(srv.addr());
+                        core.server_status.orat_listening = Some(srv.addr().to_string());
+                        if cfg.network.mdns_enabled {
+                            let _ = core.transport.lock().unwrap().enable_mdns(
+                                &cfg.network.server_name,
+                                srv.addr().port(),
+                                on_ep_change,
+                            );
+                        }
+                        orat_srv = Some(srv);
+                    }
+
+                    if cfg.network.ws_rpc_enabled {
+                        let shared_rpc = core.shared.clone();
+                        let state_fn: ws_rpc::RpcStateFn = Arc::new(move |search_q| {
+                            let stats = shared_rpc
+                                .db
+                                .snapshot()
+                                .map(|s| s.stats)
+                                .unwrap_or_default();
+                            let search = search_q.and_then(|q| shared_rpc.db.search(q, 20).ok());
+                            RpcStateSnapshot {
+                                playback: shared_rpc.playback.lock().unwrap().clone(),
+                                zones: shared_rpc.zones.lock().unwrap().clone(),
+                                queue: shared_rpc.queue.lock().unwrap().clone(),
+                                stats,
+                                search,
+                            }
+                        });
+                        let bind_ws = SocketAddr::new(cfg.bind_ip, cfg.network.ws_rpc_port);
+                        if let Ok(srv) = WsRpcServer::start(
+                            bind_ws,
+                            cmd_tx_c.clone(),
+                            state_fn,
+                            evt_bcast.clone(),
+                        ) {
+                            ws_addr = Some(srv.addr());
+                            core.server_status.ws_rpc_listening = Some(srv.addr().to_string());
+                            ws_srv = Some(srv);
+                        }
+                    }
+                }
+
                 core.emit_devices();
                 core.emit_library();
                 core.emit_queue();
@@ -1416,13 +1955,17 @@ pub fn start_embedded_in(data_dir: PathBuf) -> CoreHandle {
                 core.emit_dsp();
                 core.emit_opra("");
                 core.emit_graph_state();
+                core.emit_zones();
+                core.emit_network_status();
                 let mut init_state = core.audio.state();
                 core.meta_resolver.enrich(&mut init_state);
-                let _ = evt_tx.send(CoreEvent::PlaybackUpdated(init_state));
+                core.emit(CoreEvent::PlaybackUpdated(init_state));
+                let _ = ready_tx.send((orat_addr, slim_addr, slim_http_addr, ws_addr));
 
                 let mut tick = tokio::time::interval(Duration::from_millis(250));
                 loop {
                     tokio::select! {
+                        Ok(()) = shutdown_rx.recv_async() => break,
                         cmd = cmd_rx.recv_async() => match cmd {
                             Ok(cmd) => core.handle(cmd),
                             Err(_) => break,
@@ -1431,12 +1974,17 @@ pub fn start_embedded_in(data_dir: PathBuf) -> CoreHandle {
                             if let Ok(mut state) = pb {
                                 core.on_track_active(&state);
                                 core.meta_resolver.enrich(&mut state);
-                                if evt_tx.send(CoreEvent::PlaybackUpdated(state)).is_err() {
-                                    break;
-                                }
+                                core.emit(CoreEvent::PlaybackUpdated(state));
                             }
                         }
                         _ = tick.tick() => {
+                            if let Some(ref srv) = orat_srv {
+                                let count = srv.connected_clients();
+                                if count != core.server_status.connected_clients {
+                                    core.server_status.connected_clients = count;
+                                    core.emit_network_status();
+                                }
+                            }
                             if let Some(end) = core.sleep_timer_end {
                                 if Instant::now() >= end {
                                     core.sleep_timer_end = None;
@@ -1451,18 +1999,34 @@ pub fn start_embedded_in(data_dir: PathBuf) -> CoreHandle {
                             if state.playing {
                                 core.on_track_active(&state);
                                 core.meta_resolver.enrich(&mut state);
-                                if evt_tx.send(CoreEvent::PlaybackUpdated(state)).is_err() {
-                                    break;
-                                }
+                                core.emit(CoreEvent::PlaybackUpdated(state));
                             }
                         }
                     }
                 }
+                if let Some(mut s) = ws_srv {
+                    s.shutdown();
+                }
+                if let Some(mut s) = orat_srv {
+                    s.shutdown();
+                }
+                core.transport.lock().unwrap().shutdown();
             });
         })
         .expect("failed to spawn core thread");
 
-    CoreHandle { cmd_tx, evt_rx }
+    let (orat_addr, slimproto_addr, slimproto_http_addr, ws_rpc_addr) = ready_rx
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap_or((None, None, None, None));
+
+    Ok(HeadlessServer {
+        core: CoreHandle { cmd_tx, evt_rx },
+        orat_addr,
+        slimproto_addr,
+        slimproto_http_addr,
+        ws_rpc_addr,
+        shutdown_tx,
+    })
 }
 
 #[cfg(test)]
@@ -1835,6 +2399,155 @@ mod tests {
         assert!(saw_graph);
 
         drop(handle);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn zone_transfer_hands_off_track_position_and_queue() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("retrono_m6_xfer_{nanos}"));
+        let track1 = dir.join("t1.wav");
+        let track2 = dir.join("t2.wav");
+        let track3 = dir.join("t3.wav");
+        std::fs::create_dir_all(&dir).unwrap();
+        write_minimal_wav(&track1);
+        write_minimal_wav(&track2);
+        write_minimal_wav(&track3);
+
+        let (playback_tx, _playback_rx) = flume::bounded::<PlaybackState>(64);
+        let (evt_tx, _evt_rx) = flume::unbounded::<CoreEvent>();
+        let (evt_bcast, _) = broadcast::channel::<CoreEvent>(64);
+        let mut core = CoreRuntime::new(
+            dir.join("data"),
+            NetworkSettings::default(),
+            "Test".into(),
+            evt_tx,
+            playback_tx,
+            evt_bcast,
+        );
+        core.transport.lock().unwrap().register_endpoint(retrono_core::NetworkEndpoint {
+            id: "zone-b".into(),
+            name: "Zone B".into(),
+            kind: EndpointKind::Orat,
+            host: "127.0.0.1".into(),
+            control_port: 19999,
+            audio_port: 19998,
+            capabilities: Default::default(),
+            online: true,
+        });
+        core.sync_discovered_zones();
+
+        core.audio
+            .set_backend_factory(Arc::new(|| Box::new(retrono_audio::output::LoopbackSink::new().0)));
+        if let Some(zb) = core.zone_engines.get_mut("zone-b") {
+            zb.set_backend_factory(Arc::new(|| Box::new(retrono_audio::output::LoopbackSink::new().0)));
+        }
+
+        core.audio.open_files(vec![track1.clone(), track2.clone(), track3.clone()]);
+        core.audio.seek(0.004);
+        std::thread::sleep(Duration::from_millis(40));
+
+        core.transfer_zone("local", "zone-b");
+        assert_eq!(core.active_zone_id, "zone-b");
+        let (_, cur_b, up_b) = core.audio.queue_paths();
+        assert_eq!(cur_b, Some(track1));
+        assert_eq!(up_b, vec![track2, track3]);
+        assert!(core.zone_engines["local"].queue_paths().1.is_none(), "Zone A should stop after transfer");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn headless_remote_core_and_ws_json_rpc_roundtrip() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("retrono_m6_srv_{nanos}"));
+        let cfg = ServerConfig {
+            data_dir: dir.clone(),
+            bind_ip: "127.0.0.1".parse().unwrap(),
+            slimproto_http_port: 0,
+            network: NetworkSettings {
+                server_name: "Test Headless".into(),
+                orat_port: 0,
+                slimproto_enabled: true,
+                slimproto_port: 0,
+                ws_rpc_enabled: true,
+                ws_rpc_port: 0,
+                mdns_enabled: false,
+                remote_core_addr: None,
+            },
+            enable_network_listeners: true,
+            mode_label: "Headless".into(),
+        };
+        let srv = start_headless(cfg).unwrap();
+        let orat_addr = srv.orat_addr.expect("ORAT remote server should bind");
+        let ws_addr = srv.ws_rpc_addr.expect("WS RPC server should bind");
+
+        // 1. Remote client round-trip via ORAT TCP control.
+        let remote = connect_remote(&orat_addr.to_string()).unwrap();
+        remote.cmd_tx.send(CoreCommand::SetVolume(0.42)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_vol = false;
+        while Instant::now() < deadline {
+            if let Ok(CoreEvent::PlaybackUpdated(st)) = remote.evt_rx.recv_timeout(Duration::from_millis(100)) {
+                if (st.volume - 0.42).abs() < 0.01 {
+                    saw_vol = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_vol, "remote client should observe updated volume");
+
+        // 2. WebSocket JSON-RPC round-trip + subscribe notification.
+        let url = format!("ws://{ws_addr}");
+        let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+        ws.send(Message::Text(
+            r#"{"jsonrpc":"2.0","id":1,"method":"zones.list"}"#.into(),
+        ))
+        .await
+        .unwrap();
+        let msg = ws.next().await.unwrap().unwrap();
+        let v: serde_json::Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+        assert_eq!(v["id"], 1);
+        assert!(v["result"]["zones"].is_array());
+
+        ws.send(Message::Text(
+            r#"{"jsonrpc":"2.0","id":2,"method":"subscribe"}"#.into(),
+        ))
+        .await
+        .unwrap();
+        let _ = ws.next().await.unwrap().unwrap();
+
+        ws.send(Message::Text(
+            r#"{"jsonrpc":"2.0","id":3,"method":"transport.set_volume","params":{"volume":0.66}}"#
+                .into(),
+        ))
+        .await
+        .unwrap();
+        let mut saw_notif = false;
+        for _ in 0..8 {
+            if let Ok(Some(Ok(m))) =
+                tokio::time::timeout(Duration::from_millis(400), ws.next()).await
+            {
+                if let Ok(txt) = m.to_text() {
+                    if txt.contains("playback.updated") && txt.contains("0.66") {
+                        saw_notif = true;
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(saw_notif, "expected WS JSON-RPC playback.updated notification");
+
+        srv.shutdown();
         let _ = std::fs::remove_dir_all(dir);
     }
 }
