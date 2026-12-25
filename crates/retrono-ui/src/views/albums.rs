@@ -1,13 +1,12 @@
 use super::{album_card, empty_state};
-use crate::theme::Palette;
+use crate::{layout::LayoutMetrics, theme::Palette};
 use gpui_kit::*;
 use retrono_core::AlbumSummary;
 use std::sync::Arc;
 
-const COLS: usize = 5;
-
 pub fn render_albums(
     albums: Arc<[AlbumSummary]>,
+    layout: LayoutMetrics,
     palette: Palette,
     on_open_album: impl Fn(i64, &mut Window, &mut App) + Send + Sync + Clone + 'static,
 ) -> impl IntoElement {
@@ -20,15 +19,20 @@ pub fn render_albums(
         .into_any_element();
     }
 
+    let grid = layout.album_grid();
+    let cols = grid.cols;
+    let card_w = grid.card_w;
+    let gap = grid.gap;
+    let pad = layout.page_pad();
     let count = albums.len();
-    let rows = count.div_ceil(COLS);
+    let rows = count.div_ceil(cols);
 
     div()
         .flex()
         .flex_col()
         .flex_1()
         .min_h_0()
-        .p_6()
+        .p(px(pad))
         .gap_4()
         .child(
             div()
@@ -53,14 +57,14 @@ pub fn render_albums(
             uniform_list("albums-grid", rows, move |range, _, _| {
                 range
                     .map(|row_idx| {
-                        let start = row_idx * COLS;
-                        let end = (start + COLS).min(albums.len());
-                        let mut row = div().flex().w_full().gap_3().pb_3();
+                        let start = row_idx * cols;
+                        let end = (start + cols).min(albums.len());
+                        let mut row = div().flex().w_full().gap(px(gap)).pb(px(gap));
                         for i in start..end {
                             row = row.child(album_card(
                                 ("album", i).into(),
                                 &albums[i],
-                                182.0,
+                                card_w,
                                 palette,
                                 on_open_album.clone(),
                             ));

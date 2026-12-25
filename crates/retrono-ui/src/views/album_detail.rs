@@ -1,5 +1,5 @@
 use super::{artwork_box, fmt_duration};
-use crate::{icons::icon, theme::Palette};
+use crate::{icons::icon, layout::LayoutMetrics, theme::Palette};
 use gpui_kit::{
     assets::IconName,
     component::input::{Input, InputState},
@@ -24,6 +24,7 @@ pub fn render_album_detail(
     all_tags: &[TagSummary],
     id_candidates: &[AlbumIdentificationCandidate],
     tag_editor: TagEditorInputs<'_>,
+    layout: LayoutMetrics,
     palette: Palette,
     on_play: impl Fn(Vec<PathBuf>, usize, &mut Window, &mut App) + Clone + 'static,
     on_play_next: impl Fn(Vec<PathBuf>, &mut Window, &mut App) + 'static,
@@ -318,6 +319,16 @@ pub fn render_album_detail(
     .collect::<Vec<_>>()
     .join(" · ");
 
+    let stack_hero = layout.content_w < 680.0;
+    let (hero_pad, art_size) = if stack_hero {
+        (20.0, 136.0)
+    } else if layout.content_w < 920.0 {
+        (24.0, 160.0)
+    } else {
+        (32.0, 200.0)
+    };
+    let page_pad = layout.page_pad();
+
     div()
         .id("view-album-detail")
         .flex()
@@ -328,13 +339,14 @@ pub fn render_album_detail(
         .child(
             div()
                 .flex()
-                .items_end()
+                .when(stack_hero, |el| el.flex_col().items_start())
+                .when(!stack_hero, |el| el.items_end())
                 .gap_6()
-                .p_8()
+                .p(px(hero_pad))
                 .bg(tint)
                 .border_b_1()
                 .border_color(palette.border_subtle)
-                .child(artwork_box(art_path, 200.0, false, palette))
+                .child(artwork_box(art_path, art_size, false, palette))
                 .child(
                     div()
                         .flex()
@@ -492,7 +504,7 @@ pub fn render_album_detail(
             div()
                 .flex()
                 .flex_col()
-                .p_6()
+                .p(px(page_pad))
                 .gap_4()
                 .when(detail.versions.len() > 1, |el| el.child(versions_bar))
                 .when(!id_candidates.is_empty(), |el| {
@@ -525,6 +537,9 @@ pub fn render_album_detail(
                                 .text_xs()
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
                                         .text_color(palette.text_primary)
                                         .child(format!(
                                             "{} — {} ({}) · {} tracks · {}%",
@@ -538,6 +553,7 @@ pub fn render_album_detail(
                                 .child(
                                     div()
                                         .id(("id-apply", ci))
+                                        .flex_shrink_0()
                                         .px_2()
                                         .py_1()
                                         .rounded_sm()

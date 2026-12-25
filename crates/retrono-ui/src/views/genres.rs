@@ -1,9 +1,13 @@
 use super::empty_state;
-use crate::theme::Palette;
+use crate::{layout::LayoutMetrics, theme::Palette};
 use gpui_kit::*;
 use retrono_core::GenreSummary;
 
-pub fn render_genres(genres: &[GenreSummary], palette: Palette) -> impl IntoElement {
+pub fn render_genres(
+    genres: &[GenreSummary],
+    layout: LayoutMetrics,
+    palette: Palette,
+) -> impl IntoElement {
     if genres.is_empty() {
         return empty_state(
             "No Genres Yet",
@@ -13,34 +17,42 @@ pub fn render_genres(genres: &[GenreSummary], palette: Palette) -> impl IntoElem
         .into_any_element();
     }
 
-    let mut grid = div().flex().flex_wrap().gap_3();
-    for g in genres {
-        grid = grid.child(
-            div()
-                .flex()
-                .flex_col()
-                .w(px(200.0))
-                .p_4()
-                .gap_1()
-                .rounded_lg()
-                .bg(palette.bg_surface)
-                .border_1()
-                .border_color(palette.border_subtle)
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(palette.text_primary)
-                        .truncate()
-                        .child(g.name.clone()),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(palette.text_secondary)
-                        .child(format!("{} albums · {} tracks", g.album_count, g.track_count)),
-                ),
-        );
+    let grid_cfg = layout.genre_grid();
+    let pad = layout.page_pad();
+    let mut grid = div().flex().flex_col().w_full().gap(px(grid_cfg.gap));
+    for chunk in genres.chunks(grid_cfg.cols.max(1)) {
+        let mut row = div().flex().w_full().gap(px(grid_cfg.gap));
+        for g in chunk {
+            row = row.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_shrink_0()
+                    .overflow_hidden()
+                    .w(px(grid_cfg.card_w))
+                    .p_4()
+                    .gap_1()
+                    .rounded_lg()
+                    .bg(palette.bg_surface)
+                    .border_1()
+                    .border_color(palette.border_subtle)
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(palette.text_primary)
+                            .truncate()
+                            .child(g.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.text_secondary)
+                            .child(format!("{} albums · {} tracks", g.album_count, g.track_count)),
+                    ),
+            );
+        }
+        grid = grid.child(row);
     }
 
     div()
@@ -50,7 +62,7 @@ pub fn render_genres(genres: &[GenreSummary], palette: Palette) -> impl IntoElem
         .flex_1()
         .min_h_0()
         .overflow_y_scroll()
-        .p_6()
+        .p(px(pad))
         .gap_4()
         .child(
             div()

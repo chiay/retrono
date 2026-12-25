@@ -1,5 +1,5 @@
 use super::{artwork_box, fmt_duration};
-use crate::{icons::icon, theme::Palette, waveform::render_waveform_seekbar};
+use crate::{icons::icon, layout::LayoutMetrics, theme::Palette, waveform::render_waveform_seekbar};
 use gpui_kit::{assets::IconName, prelude::FluentBuilder, *};
 use retrono_core::{NowPlayingEnrichment, PlaybackState};
 
@@ -42,6 +42,7 @@ pub fn render_now_playing(
     enrichment: Option<&NowPlayingEnrichment>,
     tab: NowPlayingTab,
     hover_ratio: Option<f32>,
+    layout: LayoutMetrics,
     palette: Palette,
     on_tab: impl Fn(NowPlayingTab, &mut Window, &mut App) + Clone + 'static,
     on_display_mode: impl Fn(&mut Window, &mut App) + 'static,
@@ -57,7 +58,7 @@ pub fn render_now_playing(
         .into_any_element();
     };
 
-    let mut tabs = div().flex().items_center().gap_1p5();
+    let mut tabs = div().flex().flex_wrap().items_center().gap_1p5();
     for (idx, &item) in NowPlayingTab::ALL.iter().enumerate() {
         let active = item == tab;
         let cb = on_tab.clone();
@@ -84,13 +85,17 @@ pub fn render_now_playing(
         );
     }
 
+    let np_art_size = (layout.viewport_h - 320.0)
+        .min(layout.content_w - 96.0)
+        .clamp(180.0, 340.0);
+    let np_pad = layout.hero_pad();
     let stage = match tab {
         NowPlayingTab::AlbumArt => div()
             .flex()
             .flex_col()
             .items_center()
             .gap_5()
-            .child(artwork_box(track.artwork_path.as_deref(), 320.0, false, palette))
+            .child(artwork_box(track.artwork_path.as_deref(), np_art_size, false, palette))
             .into_any_element(),
         NowPlayingTab::Waveform => {
             let metrics = div()
@@ -278,13 +283,16 @@ pub fn render_now_playing(
         .flex_col()
         .flex_1()
         .min_h_0()
-        .p_8()
+        .overflow_y_scroll()
+        .p(px(np_pad))
         .gap_6()
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
+                .gap_2()
                 .child(tabs)
                 .child(
                     div()
@@ -348,11 +356,17 @@ pub fn render_now_playing(
 pub fn render_display_mode(
     playback: &PlaybackState,
     hover_ratio: Option<f32>,
+    layout: LayoutMetrics,
     palette: Palette,
     on_exit: impl Fn(&mut Window, &mut App) + 'static,
     on_seek: impl Fn(f64, &mut Window, &mut App) + 'static,
     on_hover: impl Fn(Option<f32>, &mut Window, &mut App) + Clone + 'static,
 ) -> impl IntoElement {
+    let stack = layout.viewport_w < 860.0;
+    let dm_pad = if stack { 24.0 } else { 40.0 };
+    let dm_art_size = (layout.viewport_h - 240.0)
+        .min(layout.viewport_w * 0.36)
+        .clamp(180.0, 340.0);
     let (title, artist, album, art, badge, wf) = match playback.current_track.as_ref() {
         Some(t) => (
             t.title.clone(),
@@ -377,7 +391,7 @@ pub fn render_display_mode(
         .flex_col()
         .size_full()
         .bg(palette.bg_base)
-        .p_10()
+        .p(px(dm_pad))
         .justify_between()
         .child(
             div()
@@ -407,14 +421,16 @@ pub fn render_display_mode(
         .child(
             div()
                 .flex()
+                .when(stack, |el| el.flex_col())
                 .items_center()
                 .justify_center()
-                .gap_10()
-                .child(artwork_box(art, 340.0, false, palette))
+                .gap(px(if stack { 24.0 } else { 40.0 }))
+                .child(artwork_box(art, dm_art_size, false, palette))
                 .child(
                     div()
                         .flex()
                         .flex_col()
+                        .when(stack, |el| el.items_center())
                         .gap_2()
                         .max_w(px(560.0))
                         .child(

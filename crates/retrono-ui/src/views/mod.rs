@@ -20,7 +20,7 @@ pub mod settings;
 pub mod tags;
 pub mod tracks;
 
-use crate::{icons::icon, theme::Palette};
+use crate::{icons::icon, layout::GridLayout, theme::Palette};
 use gpui_kit::{assets::IconName, *};
 use retrono_core::AlbumSummary;
 use std::path::Path;
@@ -92,6 +92,8 @@ pub fn album_card(
         .id(id)
         .flex()
         .flex_col()
+        .flex_shrink_0()
+        .overflow_hidden()
         .w(px(card_size))
         .gap_1p5()
         .p_2()
@@ -130,6 +132,31 @@ pub fn album_card(
                 .truncate()
                 .child(meta),
         )
+}
+
+pub fn render_album_grid_rows(
+    id_prefix: &'static str,
+    albums: &[AlbumSummary],
+    grid: GridLayout,
+    palette: Palette,
+    on_open: impl Fn(i64, &mut Window, &mut App) + Clone + 'static,
+) -> impl IntoElement {
+    let mut container = div().flex().flex_col().w_full().gap(px(grid.gap));
+    for (row_idx, chunk) in albums.chunks(grid.cols.max(1)).enumerate() {
+        let mut row = div().flex().w_full().gap(px(grid.gap));
+        for (col_idx, album) in chunk.iter().enumerate() {
+            let idx = row_idx * grid.cols.max(1) + col_idx;
+            row = row.child(album_card(
+                (id_prefix, idx).into(),
+                album,
+                grid.card_w,
+                palette,
+                on_open.clone(),
+            ));
+        }
+        container = container.child(row);
+    }
+    container
 }
 
 pub fn empty_state(

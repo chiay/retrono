@@ -1,13 +1,12 @@
 use super::{artwork_box, empty_state};
-use crate::theme::Palette;
+use crate::{layout::LayoutMetrics, theme::Palette};
 use gpui_kit::*;
 use retrono_core::ArtistSummary;
 use std::sync::Arc;
 
-const COLS: usize = 5;
-
 pub fn render_artists(
     artists: Arc<[ArtistSummary]>,
+    layout: LayoutMetrics,
     palette: Palette,
     on_open_artist: impl Fn(i64, &mut Window, &mut App) + Clone + 'static,
 ) -> impl IntoElement {
@@ -20,15 +19,21 @@ pub fn render_artists(
         .into_any_element();
     }
 
+    let grid = layout.artist_grid();
+    let cols = grid.cols;
+    let card_w = grid.card_w;
+    let avatar_size = (card_w - 40.0).clamp(84.0, 144.0);
+    let gap = grid.gap;
+    let pad = layout.page_pad();
     let count = artists.len();
-    let rows = count.div_ceil(COLS);
+    let rows = count.div_ceil(cols);
 
     div()
         .flex()
         .flex_col()
         .flex_1()
         .min_h_0()
-        .p_6()
+        .p(px(pad))
         .gap_4()
         .child(
             div()
@@ -53,9 +58,9 @@ pub fn render_artists(
             uniform_list("artists-grid", rows, move |range, _, _| {
                 range
                     .map(|row_idx| {
-                        let start = row_idx * COLS;
-                        let end = (start + COLS).min(artists.len());
-                        let mut row = div().flex().w_full().gap_3().pb_3();
+                        let start = row_idx * cols;
+                        let end = (start + cols).min(artists.len());
+                        let mut row = div().flex().w_full().gap(px(gap)).pb(px(gap));
                         for i in start..end {
                             let a = &artists[i];
                             let id = a.id;
@@ -65,15 +70,17 @@ pub fn render_artists(
                                     .id(("artist", i))
                                     .flex()
                                     .flex_col()
+                                    .flex_shrink_0()
+                                    .overflow_hidden()
                                     .items_center()
-                                    .w(px(164.0))
+                                    .w(px(card_w))
                                     .p_3()
                                     .gap_2()
                                     .rounded_lg()
                                     .cursor_pointer()
                                     .hover(|s| s.bg(palette.bg_hover))
                                     .on_click(move |_, w, cx| cb(id, w, cx))
-                                    .child(artwork_box(a.artwork_path.as_deref(), 120.0, true, palette))
+                                    .child(artwork_box(a.artwork_path.as_deref(), avatar_size, true, palette))
                                     .child(
                                         div()
                                             .w_full()

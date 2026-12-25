@@ -19,6 +19,7 @@ pub fn render_focus_bar(
     let active_count = query.criteria.len();
     let header = div()
         .flex()
+        .flex_wrap()
         .items_center()
         .justify_between()
         .gap_2()
@@ -196,7 +197,7 @@ pub fn render_focus_bar(
     }
 
     let hist_max = decades.iter().map(|&(_, c)| c).max().unwrap_or(1).max(1) as f32;
-    let mut hist = div().flex().items_end().gap_1().h(px(44.0));
+    let mut hist = div().flex().flex_wrap().items_end().gap_1().min_h(px(44.0));
     for (i, &(dec, cnt)) in decades.iter().enumerate() {
         let facet = FocusFacet::YearRange(dec, dec + 9);
         let state = query.facet_state(&facet);
@@ -249,8 +250,10 @@ pub fn render_focus_bar(
                 .child(
                     div()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .justify_between()
+                        .gap_2()
                         .child(format_row)
                         .child(div().text_xs().text_color(palette.text_secondary).child(logic_hint)),
                 )

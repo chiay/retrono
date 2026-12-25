@@ -1,4 +1,4 @@
-use crate::{icons::icon, theme::Palette};
+use crate::{icons::icon, layout::LayoutMetrics, theme::Palette};
 use gpui_kit::{
     assets::IconName,
     component::input::{Input, InputState},
@@ -12,6 +12,7 @@ pub fn render_live_radio(
     saved: &[RadioStation],
     directory: &[RadioStation],
     search_input: &Entity<InputState>,
+    layout: LayoutMetrics,
     palette: Palette,
     on_search: impl Fn(&mut Window, &mut App) + 'static,
     on_toggle_fav: impl Fn(i64, &mut Window, &mut App) + Clone + 'static,
@@ -34,6 +35,8 @@ pub fn render_live_radio(
         dir_section = dir_section.child(station_row(("rad-dir", i).into(), st, palette, on_toggle_fav.clone()));
     }
 
+    let pad = layout.page_pad();
+    let search_w = if layout.is_compact() { 180.0 } else { 240.0 };
     let cb_add = on_add_url;
     div()
         .id("view-live-radio")
@@ -42,11 +45,12 @@ pub fn render_live_radio(
         .flex_1()
         .min_h_0()
         .overflow_y_scroll()
-        .p_6()
+        .p(px(pad))
         .gap_5()
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap_3()
@@ -60,11 +64,12 @@ pub fn render_live_radio(
                 .child(
                     div()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .gap_2()
                         .child(
                             div()
-                                .w(px(240.0))
+                                .w(px(search_w))
                                 .px_2()
                                 .py_1()
                                 .rounded_md()

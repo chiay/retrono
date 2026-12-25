@@ -1,27 +1,27 @@
-use super::{album_card, artwork_box, fmt_total_hours};
-use crate::{icons::icon, theme::Palette};
+use super::{artwork_box, fmt_total_hours, render_album_grid_rows};
+use crate::{icons::icon, layout::LayoutMetrics, theme::Palette};
 use gpui_kit::{assets::IconName, prelude::FluentBuilder, *};
 use retrono_core::{DailyMix, LibrarySnapshot};
 
 pub fn render_home(
     lib: &LibrarySnapshot,
     daily_mixes: &[DailyMix],
+    layout: LayoutMetrics,
     palette: Palette,
     on_add_folder: impl Fn(&mut Window, &mut App) + 'static,
     on_rescan: impl Fn(&mut Window, &mut App) + 'static,
     on_open_album: impl Fn(i64, &mut Window, &mut App) + Clone + 'static,
     on_play_mix: impl Fn(String, &mut Window, &mut App) + Clone + 'static,
 ) -> impl IntoElement {
-    let mut recent_row = div().flex().flex_wrap().gap_3();
-    for (idx, album) in lib.recent_albums.iter().enumerate() {
-        recent_row = recent_row.child(album_card(
-            ("home-recent", idx).into(),
-            album,
-            172.0,
-            palette,
-            on_open_album.clone(),
-        ));
-    }
+    let pad = layout.hero_pad();
+    let recent_row = render_album_grid_rows(
+        "home-recent",
+        &lib.recent_albums,
+        layout.album_grid_in(pad),
+        palette,
+        on_open_album,
+    );
+    let mix_grid = layout.card_grid(pad, 12.0, 230.0, 190.0, 320.0, 1, 4);
 
     div()
         .id("view-home")
@@ -30,13 +30,15 @@ pub fn render_home(
         .flex_1()
         .min_h_0()
         .overflow_y_scroll()
-        .p_8()
+        .p(px(pad))
         .gap_6()
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
+                .gap_3()
                 .child(
                     div()
                         .text_2xl()
@@ -56,6 +58,7 @@ pub fn render_home(
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .gap_3()
                 .child(stat_card("Albums", lib.stats.albums.to_string(), palette))
                 .child(stat_card("Tracks", lib.stats.tracks.to_string(), palette))
@@ -105,7 +108,7 @@ pub fn render_home(
                         .flex()
                         .items_center()
                         .gap_3()
-                        .w(px(230.0))
+                        .w(px(mix_grid.card_w))
                         .p_3()
                         .rounded_lg()
                         .bg(palette.bg_surface)
@@ -161,6 +164,7 @@ fn stat_card(label: &'static str, value: String, palette: Palette) -> impl IntoE
         .flex()
         .flex_col()
         .flex_1()
+        .min_w(px(120.0))
         .p_4()
         .gap_1()
         .rounded_lg()

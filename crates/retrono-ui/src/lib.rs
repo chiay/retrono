@@ -1,5 +1,6 @@
 mod device_picker;
 mod icons;
+mod layout;
 mod media_controls;
 mod playbar;
 mod queue_panel;
@@ -26,7 +27,7 @@ pub fn run(core: CoreHandle) {
                     size(px(1280.0), px(800.0)),
                     cx,
                 ))),
-                window_min_size: Some(size(px(960.0), px(640.0))),
+                window_min_size: Some(size(px(760.0), px(560.0))),
                 ..TitleBar::window_options()
             };
 

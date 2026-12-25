@@ -1,11 +1,12 @@
-use super::{album_card, artwork_box, empty_state, fmt_duration};
-use crate::theme::Palette;
+use super::{artwork_box, empty_state, fmt_duration, render_album_grid_rows};
+use crate::{layout::LayoutMetrics, theme::Palette};
 use gpui_kit::*;
 use retrono_core::SearchResults;
 use std::path::PathBuf;
 
 pub fn render_search_results(
     results: &SearchResults,
+    layout: LayoutMetrics,
     palette: Palette,
     on_open_album: impl Fn(i64, &mut Window, &mut App) + Clone + 'static,
     on_open_artist: impl Fn(i64, &mut Window, &mut App) + Clone + 'static,
@@ -20,6 +21,9 @@ pub fn render_search_results(
         .into_any_element();
     }
 
+    let pad = layout.page_pad();
+    let artist_col_w = if layout.is_compact() { 130.0 } else { 180.0 };
+
     let mut content = div()
         .id("view-search")
         .flex()
@@ -27,7 +31,7 @@ pub fn render_search_results(
         .flex_1()
         .min_h_0()
         .overflow_y_scroll()
-        .p_6()
+        .p(px(pad))
         .gap_6()
         .child(
             div()
@@ -72,10 +76,13 @@ pub fn render_search_results(
     }
 
     if !results.albums.is_empty() {
-        let mut row = div().flex().flex_wrap().gap_3();
-        for (idx, a) in results.albums.iter().enumerate() {
-            row = row.child(album_card(("sr-album", idx).into(), a, 168.0, palette, on_open_album.clone()));
-        }
+        let row = render_album_grid_rows(
+            "sr-album",
+            &results.albums,
+            layout.album_grid(),
+            palette,
+            on_open_album.clone(),
+        );
         content = content.child(
             div()
                 .flex()
@@ -107,7 +114,7 @@ pub fn render_search_results(
                     .hover(|s| s.bg(palette.bg_hover))
                     .on_click(move |_, w, cx| cb(q.clone(), idx, w, cx))
                     .child(div().flex_1().min_w_0().truncate().text_sm().text_color(palette.text_primary).child(t.title.clone()))
-                    .child(div().w(px(180.0)).flex_shrink_0().overflow_hidden().truncate().text_xs().text_color(palette.text_secondary).child(t.artist_name.clone()))
+                    .child(div().w(px(artist_col_w)).flex_shrink_0().overflow_hidden().truncate().text_xs().text_color(palette.text_secondary).child(t.artist_name.clone()))
                     .child(div().flex_shrink_0().text_xs().text_color(palette.text_secondary).child(fmt_duration(t.duration_secs))),
             );
         }

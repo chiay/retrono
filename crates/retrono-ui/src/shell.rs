@@ -1,6 +1,7 @@
 use crate::{
     device_picker::{DeviceBackendFilter, render_device_picker},
     icons::icon,
+    layout::LayoutMetrics,
     media_controls::OsMediaControls,
     playbar::render_playbar,
     queue_panel::render_queue_panel,
@@ -92,6 +93,7 @@ impl Render for PlaybarEntity {
         let sh_sp = self.shell.clone();
         let sh_dev = self.shell.clone();
 
+        let viewport_w = f32::from(window.viewport_size().width);
         render_playbar(
             &self.playback,
             palette,
@@ -99,6 +101,7 @@ impl Render for PlaybarEntity {
             self.queue_open,
             self.dsp_active,
             self.zone_group_extra,
+            viewport_w,
             move |_, _| {
                 let _ = cmd_play.send(CoreCommand::TogglePlayPause);
             },
@@ -211,7 +214,7 @@ pub struct ShellView {
     route: Route,
     back_stack: Vec<Route>,
     forward_stack: Vec<Route>,
-    sidebar_collapsed: bool,
+    sidebar_override: Option<bool>,
     theme_mode: ThemeMode,
     playback: PlaybackState,
     devices: Vec<DeviceInfo>,
@@ -533,7 +536,7 @@ impl ShellView {
             route: Route::Home,
             back_stack: Vec::new(),
             forward_stack: Vec::new(),
-            sidebar_collapsed: false,
+            sidebar_override: None,
             theme_mode,
             playback: PlaybackState::default(),
             devices: Vec::new(),
@@ -814,7 +817,7 @@ impl ShellView {
         .into_any_element()
     }
 
-    fn render_content(&self, palette: Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn render_content(&self, layout: LayoutMetrics, palette: Palette, cx: &mut Context<Self>) -> AnyElement {
         let view = cx.entity().downgrade();
         match self.route {
             Route::Home => {
@@ -825,6 +828,7 @@ impl ShellView {
                 render_home(
                     &self.library,
                     &self.graph.daily_mixes,
+                    layout,
                     palette,
                     move |_, cx| {
                         let _ = v_add.update(cx, |this, cx| this.prompt_add_folder(cx));
@@ -848,13 +852,14 @@ impl ShellView {
                     _ => self.albums_arc.clone(),
                 };
                 let v_alb = view;
+                let pad = layout.page_pad();
                 div()
                     .flex()
                     .flex_col()
                     .flex_1()
                     .min_h_0()
-                    .child(div().px_6().pt_4().child(focus_el))
-                    .child(render_albums(albums_src, palette, move |album_id, _, cx| {
+                    .child(div().px(px(pad)).pt_4().child(focus_el))
+                    .child(render_albums(albums_src, layout, palette, move |album_id, _, cx| {
                         let _ = v_alb.update(cx, |this, cx| this.navigate(Route::AlbumDetail(album_id), cx));
                     }))
                     .into_any_element()
@@ -870,15 +875,17 @@ impl ShellView {
                         _ => (self.tracks_arc.clone(), self.track_paths_arc.clone()),
                     };
                 let v_play = view;
+                let pad = layout.page_pad();
                 div()
                     .flex()
                     .flex_col()
                     .flex_1()
                     .min_h_0()
-                    .child(div().px_6().pt_4().child(focus_el))
+                    .child(div().px(px(pad)).pt_4().child(focus_el))
                     .child(render_tracks(
                         tracks_src,
                         paths_src,
+                        layout,
                         palette,
                         move |paths, idx, _, cx| {
                             let _ = v_play.update(cx, |this, _| {
@@ -893,7 +900,7 @@ impl ShellView {
             }
             Route::Artists => {
                 let v_art = view;
-                render_artists(self.artists_arc.clone(), palette, move |artist_id, _, cx| {
+                render_artists(self.artists_arc.clone(), layout, palette, move |artist_id, _, cx| {
                     let _ = v_art.update(cx, |this, cx| this.navigate(Route::ArtistDetail(artist_id), cx));
                 })
                 .into_any_element()
@@ -947,6 +954,7 @@ impl ShellView {
                     &self.tagged_albums,
                     &self.tagged_tracks,
                     &self.new_tag_input,
+                    layout,
                     palette,
                     move |_, cx| {
                         let _ = v_cr.update(cx, |this, cx| {
@@ -984,6 +992,7 @@ impl ShellView {
                     &self.graph.radio_stations,
                     &self.radio_directory,
                     &self.radio_search_input,
+                    layout,
                     palette,
                     move |_, cx| {
                         let _ = v_srch.update(cx, |this, cx| {
@@ -1004,13 +1013,14 @@ impl ShellView {
                 )
                 .into_any_element()
             }
-            Route::Genres => render_genres(&self.library.genres, palette).into_any_element(),
+            Route::Genres => render_genres(&self.library.genres, layout, palette).into_any_element(),
             Route::Folders => {
                 let v_dir = view.clone();
                 let v_file = view;
                 render_folders(
                     self.folder_current.as_ref(),
                     &self.folder_entries,
+                    layout,
                     palette,
                     move |dir, _, cx| {
                         let _ = v_dir.update(cx, |this, _| this.send_cmd(CoreCommand::LoadFolder(dir)));
@@ -1061,6 +1071,7 @@ impl ShellView {
                 let v_clr = view;
                 render_history(
                     &self.user_state.history,
+                    layout,
                     palette,
                     move |paths, idx, _, cx| {
                         let _ = v_play.update(cx, |this, _| {
@@ -1086,6 +1097,7 @@ impl ShellView {
                     self.np_enrichment.as_ref(),
                     self.now_playing_tab,
                     self.waveform_hover_ratio,
+                    layout,
                     palette,
                     move |tab, _, cx| {
                         let _ = v_tab.update(cx, |this, cx| {
@@ -1139,6 +1151,7 @@ impl ShellView {
                         year: &self.tag_year_input,
                         genre: &self.tag_genre_input,
                     },
+                    layout,
                     palette,
                     move |paths, idx, _, cx| {
                         let _ = v_play.update(cx, |this, _| {
@@ -1273,6 +1286,7 @@ impl ShellView {
                 let v_play = view;
                 render_artist_detail(
                     detail,
+                    layout,
                     palette,
                     move |album_id, _, cx| {
                         let _ = v_alb.update(cx, |this, cx| this.navigate(Route::AlbumDetail(album_id), cx));
@@ -1297,6 +1311,7 @@ impl ShellView {
                 let v_play = view;
                 render_search_results(
                     &self.search_results,
+                    layout,
                     palette,
                     move |album_id, _, cx| {
                         let _ = v_alb.update(cx, |this, cx| this.navigate(Route::AlbumDetail(album_id), cx));
@@ -1354,6 +1369,7 @@ impl ShellView {
                     &self.shortcuts,
                     self.rebinding_action,
                     &self.user_state,
+                    layout,
                     palette,
                     move |_, cx| {
                         let _ = v_add.update(cx, |this, cx| this.prompt_add_folder(cx));
@@ -1469,6 +1485,7 @@ impl ShellView {
                     &self.opra_results,
                     self.opra_total,
                     self.opra_syncing,
+                    layout,
                     palette,
                     move |cfg, _, cx| {
                         let _ = v_upd.update(cx, |this, cx| {
@@ -1541,6 +1558,7 @@ impl ShellView {
 impl Render for ShellView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::for_mode(self.theme_mode, window.appearance());
+        let layout = LayoutMetrics::from_viewport(window.viewport_size(), self.sidebar_override);
         let view = cx.entity().downgrade();
 
         if self.route == Route::DisplayMode {
@@ -1550,6 +1568,7 @@ impl Render for ShellView {
             return render_display_mode(
                 &self.playback,
                 self.waveform_hover_ratio,
+                layout,
                 palette,
                 move |_, cx| {
                     let _ = v_exit.update(cx, |this, cx| this.go_back(cx));
@@ -1606,7 +1625,7 @@ impl Render for ShellView {
 
         let can_back = !self.back_stack.is_empty();
         let can_fwd = !self.forward_stack.is_empty();
-        let main_content = self.render_content(palette, cx);
+        let main_content = self.render_content(layout, palette, cx);
         let active_profile_name = self
             .user_state
             .profiles
@@ -1618,24 +1637,33 @@ impl Render for ShellView {
 
         let popover_card = match self.popover {
             ActivePopover::None => None,
-            ActivePopover::SignalPath => Some(
-                render_signal_path_popover(&self.playback.signal_path, palette, move |_, cx| {
-                    let _ = view_sp_close.update(cx, |this, cx| {
-                        this.toggle_popover(ActivePopover::None, cx);
-                    });
-                })
-                .into_any_element(),
-            ),
+            ActivePopover::SignalPath => {
+                let (pop_w, pop_h) = layout.popover_size(360.0, 460.0);
+                Some(
+                    render_signal_path_popover(
+                        &self.playback.signal_path,
+                        pop_w,
+                        pop_h,
+                        palette,
+                        move |_, cx| {
+                            let _ = view_sp_close.update(cx, |this, cx| {
+                                this.toggle_popover(ActivePopover::None, cx);
+                            });
+                        },
+                    )
+                    .into_any_element(),
+                )
+            }
             ActivePopover::Devices => {
-                let max_popover_h =
-                    (f32::from(window.viewport_size().height) - 130.0).clamp(260.0, 520.0);
+                let (pop_w, pop_h) = layout.popover_size(380.0, 520.0);
                 Some(
                     render_device_picker(
                         &self.devices,
                         &self.zones,
                         &self.playback.output_config,
                         self.device_filter,
-                        max_popover_h,
+                        pop_w,
+                        pop_h,
                         palette,
                         move |filter, _, cx| {
                             let _ = view_dev_filter.update(cx, |this, cx| {
@@ -1705,11 +1733,15 @@ impl Render for ShellView {
                     .into_any_element(),
                 )
             }
-            ActivePopover::Queue => Some(
-                render_queue_panel(
-                    &self.queue,
-                    self.graph.local_radio_enabled,
-                    palette,
+            ActivePopover::Queue => {
+                let (pop_w, pop_h) = layout.popover_size(380.0, 520.0);
+                Some(
+                    render_queue_panel(
+                        &self.queue,
+                        self.graph.local_radio_enabled,
+                        pop_w,
+                        pop_h,
+                        palette,
                     move |idx, _, cx| {
                         let _ = view_q_jump.update(cx, |this, _| {
                             this.send_cmd(CoreCommand::QueueJumpTo(idx));
@@ -1759,17 +1791,22 @@ impl Render for ShellView {
                             )));
                         });
                     },
-                    move |_, cx| {
-                        let _ = view_q_close.update(cx, |this, cx| {
-                            this.toggle_popover(ActivePopover::None, cx);
-                        });
-                    },
+                        move |_, cx| {
+                            let _ = view_q_close.update(cx, |this, cx| {
+                                this.toggle_popover(ActivePopover::None, cx);
+                            });
+                        },
+                    )
+                    .into_any_element(),
                 )
-                .into_any_element(),
-            ),
+            }
             ActivePopover::Bookmarks => {
+                let (bm_w, bm_h) = layout.popover_size(300.0, 420.0);
                 let mut col = div()
-                    .w(px(300.0))
+                    .id("bm-popover")
+                    .w(px(bm_w))
+                    .max_h(px(bm_h))
+                    .overflow_y_scroll()
                     .occlude()
                     .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
                     .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -1941,7 +1978,12 @@ impl Render for ShellView {
                         }
                         ShortcutAction::ToggleMute => this.send_cmd(CoreCommand::ToggleMute),
                         ShortcutAction::ToggleSidebar => {
-                            this.sidebar_collapsed = !this.sidebar_collapsed;
+                            let current = LayoutMetrics::from_viewport(
+                                window.viewport_size(),
+                                this.sidebar_override,
+                            )
+                            .sidebar_collapsed;
+                            this.sidebar_override = Some(!current);
                             cx.notify();
                         }
                         ShortcutAction::ToggleSignalPath => {
@@ -1969,9 +2011,14 @@ impl Render for ShellView {
                                     .flex()
                                     .items_center()
                                     .gap_1p5()
-                                    .child(topbar_icon_btn("tb-sidebar", IconName::PanelLeft, true, palette, move |_, cx| {
+                                    .child(topbar_icon_btn("tb-sidebar", IconName::PanelLeft, true, palette, move |window, cx| {
                                         let _ = view_collapse.update(cx, |this, cx| {
-                                            this.sidebar_collapsed = !this.sidebar_collapsed;
+                                            let current = LayoutMetrics::from_viewport(
+                                                window.viewport_size(),
+                                                this.sidebar_override,
+                                            )
+                                            .sidebar_collapsed;
+                                            this.sidebar_override = Some(!current);
                                             cx.notify();
                                         });
                                     }))
@@ -1994,7 +2041,9 @@ impl Render for ShellView {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .w(px(300.0))
+                                    .flex_1()
+                                    .min_w(px(140.0))
+                                    .max_w(px(if layout.viewport_w < 960.0 { 200.0 } else { 300.0 }))
                                     .h(px(24.0))
                                     .px_2()
                                     .rounded_md()
@@ -2012,6 +2061,7 @@ impl Render for ShellView {
                                 div()
                                     .flex()
                                     .items_center()
+                                    .flex_shrink_0()
                                     .gap_1p5()
                                     .child(self.status_entity.clone())
                                     .child(topbar_icon_btn("tb-bookmarks", IconName::Bookmark, true, palette, move |_, cx| {
@@ -2031,7 +2081,14 @@ impl Render for ShellView {
                                             .text_xs()
                                             .text_color(palette.text_secondary)
                                             .child(icon(IconName::User, 12.0, palette.text_secondary))
-                                            .child(active_profile_name),
+                                            .when(layout.viewport_w >= 960.0, |el| {
+                                                el.child(
+                                                    div()
+                                                        .max_w(px(96.0))
+                                                        .truncate()
+                                                        .child(active_profile_name),
+                                                )
+                                            }),
                                     )
                                     .child(
                                         div()
@@ -2052,7 +2109,7 @@ impl Render for ShellView {
                                                 });
                                             })
                                             .child(icon(IconName::FolderOpen, 13.0, palette.text_primary))
-                                            .child("Open"),
+                                            .when(layout.viewport_w >= 960.0, |el| el.child("Open")),
                                     )
                                     .child(topbar_icon_btn("tb-theme", theme_icon, true, palette, move |window, cx| {
                                         let _ = view_theme.update(cx, |this, cx| {
@@ -2069,7 +2126,7 @@ impl Render for ShellView {
                     .min_h_0()
                     .child(render_sidebar(
                         self.route,
-                        self.sidebar_collapsed,
+                        layout.sidebar_collapsed,
                         palette,
                         move |route, _, cx| {
                             let _ = view_sidebar.update(cx, |this, cx| this.navigate(route, cx));

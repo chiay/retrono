@@ -1,11 +1,12 @@
 use super::{artwork_box, empty_state, fmt_duration};
-use crate::theme::Palette;
-use gpui_kit::*;
+use crate::{layout::LayoutMetrics, theme::Palette};
+use gpui_kit::{prelude::FluentBuilder, *};
 use retrono_core::HistoryEntry;
 use std::path::PathBuf;
 
 pub fn render_history(
     entries: &[HistoryEntry],
+    layout: LayoutMetrics,
     palette: Palette,
     on_play: impl Fn(Vec<PathBuf>, usize, &mut Window, &mut App) + Clone + 'static,
     on_clear: impl Fn(&mut Window, &mut App) + 'static,
@@ -18,6 +19,11 @@ pub fn render_history(
         )
         .into_any_element();
     }
+
+    let show_album = layout.content_w >= 740.0;
+    let artist_w = if layout.content_w >= 960.0 { 180.0 } else { 136.0 };
+    let album_w = if layout.content_w >= 960.0 { 180.0 } else { 140.0 };
+    let pad = layout.page_pad();
 
     let mut list = div()
         .id("hist-list")
@@ -58,7 +64,7 @@ pub fn render_history(
                 )
                 .child(
                     div()
-                        .w(px(180.0))
+                        .w(px(artist_w))
                         .flex_shrink_0()
                         .overflow_hidden()
                         .truncate()
@@ -66,16 +72,18 @@ pub fn render_history(
                         .text_color(palette.text_secondary)
                         .child(h.artist_name.clone()),
                 )
-                .child(
-                    div()
-                        .w(px(180.0))
-                        .flex_shrink_0()
-                        .overflow_hidden()
-                        .truncate()
-                        .text_xs()
-                        .text_color(palette.text_secondary)
-                        .child(h.album_title.clone()),
-                )
+                .when(show_album, |el| {
+                    el.child(
+                        div()
+                            .w(px(album_w))
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .truncate()
+                            .text_xs()
+                            .text_color(palette.text_secondary)
+                            .child(h.album_title.clone()),
+                    )
+                })
                 .child(
                     div()
                         .w(px(56.0))
@@ -93,7 +101,7 @@ pub fn render_history(
         .flex_col()
         .flex_1()
         .min_h_0()
-        .p_6()
+        .p(px(pad))
         .gap_4()
         .child(
             div()

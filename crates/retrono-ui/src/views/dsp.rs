@@ -1,4 +1,4 @@
-use crate::{icons::icon, theme::Palette, views::dsp_eq_canvas::render_eq_canvas};
+use crate::{icons::icon, layout::LayoutMetrics, theme::Palette, views::dsp_eq_canvas::render_eq_canvas};
 use gpui_kit::{
     assets::IconName,
     component::input::{Input, InputState},
@@ -22,6 +22,7 @@ pub fn render_dsp(
     opra_results: &[OpraProfile],
     opra_total: usize,
     opra_syncing: bool,
+    layout: LayoutMetrics,
     palette: Palette,
     on_update: impl Fn(DspConfig, &mut Window, &mut App) + Clone + 'static,
     on_select_stage: impl Fn(DspStageKind, &mut Window, &mut App) + Clone + 'static,
@@ -69,7 +70,13 @@ pub fn render_dsp(
     let master_cfg = config.clone();
     let master_cb = on_update.clone();
 
-    let mut stage_list = div().flex().flex_col().w(px(250.0)).flex_shrink_0().gap_1p5();
+    let stacked = layout.content_w < 840.0;
+    let pad = layout.page_pad();
+    let mut stage_list = if stacked {
+        div().flex().flex_row().flex_wrap().w_full().gap_1p5()
+    } else {
+        div().flex().flex_col().w(px(236.0)).flex_shrink_0().gap_1p5()
+    };
     let stage_count = config.stage_order.len();
     for (idx, &kind) in config.stage_order.iter().enumerate() {
         let is_sel = kind == selected_stage;
@@ -265,14 +272,15 @@ pub fn render_dsp(
         .flex_1()
         .min_h_0()
         .overflow_y_scroll()
-        .p_6()
+        .p(px(pad))
         .gap_5()
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
-                .gap_4()
+                .gap_2()
                 .child(
                     div()
                         .flex()
@@ -335,7 +343,8 @@ pub fn render_dsp(
         .child(
             div()
                 .flex()
-                .items_start()
+                .when(stacked, |el| el.flex_col().items_stretch())
+                .when(!stacked, |el| el.items_start())
                 .gap_5()
                 .w_full()
                 .min_w_0()
@@ -344,7 +353,8 @@ pub fn render_dsp(
                     div()
                         .flex()
                         .flex_col()
-                        .flex_1()
+                        .when(!stacked, |el| el.flex_1())
+                        .when(stacked, |el| el.w_full())
                         .min_w_0()
                         .p_5()
                         .rounded_lg()
@@ -647,11 +657,14 @@ fn render_peq_panel(
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
+                    .gap_2()
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap_2()
                             .text_xs()
@@ -680,8 +693,10 @@ fn render_peq_panel(
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
+                .gap_2()
                 .child(panel_header(
                     "Parametric EQ (drag nodes, scroll for Q)",
                     config.parametric_eq.enabled,

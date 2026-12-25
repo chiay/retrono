@@ -1,22 +1,26 @@
 use super::{empty_state, fmt_duration};
-use crate::{icons::icon, theme::Palette};
-use gpui_kit::{assets::IconName, *};
+use crate::{icons::icon, layout::LayoutMetrics, theme::Palette};
+use gpui_kit::{assets::IconName, prelude::FluentBuilder, *};
 use retrono_core::FolderEntry;
 use std::path::PathBuf;
 
 pub fn render_folders(
     current: Option<&PathBuf>,
     entries: &[FolderEntry],
+    layout: LayoutMetrics,
     palette: Palette,
     on_open_dir: impl Fn(Option<PathBuf>, &mut Window, &mut App) + Clone + 'static,
     on_play_file: impl Fn(PathBuf, &mut Window, &mut App) + Clone + 'static,
 ) -> impl IntoElement {
+    let show_format = layout.content_w >= 680.0;
+    let pad = layout.page_pad();
     let header_path = current
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_else(|| "Watched Folders".into());
 
     let mut header = div()
         .flex()
+        .flex_wrap()
         .items_center()
         .gap_2()
         .child(
@@ -138,16 +142,18 @@ pub fn render_folders(
                                 .text_color(palette.text_primary)
                                 .child(entry.name.clone()),
                         )
-                        .child(
-                            div()
-                                .w(px(96.0))
-                                .flex_shrink_0()
-                                .overflow_hidden()
-                                .truncate()
-                                .text_xs()
-                                .text_color(palette.text_secondary)
-                                .child(entry.format_badge.clone().unwrap_or_default()),
-                        )
+                        .when(show_format, |el| {
+                            el.child(
+                                div()
+                                    .w(px(96.0))
+                                    .flex_shrink_0()
+                                    .overflow_hidden()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(palette.text_secondary)
+                                    .child(entry.format_badge.clone().unwrap_or_default()),
+                            )
+                        })
                         .child(
                             div()
                                 .w(px(56.0))
@@ -168,7 +174,7 @@ pub fn render_folders(
         .flex_col()
         .flex_1()
         .min_h_0()
-        .p_6()
+        .p(px(pad))
         .gap_3()
         .child(header)
         .child(

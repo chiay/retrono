@@ -1,4 +1,4 @@
-use crate::{icons::icon, theme::Palette};
+use crate::{icons::icon, layout::LayoutMetrics, theme::Palette};
 use gpui_kit::{assets::IconName, prelude::FluentBuilder, *};
 use retrono_core::{
     BackupInfo, LibraryCleanupReport, MetadataSettings, NetworkSettings, PlayAction, ServerStatus,
@@ -40,6 +40,7 @@ pub fn render_settings(
     shortcuts: &[ShortcutBinding],
     rebinding_action: Option<ShortcutAction>,
     user_state: &UserStateSnapshot,
+    layout: LayoutMetrics,
     palette: Palette,
     on_add_folder: impl Fn(&mut Window, &mut App) + 'static,
     on_remove_folder: impl Fn(i64, &mut Window, &mut App) + Clone + 'static,
@@ -123,7 +124,7 @@ pub fn render_settings(
         }
     }
 
-    let mut leveling_row = div().flex().items_center().gap_1p5();
+    let mut leveling_row = div().flex().flex_wrap().items_center().gap_1p5();
     for (i, &mode) in LEVELING_MODES.iter().enumerate() {
         let active = volume_leveling.mode == mode;
         let cb = on_set_leveling.clone();
@@ -136,7 +137,7 @@ pub fn render_settings(
         ));
     }
 
-    let mut crossfade_row = div().flex().items_center().gap_1p5();
+    let mut crossfade_row = div().flex().flex_wrap().items_center().gap_1p5();
     for (i, &secs) in CROSSFADE_PRESETS.iter().enumerate() {
         let active = (crossfade_secs - secs).abs() < 0.1;
         let cb = on_set_crossfade.clone();
@@ -154,7 +155,7 @@ pub fn render_settings(
         ));
     }
 
-    let mut action_row = div().flex().items_center().gap_1p5();
+    let mut action_row = div().flex().flex_wrap().items_center().gap_1p5();
     for (i, &act) in PLAY_ACTIONS.iter().enumerate() {
         let active = user_state.play_actions.album == act;
         let cb = on_set_play_action.clone();
@@ -201,14 +202,12 @@ pub fn render_settings(
             .child("New Profile"),
     );
 
-    div()
-        .id("view-settings")
+    let pad = layout.hero_pad();
+    let content = div()
         .flex()
         .flex_col()
-        .flex_1()
-        .min_h_0()
-        .overflow_y_scroll()
-        .p_8()
+        .w_full()
+        .max_w(px(960.0))
         .gap_6()
         .child(
             div()
@@ -228,6 +227,7 @@ pub fn render_settings(
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap_2()
                             .child(
@@ -649,6 +649,17 @@ pub fn render_settings(
                         ),
                 ),
         ))
+        .into_any_element();
+
+    div()
+        .id("view-settings")
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .p(px(pad))
+        .child(content)
 }
 
 fn section_card(title: &'static str, palette: Palette, body: impl IntoElement) -> impl IntoElement {
@@ -674,9 +685,10 @@ fn section_card(title: &'static str, palette: Palette, body: impl IntoElement) -
 fn setting_row(label: &'static str, control: impl IntoElement, palette: Palette) -> impl IntoElement {
     div()
         .flex()
+        .flex_wrap()
         .items_center()
         .justify_between()
-        .gap_4()
+        .gap_3()
         .child(div().text_xs().text_color(palette.text_secondary).child(label))
         .child(control)
 }

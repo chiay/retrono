@@ -29,6 +29,8 @@ impl Render for QueueDragPreview {
 pub fn render_queue_panel(
     queue: &QueueSnapshot,
     local_radio_enabled: bool,
+    max_width: f32,
+    max_height: f32,
     palette: Palette,
     on_jump: impl Fn(usize, &mut Window, &mut App) + Clone + 'static,
     on_remove: impl Fn(usize, &mut Window, &mut App) + Clone + 'static,
@@ -205,8 +207,8 @@ pub fn render_queue_panel(
     }
 
     div()
-        .w(px(380.0))
-        .h(px(520.0))
+        .w(px(max_width))
+        .h(px(max_height))
         .overflow_hidden()
         .occlude()
         .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
@@ -251,6 +253,7 @@ pub fn render_queue_panel(
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .pb_2()

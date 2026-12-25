@@ -15,6 +15,7 @@ pub fn render_playbar(
     queue_open: bool,
     dsp_active: bool,
     zone_group_extra: usize,
+    viewport_w: f32,
     on_toggle_play: impl Fn(&mut Window, &mut App) + 'static,
     on_prev: impl Fn(&mut Window, &mut App) + 'static,
     on_next: impl Fn(&mut Window, &mut App) + 'static,
@@ -75,6 +76,16 @@ pub fn render_playbar(
         base_zone
     };
 
+    let compact = viewport_w < 900.0;
+    let medium = viewport_w >= 900.0 && viewport_w < 1160.0;
+    let (pad_x, bar_gap, left_w, art_size, zone_max_w) = if compact {
+        (10.0, 8.0, 164.0, 36.0, 80.0)
+    } else if medium {
+        (12.0, 12.0, 210.0, 42.0, 96.0)
+    } else {
+        (16.0, 16.0, 280.0, 44.0, 120.0)
+    };
+
     div()
         .flex()
         .items_center()
@@ -82,8 +93,8 @@ pub fn render_playbar(
         .w_full()
         .h(px(76.0))
         .flex_shrink_0()
-        .px_4()
-        .gap_4()
+        .px(px(pad_x))
+        .gap(px(bar_gap))
         .bg(palette.bg_sidebar)
         .border_t_1()
         .border_color(palette.border_subtle)
@@ -92,15 +103,16 @@ pub fn render_playbar(
                 .id("pb-now-playing")
                 .flex()
                 .items_center()
+                .flex_shrink_0()
                 .gap_3()
-                .w(px(280.0))
+                .w(px(left_w))
                 .min_w_0()
                 .rounded_md()
                 .p_1()
                 .cursor_pointer()
                 .hover(|s| s.bg(palette.bg_hover))
                 .on_click(move |_, w, cx| on_open_now_playing(w, cx))
-                .child(crate::views::artwork_box(artwork_path, 44.0, false, palette))
+                .child(crate::views::artwork_box(artwork_path, art_size, false, palette))
                 .child(
                     div()
                         .flex()
@@ -130,6 +142,7 @@ pub fn render_playbar(
                 .flex_col()
                 .items_center()
                 .flex_1()
+                .min_w(px(180.0))
                 .max_w(px(620.0))
                 .gap_1()
                 .child(
@@ -169,8 +182,9 @@ pub fn render_playbar(
                 .flex()
                 .items_center()
                 .justify_end()
+                .flex_shrink_0()
                 .gap_1p5()
-                .w(px(280.0))
+                .when(!compact && !medium, |el| el.w(px(280.0)))
                 .child(
                     div()
                         .id("pb-signal-path")
@@ -255,22 +269,24 @@ pub fn render_playbar(
                             },
                         )),
                 )
-                .child(
-                    div()
-                        .id("pb-display")
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .size(px(28.0))
-                        .rounded_md()
-                        .cursor_pointer()
-                        .bg(palette.bg_surface)
-                        .border_1()
-                        .border_color(palette.border_subtle)
-                        .hover(|s| s.bg(palette.bg_hover))
-                        .on_click(move |_, w, cx| on_open_display(w, cx))
-                        .child(icon(IconName::Monitor, 14.0, palette.text_primary)),
-                )
+                .when(!compact, |el| {
+                    el.child(
+                        div()
+                            .id("pb-display")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(28.0))
+                            .rounded_md()
+                            .cursor_pointer()
+                            .bg(palette.bg_surface)
+                            .border_1()
+                            .border_color(palette.border_subtle)
+                            .hover(|s| s.bg(palette.bg_hover))
+                            .on_click(move |_, w, cx| on_open_display(w, cx))
+                            .child(icon(IconName::Monitor, 14.0, palette.text_primary)),
+                    )
+                })
                 .child(
                     div()
                         .id("pb-mute")
@@ -301,7 +317,7 @@ pub fn render_playbar(
                         .flex()
                         .items_center()
                         .gap_1p5()
-                        .max_w(px(120.0))
+                        .max_w(px(zone_max_w))
                         .px_2()
                         .h(px(28.0))
                         .rounded_md()

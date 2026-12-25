@@ -1,19 +1,14 @@
 use super::{empty_state, fmt_duration};
-use crate::theme::Palette;
-use gpui_kit::*;
+use crate::{layout::LayoutMetrics, theme::Palette};
+use gpui_kit::{prelude::FluentBuilder, *};
 use retrono_core::TrackRow;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-const COL_NUM: f32 = 36.0;
-const COL_ARTIST: f32 = 200.0;
-const COL_ALBUM: f32 = 200.0;
-const COL_FORMAT: f32 = 104.0;
-const COL_TIME: f32 = 56.0;
-
 pub fn render_tracks(
     tracks: Arc<[TrackRow]>,
     paths: Arc<[PathBuf]>,
+    layout: LayoutMetrics,
     palette: Palette,
     on_play: impl Fn(Vec<PathBuf>, usize, &mut Window, &mut App) + Clone + 'static,
 ) -> impl IntoElement {
@@ -26,13 +21,22 @@ pub fn render_tracks(
         .into_any_element();
     }
 
+    let (show_album, show_format, col_num, col_artist, col_album, col_format, col_time) =
+        if layout.content_w >= 980.0 {
+            (true, true, 36.0, 190.0, 190.0, 104.0, 56.0)
+        } else if layout.content_w >= 740.0 {
+            (true, false, 36.0, 156.0, 156.0, 0.0, 54.0)
+        } else {
+            (false, false, 32.0, 136.0, 0.0, 0.0, 52.0)
+        };
+    let pad = layout.page_pad();
     let count = tracks.len();
     div()
         .flex()
         .flex_col()
         .flex_1()
         .min_h_0()
-        .p_6()
+        .p(px(pad))
         .gap_3()
         .child(
             div()
@@ -69,7 +73,7 @@ pub fn render_tracks(
                 .text_color(palette.text_secondary)
                 .child(
                     div()
-                        .w(px(COL_NUM))
+                        .w(px(col_num))
                         .flex_shrink_0()
                         .overflow_hidden()
                         .text_right()
@@ -78,28 +82,32 @@ pub fn render_tracks(
                 .child(div().flex_1().min_w_0().overflow_hidden().child("Title"))
                 .child(
                     div()
-                        .w(px(COL_ARTIST))
+                        .w(px(col_artist))
                         .flex_shrink_0()
                         .overflow_hidden()
                         .child("Artist"),
                 )
+                .when(show_album, |el| {
+                    el.child(
+                        div()
+                            .w(px(col_album))
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .child("Album"),
+                    )
+                })
+                .when(show_format, |el| {
+                    el.child(
+                        div()
+                            .w(px(col_format))
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .child("Format"),
+                    )
+                })
                 .child(
                     div()
-                        .w(px(COL_ALBUM))
-                        .flex_shrink_0()
-                        .overflow_hidden()
-                        .child("Album"),
-                )
-                .child(
-                    div()
-                        .w(px(COL_FORMAT))
-                        .flex_shrink_0()
-                        .overflow_hidden()
-                        .child("Format"),
-                )
-                .child(
-                    div()
-                        .w(px(COL_TIME))
+                        .w(px(col_time))
                         .flex_shrink_0()
                         .overflow_hidden()
                         .text_right()
@@ -130,7 +138,7 @@ pub fn render_tracks(
                             .on_click(move |_, w, cx| cb(queue_paths[idx..].to_vec(), 0, w, cx))
                             .child(
                                 div()
-                                    .w(px(COL_NUM))
+                                    .w(px(col_num))
                                     .flex_shrink_0()
                                     .overflow_hidden()
                                     .text_right()
@@ -153,7 +161,7 @@ pub fn render_tracks(
                             )
                             .child(
                                 div()
-                                    .w(px(COL_ARTIST))
+                                    .w(px(col_artist))
                                     .flex_shrink_0()
                                     .overflow_hidden()
                                     .truncate()
@@ -161,29 +169,33 @@ pub fn render_tracks(
                                     .text_color(palette.text_secondary)
                                     .child(t.artist_name.clone()),
                             )
+                            .when(show_album, |el| {
+                                el.child(
+                                    div()
+                                        .w(px(col_album))
+                                        .flex_shrink_0()
+                                        .overflow_hidden()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(palette.text_secondary)
+                                        .child(t.album_title.clone()),
+                                )
+                            })
+                            .when(show_format, |el| {
+                                el.child(
+                                    div()
+                                        .w(px(col_format))
+                                        .flex_shrink_0()
+                                        .overflow_hidden()
+                                        .text_xs()
+                                        .text_color(palette.text_secondary)
+                                        .truncate()
+                                        .child(t.format_badge.clone()),
+                                )
+                            })
                             .child(
                                 div()
-                                    .w(px(COL_ALBUM))
-                                    .flex_shrink_0()
-                                    .overflow_hidden()
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(palette.text_secondary)
-                                    .child(t.album_title.clone()),
-                            )
-                            .child(
-                                div()
-                                    .w(px(COL_FORMAT))
-                                    .flex_shrink_0()
-                                    .overflow_hidden()
-                                    .text_xs()
-                                    .text_color(palette.text_secondary)
-                                    .truncate()
-                                    .child(t.format_badge.clone()),
-                            )
-                            .child(
-                                div()
-                                    .w(px(COL_TIME))
+                                    .w(px(col_time))
                                     .flex_shrink_0()
                                     .overflow_hidden()
                                     .text_right()

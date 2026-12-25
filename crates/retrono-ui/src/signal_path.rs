@@ -4,13 +4,22 @@ use retrono_core::SignalPath;
 
 pub fn render_signal_path_popover(
     path: &SignalPath,
+    max_width: f32,
+    max_height: f32,
     palette: Palette,
     on_close: impl Fn(&mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let overall = path.overall_quality();
     let badge_color = palette.signal_color(overall);
 
-    let mut body = div().flex().flex_col().gap_2();
+    let mut body = div()
+        .id("sp-body")
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .gap_2();
     if path.stages.is_empty() {
         body = body.child(
             div()
@@ -67,7 +76,8 @@ pub fn render_signal_path_popover(
     }
 
     div()
-        .w(px(360.0))
+        .w(px(max_width))
+        .max_h(px(max_height))
         .overflow_hidden()
         .occlude()
         .on_any_mouse_down(|_, _, cx| cx.stop_propagation())

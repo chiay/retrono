@@ -1,27 +1,29 @@
-use super::{album_card, artwork_box, fmt_duration};
-use crate::theme::Palette;
+use super::{artwork_box, fmt_duration, render_album_grid_rows};
+use crate::{layout::LayoutMetrics, theme::Palette};
 use gpui_kit::{prelude::FluentBuilder, *};
 use retrono_core::ArtistDetail;
 use std::path::PathBuf;
 
 pub fn render_artist_detail(
     detail: &ArtistDetail,
+    layout: LayoutMetrics,
     palette: Palette,
     on_open_album: impl Fn(i64, &mut Window, &mut App) + Clone + 'static,
     on_open_work: impl Fn(i64, &mut Window, &mut App) + Clone + 'static,
     on_play: impl Fn(Vec<PathBuf>, usize, &mut Window, &mut App) + Clone + 'static,
 ) -> impl IntoElement {
     let artist = &detail.summary;
-    let mut albums_grid = div().flex().flex_wrap().gap_3();
-    for (idx, album) in detail.albums.iter().enumerate() {
-        albums_grid = albums_grid.child(album_card(
-            ("art-album", idx).into(),
-            album,
-            172.0,
-            palette,
-            on_open_album.clone(),
-        ));
-    }
+    let pad = layout.hero_pad();
+    let avatar_size = if layout.is_compact() { 92.0 } else { 120.0 };
+    let show_album_col = layout.content_w >= 680.0;
+    let album_col_w = if layout.content_w >= 960.0 { 200.0 } else { 140.0 };
+    let albums_grid = render_album_grid_rows(
+        "art-album",
+        &detail.albums,
+        layout.album_grid_in(pad),
+        palette,
+        on_open_album.clone(),
+    );
 
     let paths: Vec<PathBuf> = detail.tracks.iter().map(|t| t.path.clone()).collect();
     let mut tracks = div().flex().flex_col().gap_0p5();
@@ -51,16 +53,18 @@ pub fn render_artist_detail(
                         .text_color(palette.text_primary)
                         .child(t.title.clone()),
                 )
-                .child(
-                    div()
-                        .w(px(200.0))
-                        .flex_shrink_0()
-                        .overflow_hidden()
-                        .truncate()
-                        .text_xs()
-                        .text_color(palette.text_secondary)
-                        .child(t.album_title.clone()),
-                )
+                .when(show_album_col, |el| {
+                    el.child(
+                        div()
+                            .w(px(album_col_w))
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .truncate()
+                            .text_xs()
+                            .text_color(palette.text_secondary)
+                            .child(t.album_title.clone()),
+                    )
+                })
                 .child(
                     div()
                         .flex_shrink_0()
@@ -78,14 +82,14 @@ pub fn render_artist_detail(
         .flex_1()
         .min_h_0()
         .overflow_y_scroll()
-        .p_8()
+        .p(px(pad))
         .gap_6()
         .child(
             div()
                 .flex()
                 .items_center()
                 .gap_5()
-                .child(artwork_box(artist.artwork_path.as_deref(), 120.0, true, palette))
+                .child(artwork_box(artist.artwork_path.as_deref(), avatar_size, true, palette))
                 .child(
                     div()
                         .flex()

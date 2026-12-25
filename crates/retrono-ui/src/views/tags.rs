@@ -1,5 +1,5 @@
-use super::{album_card, fmt_duration};
-use crate::{icons::icon, theme::Palette};
+use super::{fmt_duration, render_album_grid_rows};
+use crate::{icons::icon, layout::LayoutMetrics, theme::Palette};
 use gpui_kit::{
     assets::IconName,
     component::input::{Input, InputState},
@@ -16,6 +16,7 @@ pub fn render_tags(
     tagged_albums: &[AlbumSummary],
     tagged_tracks: &[TrackRow],
     new_tag_input: &Entity<InputState>,
+    layout: LayoutMetrics,
     palette: Palette,
     on_create: impl Fn(&mut Window, &mut App) + 'static,
     on_select: impl Fn(i64, &mut Window, &mut App) + Clone + 'static,
@@ -73,16 +74,14 @@ pub fn render_tags(
         );
     }
 
-    let mut albums_grid = div().flex().flex_wrap().gap_3();
-    for (i, a) in tagged_albums.iter().enumerate() {
-        albums_grid = albums_grid.child(album_card(
-            ("tg-alb", i).into(),
-            a,
-            160.0,
-            palette,
-            on_open_album.clone(),
-        ));
-    }
+    let pad = layout.page_pad();
+    let albums_grid = render_album_grid_rows(
+        "tg-alb",
+        tagged_albums,
+        layout.album_grid(),
+        palette,
+        on_open_album,
+    );
 
     let paths: Vec<PathBuf> = tagged_tracks.iter().map(|t| t.path.clone()).collect();
     let mut track_list = div().flex().flex_col().gap_0p5();
@@ -118,13 +117,15 @@ pub fn render_tags(
         .flex_1()
         .min_h_0()
         .overflow_y_scroll()
-        .p_6()
+        .p(px(pad))
         .gap_5()
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
+                .gap_3()
                 .child(
                     div()
                         .text_2xl()

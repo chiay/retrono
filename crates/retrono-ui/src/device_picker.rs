@@ -20,6 +20,7 @@ pub fn render_device_picker(
     zones: &ZonesSnapshot,
     config: &OutputConfig,
     filter: DeviceBackendFilter,
+    max_width: f32,
     max_height: f32,
     palette: Palette,
     on_filter: impl Fn(DeviceBackendFilter, &mut Window, &mut App) + Clone + 'static,
@@ -96,7 +97,7 @@ pub fn render_device_picker(
     let card_h = (chrome_h + list_content_h).min(max_height).max(260.0);
 
     let filter_bar = if multi_backend {
-        let mut row = div().flex().flex_shrink_0().items_center().gap_1p5();
+        let mut row = div().flex().flex_wrap().flex_shrink_0().items_center().gap_1p5();
         let mut tabs = vec![
             ("dp-f-all", format!("All ({})", devices.len()), DeviceBackendFilter::All),
             ("dp-f-wasapi", format!("WASAPI ({wasapi_count})"), DeviceBackendFilter::Wasapi),
@@ -589,7 +590,7 @@ pub fn render_device_picker(
         );
 
     div()
-        .w(px(380.0))
+        .w(px(max_width))
         .h(px(card_h))
         .overflow_hidden()
         .occlude()
