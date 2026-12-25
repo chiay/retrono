@@ -197,6 +197,8 @@ cargo test --workspace
 cargo build --workspace
 ```
 
+For multi-device setups (such as playing local music from your laptop to a Raspberry Pi DAC & speakers), headless servers, multi-room grouping, and firewall ports, see [docs/REMOTE_PLAYBACK.md](docs/REMOTE_PLAYBACK.md).
+
 ---
 
 ## Documentation
@@ -206,6 +208,7 @@ cargo build --workspace
 | [docs/SPEC.md](docs/SPEC.md) | Product & UX specification, visual design tokens, and interaction flows. |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Deep technical architecture, subsystem trade-offs, and threading model. |
 | [docs/ROADMAP.md](docs/ROADMAP.md) | Phased milestone deliverables and objective verification gates. |
+| [docs/REMOTE_PLAYBACK.md](docs/REMOTE_PLAYBACK.md) | Multi-device setup, remote playback (e.g. laptop to Raspberry Pi DAC), headless Core, multi-room sync, and firewall ports. |
 | [docs/TOOLS.md](docs/TOOLS.md) | Optional build features and third-party audio tools reference. |
 | [docs/DEV_TOOLS.md](docs/DEV_TOOLS.md) | Platform toolchains and packaging dependencies (install & uninstall guide). |
 
