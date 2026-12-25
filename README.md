@@ -108,7 +108,7 @@ Every sample travelling from disk to DAC is tracked in real time. Open the **Sig
   </tr>
 </table>
 
-> **Status:** **v0.1.1-alpha** — All milestones (**M0–M7**) are complete, including upgrade-safe Windows Installer (`.msi`/`.exe`), single-folder Windows Portable (`.zip`), macOS Universal `.dmg`, Linux `x86_64` (`.deb`/`.AppImage`/Flatpak) and ARM64 (`aarch64` / Raspberry Pi) headless packages (`.deb` and `.tar.gz` for `retrono-bridge` & `retrono-server`), and automated cross-platform CI & Release workflows.
+> **Status:** **v0.1.2-alpha** — All milestones (**M0–M7**) are complete, including upgrade-safe Windows Installer (`.msi`/`.exe`), single-folder Windows Portable (`.zip`), macOS Universal `.dmg`, Linux `x86_64` (`.deb`/`.AppImage`/Flatpak) and ARM64 (`aarch64` / Raspberry Pi) headless packages (`.deb` and `.tar.gz` for `retrono-bridge` & `retrono-server`), and automated cross-platform CI & Release workflows.
 
 ---
 
@@ -188,7 +188,7 @@ cargo run -p retrono-server-app -- --name "Studio Core"
 cargo run -p retrono -- --portable
 
 # Build Windows portable ZIP package locally
-./packaging/windows/build-portable.ps1 -Version 0.1.1-alpha
+./packaging/windows/build-portable.ps1 -Version 0.1.2-alpha
 
 # Run the full workspace test suite
 cargo test --workspace
