@@ -1,8 +1,9 @@
 use crate::{icons::icon, theme::Palette};
 use gpui_kit::{assets::IconName, prelude::FluentBuilder, *};
 use retrono_core::{
-    MetadataSettings, NetworkSettings, PlayAction, ServerStatus, StorageRoot, UserStateSnapshot,
-    VolumeLevelingConfig, VolumeLevelingMode,
+    BackupInfo, LibraryCleanupReport, MetadataSettings, NetworkSettings, PlayAction, ServerStatus,
+    ShortcutAction, ShortcutBinding, StorageRoot, UserStateSnapshot, VolumeLevelingConfig,
+    VolumeLevelingMode,
 };
 
 const CROSSFADE_PRESETS: &[f32] = &[0.0, 2.0, 5.0, 8.0];
@@ -34,6 +35,10 @@ pub fn render_settings(
     network_settings: &NetworkSettings,
     server_status: &ServerStatus,
     discovered_endpoints: usize,
+    last_backup: Option<&BackupInfo>,
+    cleanup_report: Option<&LibraryCleanupReport>,
+    shortcuts: &[ShortcutBinding],
+    rebinding_action: Option<ShortcutAction>,
     user_state: &UserStateSnapshot,
     palette: Palette,
     on_add_folder: impl Fn(&mut Window, &mut App) + 'static,
@@ -46,6 +51,12 @@ pub fn render_settings(
     on_set_metadata: impl Fn(MetadataSettings, &mut Window, &mut App) + Clone + 'static,
     on_set_network: impl Fn(NetworkSettings, &mut Window, &mut App) + Clone + 'static,
     on_refresh_network: impl Fn(&mut Window, &mut App) + 'static,
+    on_backup: impl Fn(&mut Window, &mut App) + 'static,
+    on_restore_latest: impl Fn(&mut Window, &mut App) + 'static,
+    on_preview_cleanup: impl Fn(&mut Window, &mut App) + 'static,
+    on_execute_cleanup: impl Fn(&mut Window, &mut App) + 'static,
+    on_start_rebind: impl Fn(ShortcutAction, &mut Window, &mut App) + Clone + 'static,
+    on_reset_shortcuts: impl Fn(&mut Window, &mut App) + 'static,
     on_switch_profile: impl Fn(i64, &mut Window, &mut App) + Clone + 'static,
     on_create_profile: impl Fn(&mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
@@ -432,7 +443,212 @@ pub fn render_settings(
                     )
                 }),
         ))
+        .child(section_card(
+            "Database Backup, Restore & Cleanup",
+            palette,
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .text_xs()
+                        .text_color(palette.text_secondary)
+                        .child(
+                            div()
+                                .px_2()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(palette.bg_sidebar)
+                                .border_1()
+                                .border_color(palette.border_subtle)
+                                .text_color(palette.accent_primary)
+                                .child(if server_status.is_portable {
+                                    "Mode: Portable (Single Folder)"
+                                } else {
+                                    "Mode: Installed"
+                                }),
+                        )
+                        .when(!server_status.data_dir.is_empty(), |el| {
+                            el.child(format!("Data Dir: {}", server_status.data_dir))
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(chip_btn("db-bkp".into(), "Create Backup (VACUUM INTO)", true, palette, on_backup))
+                        .when(last_backup.is_some(), |el| {
+                            el.child(chip_btn("db-rst".into(), "Restore Latest Backup", false, palette, on_restore_latest))
+                        })
+                        .child(chip_btn("db-cln-prev".into(), "Scan Missing & Orphans", false, palette, on_preview_cleanup))
+                        .child(chip_btn("db-cln-run".into(), "Run Library Cleanup", false, palette, on_execute_cleanup)),
+                )
+                .when_some(last_backup, |el, info| {
+                    el.child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.text_secondary)
+                            .child(format!(
+                                "Last backup: {} ({:.1} KB)",
+                                info.path.display(),
+                                info.size_bytes as f64 / 1024.0
+                            )),
+                    )
+                })
+                .when_some(cleanup_report, |el, rep| {
+                    el.child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.text_secondary)
+                            .child(format!(
+                                "Cleanup {}: {} missing files, {} orphan albums, {} stale artwork ({:.1} KB)",
+                                if rep.executed { "completed" } else { "preview" },
+                                rep.missing_files,
+                                rep.orphaned_albums,
+                                rep.stale_artwork_files,
+                                rep.reclaimed_bytes as f64 / 1024.0
+                            )),
+                    )
+                }),
+        ))
+        .child(section_card(
+            "Keyboard Shortcuts",
+            palette,
+            {
+                let mut col = div().flex().flex_col().gap_1p5();
+                for (si, sb) in shortcuts.iter().enumerate() {
+                    let act = sb.action;
+                    let rebinding = rebinding_action == Some(act);
+                    let cb = on_start_rebind.clone();
+                    col = col.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .py_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(palette.text_primary)
+                                    .child(act.label()),
+                            )
+                            .child(chip_btn(
+                                ("kb-btn", si).into(),
+                                if rebinding {
+                                    "Press keys...".to_string()
+                                } else {
+                                    sb.binding.display_label()
+                                },
+                                rebinding,
+                                palette,
+                                move |w, cx| cb(act, w, cx),
+                            )),
+                    );
+                }
+                col.child(
+                    div()
+                        .pt_2()
+                        .flex()
+                        .justify_end()
+                        .child(chip_btn("kb-reset".into(), "Reset Defaults", false, palette, on_reset_shortcuts)),
+                )
+            },
+        ))
         .child(section_card("Local Profiles", palette, prof_row))
+        .child(section_card(
+            "About Retrono",
+            palette,
+            div()
+                .flex()
+                .flex_col()
+                .gap_2p5()
+                .text_xs()
+                .text_color(palette.text_secondary)
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette.text_primary)
+                                .child(format!("Retrono v{}", env!("CARGO_PKG_VERSION"))),
+                        )
+                        .child("License: Apache-2.0")
+                        .child("https://github.com/chiay/retrono")
+                        .child(if server_status.is_portable {
+                            "Distribution: Portable (Single Folder)"
+                        } else {
+                            "Distribution: Installed"
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette.text_primary)
+                                .child("Trademark Notice"),
+                        )
+                        .child(
+                            "\"Retrono\" and the Retrono logo are identifiers of the open-source Retrono project. \
+                             All third-party product, platform, and protocol names (including Windows, WASAPI, ASIO, \
+                             macOS, CoreAudio, Linux, ALSA, PipeWire, FLAC, DSD, Squeezelite, AirPlay, Chromecast, \
+                             UPnP/DLNA, MusicBrainz, Wikipedia, OPRA, and AcoustID) are trademarks of their respective \
+                             owners and are referenced solely to describe technical interoperability, with no affiliation \
+                             or endorsement implied.",
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette.text_primary)
+                                .child("Disclaimers & Audio Safety"),
+                        )
+                        .child(
+                            "Provided \"AS IS\", without warranty of any kind, under the Apache License 2.0. \
+                             Audio Hardware & Hearing Safety: Exclusive Mode (WASAPI Exclusive, ASIO, CoreAudio Hog Mode, \
+                             ALSA hw:) and Native DSD/DoP streams may bypass OS volume mixers and output at full scale \
+                             (100%). Always verify your DAC or amplifier volume level before starting playback.",
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette.text_primary)
+                                .child("Privacy & Open-Source Principles"),
+                        )
+                        .child(
+                            "Retrono is free, local-first, and requires zero sign-in, zero subscription, and zero telemetry. \
+                             All optional metadata enrichers are user-toggleable and cached locally. Built exclusively with \
+                             permissive open-source libraries (Apache-2.0, MIT, BSD, ISC).",
+                        ),
+                ),
+        ))
 }
 
 fn section_card(title: &'static str, palette: Palette, body: impl IntoElement) -> impl IntoElement {
@@ -480,7 +696,10 @@ fn chip_btn(
         .cursor_pointer()
         .text_xs()
         .when(active, |el| {
-            el.bg(palette.accent_primary).text_color(rgb(0xFFFFFF))
+            el.bg(palette.accent_primary)
+                .border_1()
+                .border_color(palette.focus_ring)
+                .text_color(rgb(0xFFFFFF))
         })
         .when(!active, |el| {
             el.bg(palette.bg_sidebar)

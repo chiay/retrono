@@ -108,7 +108,7 @@ Every sample travelling from disk to DAC is tracked in real time. Open the **Sig
   </tr>
 </table>
 
-> **Coming Next (M7):** Atomic database backup/restore (`VACUUM INTO`), library cleanup, in-app tag editor & album identifier, remappable keyboard shortcuts, and cross-platform packaging (upgrade-safe Windows `.msi`/`.exe` installer + single-folder Portable `.zip`, macOS Universal `.dmg`, Linux `.AppImage`/`.deb`/Flatpak).
+> **Status:** **v0.1.0-alpha** — All milestones (**M0–M7**) are complete, including upgrade-safe Windows Installer (`.msi`/`.exe`), single-folder Windows Portable (`.zip`), macOS Universal `.dmg`, Linux `.deb`/`.AppImage`/Flatpak manifests, and automated cross-platform CI & Release workflows.
 
 ---
 
@@ -148,7 +148,7 @@ Retrono is structured as a modular Cargo workspace with strict trait boundaries 
 | **M4: Retrono DSP Suite, OPRA & Windows ASIO** | 64-bit `f64` DSP (8 stages), GPU EQ canvas, OPRA sync, `realfft` convolution, `rubato` SRC, pure-Rust COM ASIO (PCM + Native DSD/DoP). | Done | [#4](https://github.com/chiay/retrono/issues/4) |
 | **M5: Graph Metadata, Classical & Focus** | Offline-first open enrichers, Credits, Composers/Compositions/Performances, sub-15 ms Focus, Bookmarks, Tags, Smart Playlists, Local Radio. | Done | [#5](https://github.com/chiay/retrono/issues/5) |
 | **M6: Multi-Room & Network Protocols** | ORAT, SlimProto server, headless `retrono-server` / `retrono-bridge` (`8.22 MB` RSS), `--remote` UI, Zone Grouping (`14 µs` skew) & Transfer, WebSocket JSON-RPC API, feature-gated AirPlay/Chromecast/UPnP. | Done | [#6](https://github.com/chiay/retrono/issues/6) |
-| **M7: Polish, Packaging & Release** | Atomic DB backup/restore, tag editor, keybindings, Windows `.msi`/`.exe` (upgrade-safe) + single-folder Portable `.zip`, macOS Universal `.dmg`, Linux `.AppImage`/`.deb`/Flatpak, accessibility & QA audit. | Planned | [#7](https://github.com/chiay/retrono/issues/7) |
+| **M7: Polish, Packaging & Release** | `v0.1.0-alpha`, atomic DB backup/restore (`VACUUM INTO`), Library Cleanup, `lofty` tag editor & MusicBrainz album identifier, remappable keyboard shortcuts, **About Retrono** (trademark notice & disclaimers), upgrade-safe Windows `.msi`/`.exe` + single-folder Portable `.zip`, macOS Universal `.dmg`, Linux `.deb`/`.AppImage`/Flatpak, release workflow. | Done | [#7](https://github.com/chiay/retrono/issues/7) |
 
 ---
 
@@ -184,8 +184,11 @@ cargo run -p retrono -- --remote 192.168.1.50:9400
 # Run the headless Core daemon (ORAT :9400, SlimProto :3483, WS JSON-RPC :9402)
 cargo run -p retrono-server-app -- --name "Studio Core"
 
-# Run the lightweight ORAT audio endpoint daemon (< 15 MB RSS)
-cargo run --release -p retrono-bridge -- --name "Living Room" --port 9410 --audio-port 9411
+# Run portable single-folder mode (keeps DB, artwork, backups, and temp files strictly in ./data)
+cargo run -p retrono -- --portable
+
+# Build Windows portable ZIP package locally
+./packaging/windows/build-portable.ps1 -Version 0.1.0-alpha
 
 # Run the full workspace test suite
 cargo test --workspace

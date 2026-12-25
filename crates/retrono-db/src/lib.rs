@@ -5,11 +5,11 @@ pub mod schema;
 pub mod writer;
 
 use retrono_core::{
-    AlbumDetail, AlbumSummary, ArtistDetail, Bookmark, ComposerSummary, CoreError, CoreResult,
-    DailyMix, FocusFacetsSummary, FocusQuery, FocusResult, FolderEntry, LibrarySnapshot,
-    LibraryStore, PlayActionPrefs, Profile, QueueEntry, RadioStation, Route, ScannedFile,
-    SearchResults, SmartPlaylistSummary, StorageRoot, TagSummary, TrackAnalysis, TrackLyrics,
-    TrackRow, UserStateSnapshot, WorkDetail, WorkSummary,
+    AlbumDetail, AlbumSummary, ArtistDetail, BackupInfo, Bookmark, ComposerSummary, CoreError,
+    CoreResult, DailyMix, FocusFacetsSummary, FocusQuery, FocusResult, FolderEntry,
+    LibraryCleanupReport, LibrarySnapshot, LibraryStore, PlayActionPrefs, Profile, QueueEntry,
+    RadioStation, Route, ScannedFile, SearchResults, SmartPlaylistSummary, StorageRoot, TagSummary,
+    TrackAnalysis, TrackLyrics, TrackRow, TrackTagEdit, UserStateSnapshot, WorkDetail, WorkSummary,
 };
 use rusqlite::Connection;
 use schema::{configure_connection, db_err, migrate, register_sqlite_vec};
@@ -631,6 +631,76 @@ impl SqliteStore {
         rx.recv().map_err(|e| CoreError::Backend(e.to_string()))?
     }
 
+    pub fn backup_to(&self, dest: PathBuf) -> CoreResult<BackupInfo> {
+        let (tx, rx) = flume::bounded(1);
+        self.writer_tx
+            .send(WriteOp::BackupTo { dest, ack: tx })
+            .map_err(|e| CoreError::Backend(e.to_string()))?;
+        rx.recv().map_err(|e| CoreError::Backend(e.to_string()))?
+    }
+
+    pub fn restore_from(&self, src: PathBuf) -> CoreResult<()> {
+        let (tx, rx) = flume::bounded(1);
+        self.writer_tx
+            .send(WriteOp::RestoreFrom { src, ack: tx })
+            .map_err(|e| CoreError::Backend(e.to_string()))?;
+        rx.recv().map_err(|e| CoreError::Backend(e.to_string()))?
+    }
+
+    pub fn preview_cleanup(&self, artwork_dir: PathBuf) -> CoreResult<LibraryCleanupReport> {
+        let (tx, rx) = flume::bounded(1);
+        self.writer_tx
+            .send(WriteOp::CleanupLibrary {
+                artwork_dir,
+                execute: false,
+                ack: tx,
+            })
+            .map_err(|e| CoreError::Backend(e.to_string()))?;
+        rx.recv().map_err(|e| CoreError::Backend(e.to_string()))?
+    }
+
+    pub fn execute_cleanup(&self, artwork_dir: PathBuf) -> CoreResult<LibraryCleanupReport> {
+        let (tx, rx) = flume::bounded(1);
+        self.writer_tx
+            .send(WriteOp::CleanupLibrary {
+                artwork_dir,
+                execute: true,
+                ack: tx,
+            })
+            .map_err(|e| CoreError::Backend(e.to_string()))?;
+        rx.recv().map_err(|e| CoreError::Backend(e.to_string()))?
+    }
+
+    pub fn apply_track_tag_edit(&self, edit: TrackTagEdit) -> CoreResult<()> {
+        let (tx, rx) = flume::bounded(1);
+        self.writer_tx
+            .send(WriteOp::ApplyTrackTagEdit { edit, ack: tx })
+            .map_err(|e| CoreError::Backend(e.to_string()))?;
+        rx.recv().map_err(|e| CoreError::Backend(e.to_string()))?
+    }
+
+    pub fn apply_album_identification(
+        &self,
+        album_id: i64,
+        title: String,
+        artist: String,
+        year: Option<i32>,
+        label: Option<String>,
+    ) -> CoreResult<()> {
+        let (tx, rx) = flume::bounded(1);
+        self.writer_tx
+            .send(WriteOp::ApplyAlbumIdentification {
+                album_id,
+                title,
+                artist,
+                year,
+                label,
+                ack: tx,
+            })
+            .map_err(|e| CoreError::Backend(e.to_string()))?;
+        rx.recv().map_err(|e| CoreError::Backend(e.to_string()))?
+    }
+
     pub fn load_track_lyrics(&self, track_id: i64) -> CoreResult<Option<TrackLyrics>> {
         self.with_reader(|c| graph::load_track_lyrics_struct(c, track_id))
     }
@@ -948,5 +1018,142 @@ mod tests {
             .hybrid_local_radio(first_track_id, &HashSet::new(), 5)
             .unwrap();
         assert!(!lr.is_empty());
+    }
+
+    #[test]
+    fn backup_wipe_restore_roundtrip_is_lossless() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("retrono_m7_bkp_{nanos}"));
+        let db_path = dir.join("library.db");
+        let bkp_path = dir.join("backups").join("snapshot.db");
+
+        let store = SqliteStore::open(&db_path).unwrap();
+        let root = store.add_root(dir.join("music")).unwrap();
+        store
+            .upsert_batch(vec![sample_file(
+                root.id,
+                "/music/a",
+                "01.flac",
+                "Kind of Blue",
+                "Miles Davis",
+                1,
+                1,
+                "FLAC 24/192",
+            )])
+            .unwrap();
+        store.set_pref("test_key".into(), "gold-value".into()).unwrap();
+        store.create_tag("Reference".into()).unwrap();
+        store
+            .save_bookmark("All".into(), Route::Albums, FocusQuery::default())
+            .unwrap();
+
+        let info = store.backup_to(bkp_path.clone()).unwrap();
+        assert!(info.size_bytes > 0 && bkp_path.is_file());
+
+        // Wipe library tables + prefs.
+        store.remove_root(root.id).unwrap();
+        store.set_pref("test_key".into(), "wiped".into()).unwrap();
+        assert_eq!(store.snapshot().unwrap().tracks.len(), 0);
+
+        // Restore atomically and assert 100% lossless recovery.
+        store.restore_from(bkp_path).unwrap();
+        let snap = store.snapshot().unwrap();
+        assert_eq!(snap.tracks.len(), 1);
+        assert_eq!(snap.albums[0].title, "Kind of Blue");
+        assert_eq!(store.get_pref("test_key").unwrap().as_deref(), Some("gold-value"));
+        assert_eq!(store.list_tags().unwrap().len(), 1);
+        assert_eq!(store.list_bookmarks().unwrap().len(), 1);
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn library_cleanup_detects_and_purges_missing_files_and_stale_artwork() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("retrono_m7_clean_{nanos}"));
+        let art_dir = dir.join("artwork");
+        std::fs::create_dir_all(&art_dir).unwrap();
+        let live_file = dir.join("live.flac");
+        std::fs::write(&live_file, b"ok").unwrap();
+        let stale_art = art_dir.join("stale_256.jpg");
+        std::fs::write(&stale_art, vec![7u8; 512]).unwrap();
+
+        let store = SqliteStore::open(dir.join("lib.db")).unwrap();
+        let root = store.add_root(dir.clone()).unwrap();
+        let mut f_live = sample_file(root.id, "/x", "live.flac", "A1", "Art1", 1, 1, "FLAC 16/44.1");
+        f_live.path = live_file;
+        let mut f_gone = sample_file(root.id, "/y", "gone.flac", "A2", "Art2", 1, 1, "FLAC 16/44.1");
+        f_gone.path = dir.join("does_not_exist.flac");
+        store.upsert_batch(vec![f_live, f_gone]).unwrap();
+
+        let preview = store.preview_cleanup(art_dir.clone()).unwrap();
+        assert!(!preview.executed);
+        assert_eq!(preview.missing_files, 1);
+        assert_eq!(preview.stale_artwork_files, 1);
+        assert!(preview.reclaimed_bytes >= 512);
+
+        let done = store.execute_cleanup(art_dir).unwrap();
+        assert!(done.executed);
+        assert_eq!(store.snapshot().unwrap().tracks.len(), 1);
+        assert!(!stale_art.exists());
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tag_edit_and_album_identification_update_db_and_fts() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let root = store.add_root(PathBuf::from("/m")).unwrap();
+        store
+            .upsert_batch(vec![sample_file(
+                root.id,
+                "/m/a",
+                "01.flac",
+                "Old Album",
+                "Old Artist",
+                1,
+                1,
+                "FLAC 24/96",
+            )])
+            .unwrap();
+        let snap = store.snapshot().unwrap();
+        let track_id = snap.tracks[0].id;
+        let album_id = snap.albums[0].id;
+
+        store
+            .apply_track_tag_edit(TrackTagEdit {
+                track_id,
+                path: snap.tracks[0].path.clone(),
+                title: "Blue in Green".into(),
+                artist: "Miles Davis".into(),
+                album_artist: "Miles Davis".into(),
+                album: "Kind of Blue".into(),
+                genre: Some("Modal Jazz".into()),
+                year: Some(1959),
+                track_no: Some(3),
+                disc_no: Some(1),
+                composer: Some("Bill Evans".into()),
+                label: Some("Columbia".into()),
+                write_to_file: false,
+            })
+            .unwrap();
+        assert_eq!(store.search("Blue in Green", 5).unwrap().tracks.len(), 1);
+
+        store
+            .apply_album_identification(
+                album_id,
+                "Kind of Blue (Legacy Edition)".into(),
+                "Miles Davis".into(),
+                Some(1959),
+                Some("Columbia Legacy".into()),
+            )
+            .unwrap();
+        let detail = store.album_detail(album_id, None).unwrap();
+        assert_eq!(detail.summary.title, "Kind of Blue (Legacy Edition)");
+        assert_eq!(detail.label.as_deref(), Some("Columbia Legacy"));
     }
 }

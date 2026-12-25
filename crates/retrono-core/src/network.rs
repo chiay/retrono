@@ -124,6 +124,10 @@ pub struct ServerStatus {
     pub slimproto_listening: Option<String>,
     pub ws_rpc_listening: Option<String>,
     pub connected_clients: usize,
+    #[serde(default)]
+    pub data_dir: String,
+    #[serde(default)]
+    pub is_portable: bool,
 }
 
 impl Default for ServerStatus {
@@ -134,6 +138,8 @@ impl Default for ServerStatus {
             slimproto_listening: None,
             ws_rpc_listening: None,
             connected_clients: 0,
+            data_dir: String::new(),
+            is_portable: false,
         }
     }
 }

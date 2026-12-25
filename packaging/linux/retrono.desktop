@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=Retrono
+Comment=Open-source audiophile music player and entity-graph media library
+Exec=retrono
+Icon=retrono
+Terminal=false
+Type=Application
+Categories=AudioVideo;Audio;Player;
+StartupWMClass=retrono

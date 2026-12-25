@@ -8,7 +8,7 @@ use crate::{
     signal_path::render_signal_path_popover,
     theme::{Palette, apply_kit_theme, is_dark},
     views::{
-        album_detail::render_album_detail,
+        album_detail::{TagEditorInputs, render_album_detail},
         albums::render_albums,
         artist_detail::render_artist_detail,
         artists::render_artists,
@@ -41,12 +41,13 @@ use gpui_kit::{
     *,
 };
 use retrono_core::{
-    AlbumDetail, AlbumSummary, ArtistDetail, ArtistSummary, CoreCommand, CoreEvent, DeviceInfo,
-    DspConfig, DspPreset, DspStageKind, FocusLogic, FocusQuery, FocusResult, FolderEntry,
-    GraphStateSnapshot, LibrarySnapshot, NetworkSettings, NowPlayingEnrichment, OpraProfile,
+    AlbumDetail, AlbumIdentificationCandidate, AlbumSummary, ArtistDetail, ArtistSummary,
+    BackupInfo, CoreCommand, CoreEvent, DeviceInfo, DspConfig, DspPreset, DspStageKind,
+    FocusLogic, FocusQuery, FocusResult, FolderEntry, GraphStateSnapshot, KeyBinding,
+    LibraryCleanupReport, LibrarySnapshot, NetworkSettings, NowPlayingEnrichment, OpraProfile,
     PlayActionPrefs, PlaybackState, QueueSnapshot, RadioStation, Route, SearchResults,
-    ServerStatus, ThemeMode, TrackRow, UserStateSnapshot, VolumeLevelingConfig, WorkDetail,
-    ZonesSnapshot,
+    ServerStatus, ShortcutAction, ShortcutBinding, ThemeMode, TrackRow, TrackTagEdit,
+    UserStateSnapshot, VolumeLevelingConfig, WorkDetail, ZonesSnapshot, default_shortcuts,
 };
 use retrono_server::CoreHandle;
 use std::path::PathBuf;
@@ -263,6 +264,17 @@ pub struct ShellView {
     sleep_idx: usize,
     popover: ActivePopover,
     last_error: Option<String>,
+    shortcuts: Vec<ShortcutBinding>,
+    rebinding_action: Option<ShortcutAction>,
+    last_backup: Option<BackupInfo>,
+    cleanup_report: Option<LibraryCleanupReport>,
+    album_id_candidates: Vec<AlbumIdentificationCandidate>,
+    editing_track_id: Option<i64>,
+    tag_title_input: Entity<InputState>,
+    tag_artist_input: Entity<InputState>,
+    tag_album_input: Entity<InputState>,
+    tag_year_input: Entity<InputState>,
+    tag_genre_input: Entity<InputState>,
     playbar_entity: Entity<PlaybarEntity>,
     status_entity: Entity<StatusBadgeEntity>,
     media_controls: OsMediaControls,
@@ -326,6 +338,11 @@ impl ShellView {
         let opra_search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search headphones..."));
         let new_tag_input = cx.new(|cx| InputState::new(window, cx).placeholder("New tag name..."));
         let radio_search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search radio..."));
+        let tag_title_input = cx.new(|cx| InputState::new(window, cx).placeholder("Title"));
+        let tag_artist_input = cx.new(|cx| InputState::new(window, cx).placeholder("Artist"));
+        let tag_album_input = cx.new(|cx| InputState::new(window, cx).placeholder("Album"));
+        let tag_year_input = cx.new(|cx| InputState::new(window, cx).placeholder("Year"));
+        let tag_genre_input = cx.new(|cx| InputState::new(window, cx).placeholder("Genre"));
         let cmd_opra = core.cmd_tx.clone();
         let opra_sub = cx.subscribe(&opra_search_input, move |_, state, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change | InputEvent::PressEnter { .. }) {
@@ -478,6 +495,26 @@ impl ShellView {
                                 });
                                 notify_shell = view.route == Route::Settings;
                             }
+                            CoreEvent::BackupCompleted(info) => {
+                                view.last_backup = Some(info);
+                                notify_shell = view.route == Route::Settings;
+                            }
+                            CoreEvent::RestoreCompleted(_) => {
+                                view.last_error = None;
+                                notify_shell = true;
+                            }
+                            CoreEvent::CleanupReportLoaded(rep) => {
+                                view.cleanup_report = Some(rep);
+                                notify_shell = view.route == Route::Settings;
+                            }
+                            CoreEvent::AlbumIdentified { candidates, .. } => {
+                                view.album_id_candidates = candidates;
+                                notify_shell = true;
+                            }
+                            CoreEvent::ShortcutsUpdated(bindings) => {
+                                view.shortcuts = bindings;
+                                notify_shell = view.route == Route::Settings;
+                            }
                             CoreEvent::Error(err) => view.last_error = Some(err),
                         }
                         if notify_shell {
@@ -549,6 +586,17 @@ impl ShellView {
             sleep_idx: 0,
             popover: ActivePopover::None,
             last_error: None,
+            shortcuts: default_shortcuts(),
+            rebinding_action: None,
+            last_backup: None,
+            cleanup_report: None,
+            album_id_candidates: Vec::new(),
+            editing_track_id: None,
+            tag_title_input,
+            tag_artist_input,
+            tag_album_input,
+            tag_year_input,
+            tag_genre_input,
             playbar_entity,
             status_entity,
             media_controls,
@@ -1074,10 +1122,23 @@ impl ShellView {
                 let v_wk = view.clone();
                 let v_tg = view.clone();
                 let v_ver = view.clone();
-                let v_prim = view;
+                let v_prim = view.clone();
+                let v_ident = view.clone();
+                let v_apply_id = view.clone();
+                let v_edit = view.clone();
+                let v_save = view;
                 render_album_detail(
                     detail,
                     &self.graph.tags,
+                    &self.album_id_candidates,
+                    TagEditorInputs {
+                        editing_track_id: self.editing_track_id,
+                        title: &self.tag_title_input,
+                        artist: &self.tag_artist_input,
+                        album: &self.tag_album_input,
+                        year: &self.tag_year_input,
+                        genre: &self.tag_genre_input,
+                    },
                     palette,
                     move |paths, idx, _, cx| {
                         let _ = v_play.update(cx, |this, _| {
@@ -1099,6 +1160,74 @@ impl ShellView {
                                 entity_type: "album".into(),
                                 entity_id: album_id,
                             });
+                        });
+                    },
+                    move |album_id, _, cx| {
+                        let _ = v_ident.update(cx, |this, _| {
+                            this.send_cmd(CoreCommand::IdentifyAlbum(album_id));
+                        });
+                    },
+                    move |album_id, cand, _, cx| {
+                        let _ = v_apply_id.update(cx, |this, cx| {
+                            this.send_cmd(CoreCommand::ApplyAlbumIdentification {
+                                album_id,
+                                title: cand.title,
+                                artist: cand.artist,
+                                year: cand.year,
+                                label: cand.label,
+                            });
+                            this.album_id_candidates.clear();
+                            cx.notify();
+                        });
+                    },
+                    move |seed, window, cx| {
+                        let _ = v_edit.update(cx, |this, cx| {
+                            if let Some((tid, edit)) = seed {
+                                this.editing_track_id = Some(tid);
+                                this.tag_title_input.update(cx, |s, cx| s.set_value(edit.title, window, cx));
+                                this.tag_artist_input.update(cx, |s, cx| s.set_value(edit.artist, window, cx));
+                                this.tag_album_input.update(cx, |s, cx| s.set_value(edit.album, window, cx));
+                                this.tag_year_input.update(cx, |s, cx| {
+                                    s.set_value(edit.year.map(|y| y.to_string()).unwrap_or_default(), window, cx)
+                                });
+                                this.tag_genre_input.update(cx, |s, cx| {
+                                    s.set_value(edit.genre.unwrap_or_default(), window, cx)
+                                });
+                            } else {
+                                this.editing_track_id = None;
+                            }
+                            cx.notify();
+                        });
+                    },
+                    move |track_id, path, album_artist, label, _, cx| {
+                        let _ = v_save.update(cx, |this, cx| {
+                            let title = this.tag_title_input.read(cx).value().to_string();
+                            let artist = this.tag_artist_input.read(cx).value().to_string();
+                            let album = this.tag_album_input.read(cx).value().to_string();
+                            let year = this.tag_year_input.read(cx).value().trim().parse::<i32>().ok();
+                            let genre_raw = this.tag_genre_input.read(cx).value().to_string();
+                            let genre = if genre_raw.trim().is_empty() {
+                                None
+                            } else {
+                                Some(genre_raw)
+                            };
+                            this.send_cmd(CoreCommand::SaveTrackTags(TrackTagEdit {
+                                track_id,
+                                path,
+                                title,
+                                artist,
+                                album_artist,
+                                album,
+                                genre,
+                                year,
+                                track_no: None,
+                                disc_no: None,
+                                composer: None,
+                                label: if label.trim().is_empty() { None } else { Some(label) },
+                                write_to_file: true,
+                            }));
+                            this.editing_track_id = None;
+                            cx.notify();
                         });
                     },
                     move |aid, _, cx| {
@@ -1197,6 +1326,12 @@ impl ShellView {
                 let v_meta = view.clone();
                 let v_net = view.clone();
                 let v_net_ref = view.clone();
+                let v_bkp = view.clone();
+                let v_rst = view.clone();
+                let v_cln_p = view.clone();
+                let v_cln_r = view.clone();
+                let v_rebind = view.clone();
+                let v_reset_kb = view.clone();
                 let v_sw = view.clone();
                 let v_cp = view;
                 let profile_count = self.user_state.profiles.len();
@@ -1214,6 +1349,10 @@ impl ShellView {
                     &self.network_settings,
                     &self.server_status,
                     self.zones.discovered_endpoints.len(),
+                    self.last_backup.as_ref(),
+                    self.cleanup_report.as_ref(),
+                    &self.shortcuts,
+                    self.rebinding_action,
                     &self.user_state,
                     palette,
                     move |_, cx| {
@@ -1260,6 +1399,41 @@ impl ShellView {
                     move |_, cx| {
                         let _ = v_net_ref.update(cx, |this, _| {
                             this.send_cmd(CoreCommand::RefreshNetworkEndpoints);
+                        });
+                    },
+                    move |_, cx| {
+                        let _ = v_bkp.update(cx, |this, _| {
+                            this.send_cmd(CoreCommand::BackupDatabase(None));
+                        });
+                    },
+                    move |_, cx| {
+                        let _ = v_rst.update(cx, |this, _| {
+                            if let Some(info) = this.last_backup.clone() {
+                                this.send_cmd(CoreCommand::RestoreDatabase(info.path));
+                            }
+                        });
+                    },
+                    move |_, cx| {
+                        let _ = v_cln_p.update(cx, |this, _| {
+                            this.send_cmd(CoreCommand::PreviewLibraryCleanup);
+                        });
+                    },
+                    move |_, cx| {
+                        let _ = v_cln_r.update(cx, |this, _| {
+                            this.send_cmd(CoreCommand::ExecuteLibraryCleanup);
+                        });
+                    },
+                    move |act, _, cx| {
+                        let _ = v_rebind.update(cx, |this, cx| {
+                            this.rebinding_action = Some(act);
+                            cx.notify();
+                        });
+                    },
+                    move |_, cx| {
+                        let _ = v_reset_kb.update(cx, |this, cx| {
+                            this.rebinding_action = None;
+                            this.send_cmd(CoreCommand::ResetShortcuts);
+                            cx.notify();
                         });
                     },
                     move |id, _, cx| {
@@ -1689,6 +1863,7 @@ impl Render for ShellView {
             .with_priority(1)
         });
 
+        let view_keys = cx.entity().downgrade();
         div()
             .relative()
             .flex()
@@ -1696,6 +1871,86 @@ impl Render for ShellView {
             .size_full()
             .bg(palette.bg_base)
             .text_color(palette.text_primary)
+            .on_key_down(move |ev: &KeyDownEvent, window, cx| {
+                let ks = &ev.keystroke;
+                let _ = view_keys.update(cx, |this, cx| {
+                    if let Some(act) = this.rebinding_action.take() {
+                        let next_binding = KeyBinding::new(
+                            &ks.key,
+                            ks.modifiers.control,
+                            ks.modifiers.alt,
+                            ks.modifiers.shift,
+                            ks.modifiers.platform,
+                        );
+                        if let Some(slot) = this.shortcuts.iter_mut().find(|s| s.action == act) {
+                            slot.binding = next_binding;
+                        }
+                        this.send_cmd(CoreCommand::SetShortcuts(this.shortcuts.clone()));
+                        cx.notify();
+                        return;
+                    }
+                    let has_mod =
+                        ks.modifiers.control || ks.modifiers.alt || ks.modifiers.platform;
+                    if !has_mod && window.focused(cx).is_some() {
+                        return;
+                    }
+                    let Some(matched) = this
+                        .shortcuts
+                        .iter()
+                        .find(|s| {
+                            s.binding.key.eq_ignore_ascii_case(&ks.key)
+                                && s.binding.ctrl == ks.modifiers.control
+                                && s.binding.alt == ks.modifiers.alt
+                                && s.binding.shift == ks.modifiers.shift
+                                && s.binding.meta == ks.modifiers.platform
+                        })
+                        .map(|s| s.action)
+                    else {
+                        return;
+                    };
+                    match matched {
+                        ShortcutAction::PlayPause => this.send_cmd(CoreCommand::TogglePlayPause),
+                        ShortcutAction::NextTrack => this.send_cmd(CoreCommand::NextTrack),
+                        ShortcutAction::PrevTrack => this.send_cmd(CoreCommand::PrevTrack),
+                        ShortcutAction::GlobalSearch => {
+                            let inp = this.search_input.clone();
+                            inp.update(cx, |s, cx| s.focus(window, cx));
+                        }
+                        ShortcutAction::FilterView => {
+                            this.focus_open = !this.focus_open;
+                            cx.notify();
+                        }
+                        ShortcutAction::ToggleQueue => this.toggle_popover(ActivePopover::Queue, cx),
+                        ShortcutAction::ToggleNowPlaying => {
+                            let target = if this.route == Route::NowPlaying {
+                                Route::Home
+                            } else {
+                                Route::NowPlaying
+                            };
+                            this.navigate(target, cx);
+                        }
+                        ShortcutAction::NavBack => this.go_back(cx),
+                        ShortcutAction::NavForward => this.go_forward(cx),
+                        ShortcutAction::VolumeUp => {
+                            let v = (this.playback.volume + 0.05).min(1.0);
+                            this.send_cmd(CoreCommand::SetVolume(v));
+                        }
+                        ShortcutAction::VolumeDown => {
+                            let v = (this.playback.volume - 0.05).max(0.0);
+                            this.send_cmd(CoreCommand::SetVolume(v));
+                        }
+                        ShortcutAction::ToggleMute => this.send_cmd(CoreCommand::ToggleMute),
+                        ShortcutAction::ToggleSidebar => {
+                            this.sidebar_collapsed = !this.sidebar_collapsed;
+                            cx.notify();
+                        }
+                        ShortcutAction::ToggleSignalPath => {
+                            this.toggle_popover(ActivePopover::SignalPath, cx);
+                        }
+                        ShortcutAction::OpenSettings => this.navigate(Route::Settings, cx),
+                    }
+                });
+            })
             .child(
                 TitleBar::new()
                     .bg(palette.bg_sidebar)

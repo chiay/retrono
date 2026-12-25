@@ -2,6 +2,7 @@ pub mod analysis;
 pub mod artwork;
 pub mod classical;
 pub mod scanner;
+pub mod tag_editor;
 pub mod watcher;
 
 use artwork::ArtworkCache;

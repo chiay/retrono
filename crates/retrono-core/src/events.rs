@@ -12,6 +12,9 @@ use crate::metadata::{
 };
 use crate::nav::Route;
 use crate::network::{NetworkSettings, ServerStatus, ZonesSnapshot};
+use crate::settings::{
+    AlbumIdentificationCandidate, BackupInfo, LibraryCleanupReport, ShortcutBinding, TrackTagEdit,
+};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -148,6 +151,21 @@ pub enum CoreCommand {
     },
     SetNetworkSettings(NetworkSettings),
     RefreshNetworkEndpoints,
+    BackupDatabase(Option<PathBuf>),
+    RestoreDatabase(PathBuf),
+    PreviewLibraryCleanup,
+    ExecuteLibraryCleanup,
+    SaveTrackTags(TrackTagEdit),
+    IdentifyAlbum(i64),
+    ApplyAlbumIdentification {
+        album_id: i64,
+        title: String,
+        artist: String,
+        year: Option<i32>,
+        label: Option<String>,
+    },
+    SetShortcuts(Vec<ShortcutBinding>),
+    ResetShortcuts,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -198,5 +216,13 @@ pub enum CoreEvent {
         settings: NetworkSettings,
         status: ServerStatus,
     },
+    BackupCompleted(BackupInfo),
+    RestoreCompleted(PathBuf),
+    CleanupReportLoaded(LibraryCleanupReport),
+    AlbumIdentified {
+        album_id: i64,
+        candidates: Vec<AlbumIdentificationCandidate>,
+    },
+    ShortcutsUpdated(Vec<ShortcutBinding>),
     Error(String),
 }

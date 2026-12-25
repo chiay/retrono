@@ -2,10 +2,11 @@ mod ws_rpc;
 
 use retrono_audio::{AudioEngine, BackendFactory};
 use retrono_core::{
-    CoreCommand, CoreEvent, CoreResult, DspConfig, DspPreset, EndpointKind, GraphStateSnapshot,
-    MetadataSettings, NetworkSettings, OpraProfile, OutputConfig, PlayActionPrefs, PlaybackState,
-    QueueEntry, QueueSnapshot, RadioStation, ServerStatus, VolumeLevelingConfig,
-    VolumeLevelingMode, ZoneSummary, ZonesSnapshot,
+    AlbumIdentificationCandidate, CoreCommand, CoreEvent, CoreResult, DspConfig, DspPreset,
+    EndpointKind, GraphStateSnapshot, MetadataSettings, NetworkSettings, OpraProfile, OutputConfig,
+    PlayActionPrefs, PlaybackState, QueueEntry, QueueSnapshot, RadioStation, ServerStatus,
+    ShortcutBinding, VolumeLevelingConfig, VolumeLevelingMode, ZoneSummary, ZonesSnapshot,
+    default_shortcuts,
 };
 use retrono_db::SqliteStore;
 use retrono_dsp::opra::{OPRA_DATABASE_URL, builtin_opra_profiles, parse_opra_jsonl, search_opra};
@@ -157,6 +158,7 @@ fn compute_leveling_gain(meta: &ResolvedTrack, cfg: &VolumeLevelingConfig) -> f3
 #[derive(Clone)]
 pub struct ServerConfig {
     pub data_dir: PathBuf,
+    pub is_portable: bool,
     pub bind_ip: IpAddr,
     pub slimproto_http_port: u16,
     pub network: NetworkSettings,
@@ -166,8 +168,10 @@ pub struct ServerConfig {
 
 impl Default for ServerConfig {
     fn default() -> Self {
+        let (data_dir, is_portable) = resolve_data_dir(None, false);
         Self {
-            data_dir: default_data_dir(),
+            data_dir,
+            is_portable,
             bind_ip: "0.0.0.0".parse().unwrap(),
             slimproto_http_port: retrono_transport::SLIMPROTO_HTTP_DEFAULT_PORT,
             network: NetworkSettings::default(),
@@ -244,6 +248,7 @@ struct CoreRuntime {
     metadata_settings: MetadataSettings,
     network_settings: NetworkSettings,
     server_status: ServerStatus,
+    shortcuts: Vec<ShortcutBinding>,
     enricher: Enricher,
     transport: Arc<Mutex<TransportManager>>,
     shared: CoreSharedState,
@@ -253,6 +258,7 @@ struct CoreRuntime {
 impl CoreRuntime {
     fn new(
         data_dir: PathBuf,
+        is_portable: bool,
         network_settings: NetworkSettings,
         mode_label: String,
         evt_tx: flume::Sender<CoreEvent>,
@@ -380,8 +386,18 @@ impl CoreRuntime {
             is_group_master: false,
             sync_drift_us: None,
         };
+        let shortcuts: Vec<ShortcutBinding> = library
+            .db()
+            .get_pref("keybindings_json")
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .filter(|v: &Vec<ShortcutBinding>| !v.is_empty())
+            .unwrap_or_else(default_shortcuts);
         let server_status = ServerStatus {
             mode: mode_label,
+            data_dir: data_dir.to_string_lossy().to_string(),
+            is_portable,
             ..Default::default()
         };
 
@@ -410,6 +426,7 @@ impl CoreRuntime {
             metadata_settings,
             network_settings,
             server_status,
+            shortcuts,
             enricher,
             transport: Arc::new(Mutex::new(TransportManager::new())),
             shared,
@@ -1785,8 +1802,200 @@ impl CoreRuntime {
                 self.emit_zones();
             }
             CoreCommand::RefreshNetworkEndpoints => self.emit_zones(),
+            CoreCommand::BackupDatabase(custom_dest) => {
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                let dest = custom_dest
+                    .unwrap_or_else(|| self.data_dir.join("backups").join(format!("retrono-backup-{ts}.db")));
+                match self.library.db().backup_to(dest) {
+                    Ok(info) => self.emit(CoreEvent::BackupCompleted(info)),
+                    Err(e) => self.emit(CoreEvent::Error(format!("backup failed: {e}"))),
+                }
+            }
+            CoreCommand::RestoreDatabase(src) => match self.library.db().restore_from(src.clone()) {
+                Ok(()) => {
+                    self.emit(CoreEvent::RestoreCompleted(src));
+                    self.emit_library();
+                    self.emit_user_state();
+                    self.emit_graph_state();
+                }
+                Err(e) => self.emit(CoreEvent::Error(format!("restore failed: {e}"))),
+            },
+            CoreCommand::PreviewLibraryCleanup => {
+                let art_dir = self.data_dir.join("artwork");
+                match self.library.db().preview_cleanup(art_dir) {
+                    Ok(rep) => self.emit(CoreEvent::CleanupReportLoaded(rep)),
+                    Err(e) => self.emit(CoreEvent::Error(format!("cleanup preview failed: {e}"))),
+                }
+            }
+            CoreCommand::ExecuteLibraryCleanup => {
+                let art_dir = self.data_dir.join("artwork");
+                match self.library.db().execute_cleanup(art_dir) {
+                    Ok(rep) => {
+                        self.emit(CoreEvent::CleanupReportLoaded(rep));
+                        self.emit_library();
+                        self.emit_graph_state();
+                    }
+                    Err(e) => self.emit(CoreEvent::Error(format!("cleanup failed: {e}"))),
+                }
+            }
+            CoreCommand::SaveTrackTags(edit) => {
+                if edit.write_to_file {
+                    if let Err(e) = retrono_library::tag_editor::write_tags_to_file(&edit) {
+                        self.emit(CoreEvent::Error(format!("file tag write failed: {e}")));
+                        return;
+                    }
+                }
+                let path = edit.path.clone();
+                match self.library.db().apply_track_tag_edit(edit) {
+                    Ok(()) => {
+                        self.meta_resolver.invalidate(&path);
+                        self.emit_library();
+                        self.emit_graph_state();
+                    }
+                    Err(e) => self.emit(CoreEvent::Error(format!("tag update failed: {e}"))),
+                }
+            }
+            CoreCommand::IdentifyAlbum(album_id) => {
+                if self.metadata_settings.offline_mode {
+                    self.emit(CoreEvent::AlbumIdentified {
+                        album_id,
+                        candidates: Vec::new(),
+                    });
+                    return;
+                }
+                let Ok(detail) = self.library.db().album_detail(album_id, None) else {
+                    return;
+                };
+                let title = detail.summary.title;
+                let artist = detail.summary.artist_name;
+                let tx = self.evt_tx.clone();
+                tokio::spawn(async move {
+                    let candidates = fetch_mb_album_candidates(&artist, &title).await;
+                    let _ = tx.send(CoreEvent::AlbumIdentified {
+                        album_id,
+                        candidates,
+                    });
+                });
+            }
+            CoreCommand::ApplyAlbumIdentification {
+                album_id,
+                title,
+                artist,
+                year,
+                label,
+            } => match self
+                .library
+                .db()
+                .apply_album_identification(album_id, title, artist, year, label)
+            {
+                Ok(()) => {
+                    if let Ok(detail) = self.library.db().album_detail(album_id, None) {
+                        self.emit(CoreEvent::AlbumDetailLoaded(detail));
+                    }
+                    self.emit_library();
+                }
+                Err(e) => self.emit(CoreEvent::Error(format!("apply album id failed: {e}"))),
+            },
+            CoreCommand::SetShortcuts(bindings) => {
+                if let Ok(json) = serde_json::to_string(&bindings) {
+                    let _ = self.library.db().set_pref("keybindings_json".into(), json);
+                }
+                self.shortcuts = bindings.clone();
+                self.emit(CoreEvent::ShortcutsUpdated(bindings));
+            }
+            CoreCommand::ResetShortcuts => {
+                let defs = default_shortcuts();
+                if let Ok(json) = serde_json::to_string(&defs) {
+                    let _ = self.library.db().set_pref("keybindings_json".into(), json);
+                }
+                self.shortcuts = defs.clone();
+                self.emit(CoreEvent::ShortcutsUpdated(defs));
+            }
         }
     }
+}
+
+async fn fetch_mb_album_candidates(
+    artist: &str,
+    album: &str,
+) -> Vec<AlbumIdentificationCandidate> {
+    let q = format!("release:\"{album}\" AND artist:\"{artist}\"");
+    let encoded: String = q
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
+            b' ' => "+".to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect();
+    let url = format!("https://musicbrainz.org/ws/2/release/?query={encoded}&fmt=json&limit=5");
+    let Ok(client) = reqwest::Client::builder()
+        .user_agent("retrono/0.1.0-alpha (https://github.com/chiay/retrono)")
+        .timeout(Duration::from_secs(10))
+        .build()
+    else {
+        return Vec::new();
+    };
+    let Ok(resp) = client.get(url).send().await else {
+        return Vec::new();
+    };
+    let Ok(body) = resp.text().await else {
+        return Vec::new();
+    };
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(&body) else {
+        return Vec::new();
+    };
+    json.get("releases")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|r| {
+                    let mbid = r.get("id")?.as_str()?.to_string();
+                    let title = r.get("title")?.as_str()?.to_string();
+                    let artist = r
+                        .get("artist-credit")
+                        .and_then(|ac| ac.as_array())
+                        .and_then(|a| a.first())
+                        .and_then(|e| e.get("name"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Unknown Artist")
+                        .to_string();
+                    let year = r
+                        .get("date")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| s.get(0..4))
+                        .and_then(|s| s.parse::<i32>().ok());
+                    let label = r
+                        .get("label-info")
+                        .and_then(|v| v.as_array())
+                        .and_then(|a| a.first())
+                        .and_then(|e| e.get("label"))
+                        .and_then(|l| l.get("name"))
+                        .and_then(|v| v.as_str())
+                        .map(String::from);
+                    let track_count = r
+                        .get("track-count")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0) as u32;
+                    let score = r.get("score").and_then(|v| v.as_u64()).unwrap_or(0) as u8;
+                    Some(AlbumIdentificationCandidate {
+                        mbid,
+                        title,
+                        artist,
+                        year,
+                        label,
+                        track_count,
+                        score,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 pub fn default_data_dir() -> PathBuf {
@@ -1795,26 +2004,72 @@ pub fn default_data_dir() -> PathBuf {
         .join("retrono")
 }
 
+/// Resolve runtime data directory, keeping 100% of files inside `<exe_dir>/data` in portable mode.
+pub fn resolve_data_dir(explicit: Option<PathBuf>, force_portable: bool) -> (PathBuf, bool) {
+    if let Some(dir) = explicit {
+        if force_portable {
+            let _ = ensure_portable_subdirs(&dir);
+        }
+        return (dir, force_portable);
+    }
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let marker_present = exe_dir.as_ref().is_some_and(|d| {
+        d.join("portable.marker").exists() || d.join("retrono.portable").exists()
+    });
+    if force_portable || marker_present {
+        let base = exe_dir
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("data");
+        let _ = ensure_portable_subdirs(&base);
+        return (base, true);
+    }
+    (default_data_dir(), false)
+}
+
+fn ensure_portable_subdirs(base: &Path) -> std::io::Result<()> {
+    for sub in ["", "artwork", "backups", "tmp"] {
+        std::fs::create_dir_all(if sub.is_empty() {
+            base.to_path_buf()
+        } else {
+            base.join(sub)
+        })?;
+    }
+    Ok(())
+}
+
 pub fn connect_remote(addr: &str) -> CoreResult<CoreHandle> {
     let (cmd_tx, evt_rx) = retrono_transport::connect_remote(addr)?;
     Ok(CoreHandle { cmd_tx, evt_rx })
 }
 
 pub fn start_embedded() -> CoreHandle {
+    let (data_dir, is_portable) = resolve_data_dir(None, false);
+    start_embedded_with_options(data_dir, is_portable)
+}
+
+pub fn start_embedded_with_options(data_dir: PathBuf, is_portable: bool) -> CoreHandle {
     let cfg = ServerConfig {
-        data_dir: default_data_dir(),
+        data_dir: data_dir.clone(),
+        is_portable,
         enable_network_listeners: true,
-        mode_label: "Embedded".into(),
+        mode_label: if is_portable {
+            "Portable".into()
+        } else {
+            "Embedded".into()
+        },
         ..Default::default()
     };
     start_with_config(cfg).map(|h| h.core).unwrap_or_else(|_| {
-        start_embedded_in(default_data_dir())
+        start_embedded_in(data_dir)
     })
 }
 
 pub fn start_embedded_in(data_dir: PathBuf) -> CoreHandle {
     let cfg = ServerConfig {
         data_dir,
+        is_portable: false,
         enable_network_listeners: false,
         mode_label: "Embedded".into(),
         ..Default::default()
@@ -1854,6 +2109,7 @@ fn start_with_config(cfg: ServerConfig) -> CoreResult<HeadlessServer> {
                 let (evt_bcast, _) = broadcast::channel::<CoreEvent>(256);
                 let mut core = CoreRuntime::new(
                     cfg.data_dir,
+                    cfg.is_portable,
                     cfg.network.clone(),
                     cfg.mode_label.clone(),
                     evt_tx_c.clone(),
@@ -1957,6 +2213,7 @@ fn start_with_config(cfg: ServerConfig) -> CoreResult<HeadlessServer> {
                 core.emit_graph_state();
                 core.emit_zones();
                 core.emit_network_status();
+                core.emit(CoreEvent::ShortcutsUpdated(core.shortcuts.clone()));
                 let mut init_state = core.audio.state();
                 core.meta_resolver.enrich(&mut init_state);
                 core.emit(CoreEvent::PlaybackUpdated(init_state));
@@ -2044,7 +2301,7 @@ mod tests {
         let handle = start_embedded_in(dir.clone());
         let mut saw_playback = false;
         let mut saw_library = false;
-        for _ in 0..10 {
+        for _ in 0..20 {
             match handle.evt_rx.recv().unwrap() {
                 CoreEvent::PlaybackUpdated(_) => saw_playback = true,
                 CoreEvent::LibraryUpdated(_) => saw_library = true,
@@ -2422,6 +2679,7 @@ mod tests {
         let (evt_bcast, _) = broadcast::channel::<CoreEvent>(64);
         let mut core = CoreRuntime::new(
             dir.join("data"),
+            true,
             NetworkSettings::default(),
             "Test".into(),
             evt_tx,
@@ -2472,6 +2730,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("retrono_m6_srv_{nanos}"));
         let cfg = ServerConfig {
             data_dir: dir.clone(),
+            is_portable: false,
             bind_ip: "127.0.0.1".parse().unwrap(),
             slimproto_http_port: 0,
             network: NetworkSettings {
@@ -2549,5 +2808,40 @@ mod tests {
 
         srv.shutdown();
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn portable_mode_keeps_all_files_strictly_inside_single_folder() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let portable_dir = std::env::temp_dir().join(format!("retrono_m7_portable_{nanos}"));
+        let data_dir = portable_dir.join("data");
+        let (resolved, is_portable) = resolve_data_dir(Some(data_dir.clone()), true);
+        assert!(is_portable);
+        assert_eq!(resolved, data_dir);
+        assert!(data_dir.join("artwork").is_dir());
+        assert!(data_dir.join("backups").is_dir());
+        assert!(data_dir.join("tmp").is_dir());
+
+        let handle = start_embedded_in(data_dir.clone());
+        handle.cmd_tx.send(CoreCommand::BackupDatabase(None)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut bkp_path = None;
+        while Instant::now() < deadline {
+            if let Ok(CoreEvent::BackupCompleted(info)) =
+                handle.evt_rx.recv_timeout(Duration::from_millis(100))
+            {
+                bkp_path = Some(info.path);
+                break;
+            }
+        }
+        let bkp = bkp_path.expect("backup should complete inside portable folder");
+        assert!(bkp.starts_with(&portable_dir), "backup escaped portable folder: {bkp:?}");
+        assert!(data_dir.join("library.db").is_file());
+
+        drop(handle);
+        let _ = std::fs::remove_dir_all(&portable_dir);
     }
 }

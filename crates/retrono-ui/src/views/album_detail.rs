@@ -1,18 +1,38 @@
 use super::{artwork_box, fmt_duration};
 use crate::{icons::icon, theme::Palette};
-use gpui_kit::{assets::IconName, prelude::FluentBuilder, *};
-use retrono_core::{AlbumDetail, TagSummary};
+use gpui_kit::{
+    assets::IconName,
+    component::input::{Input, InputState},
+    prelude::FluentBuilder,
+    *,
+};
+use retrono_core::{AlbumDetail, AlbumIdentificationCandidate, TagSummary, TrackTagEdit};
 use std::path::PathBuf;
+
+pub struct TagEditorInputs<'a> {
+    pub editing_track_id: Option<i64>,
+    pub title: &'a Entity<InputState>,
+    pub artist: &'a Entity<InputState>,
+    pub album: &'a Entity<InputState>,
+    pub year: &'a Entity<InputState>,
+    pub genre: &'a Entity<InputState>,
+}
 
 #[allow(clippy::too_many_arguments)]
 pub fn render_album_detail(
     detail: &AlbumDetail,
     all_tags: &[TagSummary],
+    id_candidates: &[AlbumIdentificationCandidate],
+    tag_editor: TagEditorInputs<'_>,
     palette: Palette,
     on_play: impl Fn(Vec<PathBuf>, usize, &mut Window, &mut App) + Clone + 'static,
     on_play_next: impl Fn(Vec<PathBuf>, &mut Window, &mut App) + 'static,
     on_add_queue: impl Fn(Vec<PathBuf>, &mut Window, &mut App) + 'static,
     on_listen_later: impl Fn(i64, &mut Window, &mut App) + 'static,
+    on_identify_album: impl Fn(i64, &mut Window, &mut App) + 'static,
+    on_apply_id: impl Fn(i64, AlbumIdentificationCandidate, &mut Window, &mut App) + Clone + 'static,
+    on_edit_track: impl Fn(Option<(i64, TrackTagEdit)>, &mut Window, &mut App) + Clone + 'static,
+    on_save_track_tags: impl Fn(i64, PathBuf, String, String, &mut Window, &mut App) + Clone + 'static,
     on_open_artist: impl Fn(i64, &mut Window, &mut App) + Clone + 'static,
     on_open_work: impl Fn(i64, &mut Window, &mut App) + Clone + 'static,
     on_toggle_tag: impl Fn(i64, i64, &mut Window, &mut App) + Clone + 'static,
@@ -111,62 +131,175 @@ pub fn render_album_detail(
         }
         let paths = all_paths.clone();
         let cb = on_play.clone();
+        let is_editing = tag_editor.editing_track_id == Some(t.id);
+        let edit_seed = TrackTagEdit {
+            track_id: t.id,
+            path: t.path.clone(),
+            title: t.title.clone(),
+            artist: t.artist_name.clone(),
+            album_artist: album.artist_name.clone(),
+            album: album.title.clone(),
+            genre: t.genre.clone().or_else(|| album.genre.clone()),
+            year: album.year,
+            track_no: Some(t.track_no),
+            disc_no: Some(t.disc_no),
+            composer: t.composer_name.clone(),
+            label: detail.label.clone(),
+            write_to_file: true,
+        };
+        let tid_edit = t.id;
+        let cb_edit = on_edit_track.clone();
+        let cb_save = on_save_track_tags.clone();
+        let cb_cancel = on_edit_track.clone();
+        let save_path = t.path.clone();
+        let save_aa = album.artist_name.clone();
+        let save_lbl = detail.label.clone().unwrap_or_default();
         track_list = track_list.child(
             div()
-                .id(("ad-track", idx))
                 .flex()
-                .items_center()
+                .flex_col()
                 .w_full()
-                .min_w_0()
-                .h(px(38.0))
-                .px_3()
-                .gap_3()
-                .rounded_sm()
-                .cursor_pointer()
-                .hover(|s| s.bg(palette.bg_hover))
-                .on_click(move |_, w, cx| cb(paths.clone(), idx, w, cx))
                 .child(
                     div()
-                        .w(px(32.0))
-                        .flex_shrink_0()
-                        .text_xs()
-                        .text_color(palette.text_secondary)
-                        .child(if t.track_no > 0 {
-                            t.track_no.to_string()
-                        } else {
-                            "—".into()
-                        }),
-                )
-                .child(
-                    div()
+                        .id(("ad-track", idx))
                         .flex()
-                        .flex_col()
-                        .flex_1()
+                        .items_center()
+                        .w_full()
                         .min_w_0()
+                        .h(px(38.0))
+                        .px_3()
+                        .gap_3()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(palette.bg_hover))
+                        .on_click(move |_, w, cx| cb(paths.clone(), idx, w, cx))
                         .child(
                             div()
-                                .text_sm()
-                                .text_color(palette.text_primary)
-                                .truncate()
-                                .child(t.title.clone()),
+                                .w(px(32.0))
+                                .flex_shrink_0()
+                                .text_xs()
+                                .text_color(palette.text_secondary)
+                                .child(if t.track_no > 0 {
+                                    t.track_no.to_string()
+                                } else {
+                                    "—".into()
+                                }),
                         )
-                        .when(t.artist_name != album.artist_name, |el| {
-                            el.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(palette.text_secondary)
-                                    .truncate()
-                                    .child(t.artist_name.clone()),
-                            )
-                        }),
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(palette.text_primary)
+                                        .truncate()
+                                        .child(t.title.clone()),
+                                )
+                                .when(t.artist_name != album.artist_name, |el| {
+                                    el.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(palette.text_secondary)
+                                            .truncate()
+                                            .child(t.artist_name.clone()),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id(("ad-edit", idx))
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .flex_shrink_0()
+                                .cursor_pointer()
+                                .text_xs()
+                                .text_color(palette.text_secondary)
+                                .hover(|s| s.bg(palette.bg_surface).text_color(palette.accent_primary))
+                                .on_click(move |_, w, cx| {
+                                    cx.stop_propagation();
+                                    cb_edit(Some((tid_edit, edit_seed.clone())), w, cx);
+                                })
+                                .child("Edit"),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .text_color(palette.text_secondary)
+                                .child(fmt_duration(t.duration_secs)),
+                        ),
                 )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .text_xs()
-                        .text_color(palette.text_secondary)
-                        .child(fmt_duration(t.duration_secs)),
-                ),
+                .when(is_editing, |el| {
+                    el.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .p_3()
+                            .my_1()
+                            .rounded_md()
+                            .bg(palette.bg_surface)
+                            .border_1()
+                            .border_color(palette.border_subtle)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .child(tag_field("Title", tag_editor.title, 190.0, palette))
+                                    .child(tag_field("Artist", tag_editor.artist, 150.0, palette))
+                                    .child(tag_field("Album", tag_editor.album, 170.0, palette))
+                                    .child(tag_field("Year", tag_editor.year, 76.0, palette))
+                                    .child(tag_field("Genre", tag_editor.genre, 120.0, palette)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_end()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .id(("te-cancel", idx))
+                                            .px_2p5()
+                                            .py_1()
+                                            .rounded_sm()
+                                            .cursor_pointer()
+                                            .bg(palette.bg_sidebar)
+                                            .text_xs()
+                                            .text_color(palette.text_secondary)
+                                            .on_click(move |_, w, cx| cb_cancel(None, w, cx))
+                                            .child("Cancel"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("te-save", idx))
+                                            .px_2p5()
+                                            .py_1()
+                                            .rounded_sm()
+                                            .cursor_pointer()
+                                            .bg(palette.accent_primary)
+                                            .text_xs()
+                                            .text_color(rgb(0xFFFFFF))
+                                            .on_click(move |_, w, cx| {
+                                                cb_save(
+                                                    tid_edit,
+                                                    save_path.clone(),
+                                                    save_aa.clone(),
+                                                    save_lbl.clone(),
+                                                    w,
+                                                    cx,
+                                                );
+                                            })
+                                            .child("Save to File & Library"),
+                                    ),
+                            ),
+                    )
+                }),
         );
     }
 
@@ -331,6 +464,26 @@ pub fn render_album_detail(
                                         .on_click(move |_, w, cx| on_listen_later(ll_album_id, w, cx))
                                         .child(icon(IconName::Bookmark, 14.0, palette.text_primary))
                                         .child("Listen Later"),
+                                )
+                                .child(
+                                    div()
+                                        .id("ad-identify")
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .px_3()
+                                        .py_2()
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .bg(palette.bg_surface)
+                                        .border_1()
+                                        .border_color(palette.border_subtle)
+                                        .text_xs()
+                                        .text_color(palette.text_primary)
+                                        .hover(|s| s.bg(palette.bg_hover))
+                                        .on_click(move |_, w, cx| on_identify_album(ll_album_id, w, cx))
+                                        .child(icon(IconName::Search, 14.0, palette.text_primary))
+                                        .child("Identify Album"),
                                 ),
                         ),
                 ),
@@ -342,6 +495,62 @@ pub fn render_album_detail(
                 .p_6()
                 .gap_4()
                 .when(detail.versions.len() > 1, |el| el.child(versions_bar))
+                .when(!id_candidates.is_empty(), |el| {
+                    let mut c_col = div()
+                        .flex()
+                        .flex_col()
+                        .p_3()
+                        .gap_1p5()
+                        .rounded_md()
+                        .bg(palette.bg_surface)
+                        .border_1()
+                        .border_color(palette.border_subtle)
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette.text_primary)
+                                .child("MusicBrainz Identification Candidates"),
+                        );
+                    for (ci, cand) in id_candidates.iter().enumerate() {
+                        let cand_c = cand.clone();
+                        let aid = album.id;
+                        let cb_id = on_apply_id.clone();
+                        c_col = c_col.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .text_xs()
+                                .child(
+                                    div()
+                                        .text_color(palette.text_primary)
+                                        .child(format!(
+                                            "{} — {} ({}) · {} tracks · {}%",
+                                            cand.title,
+                                            cand.artist,
+                                            cand.year.map(|y| y.to_string()).unwrap_or_else(|| "?".into()),
+                                            cand.track_count,
+                                            cand.score
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .id(("id-apply", ci))
+                                        .px_2()
+                                        .py_1()
+                                        .rounded_sm()
+                                        .cursor_pointer()
+                                        .bg(palette.accent_primary)
+                                        .text_color(rgb(0xFFFFFF))
+                                        .on_click(move |_, w, cx| cb_id(aid, cand_c.clone(), w, cx))
+                                        .child("Apply"),
+                                ),
+                        );
+                    }
+                    el.child(c_col)
+                })
                 .when(!all_tags.is_empty(), |el| {
                     let mut tg_row = div().flex().flex_wrap().items_center().gap_1p5();
                     for (ti, tg) in all_tags.iter().enumerate() {
@@ -458,5 +667,36 @@ pub fn render_album_detail(
                             .child(cr_row),
                     )
                 }),
+        )
+}
+
+fn tag_field(
+    label: &'static str,
+    state: &Entity<InputState>,
+    width_px: f32,
+    palette: Palette,
+) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap_0p5()
+        .w(px(width_px))
+        .child(
+            div()
+                .text_xs()
+                .text_color(palette.text_secondary)
+                .child(label),
+        )
+        .child(
+            div()
+                .px_2()
+                .h(px(26.0))
+                .flex()
+                .items_center()
+                .rounded_sm()
+                .bg(palette.bg_sidebar)
+                .border_1()
+                .border_color(palette.border_subtle)
+                .child(Input::new(state).appearance(false)),
         )
 }

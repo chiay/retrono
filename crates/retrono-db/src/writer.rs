@@ -1,13 +1,13 @@
 use crate::graph;
 use crate::schema::{db_err, format_rgb, normalize_key, version_folder_key};
 use retrono_core::{
-    CoreError, CoreResult, FocusQuery, Profile, RadioStation, Route, ScannedFile, StorageRoot,
-    TagSummary, TrackAnalysis,
+    BackupInfo, CoreError, CoreResult, FocusQuery, LibraryCleanupReport, Profile, RadioStation,
+    Route, ScannedFile, StorageRoot, TagSummary, TrackAnalysis, TrackTagEdit,
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, backup::Backup, params};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub enum WriteOp {
     AddRoot(PathBuf, flume::Sender<CoreResult<StorageRoot>>),
@@ -114,6 +114,31 @@ pub enum WriteOp {
         track_id: i64,
         synced_lrc: Option<String>,
         plain: Option<String>,
+        ack: flume::Sender<CoreResult<()>>,
+    },
+    BackupTo {
+        dest: PathBuf,
+        ack: flume::Sender<CoreResult<BackupInfo>>,
+    },
+    RestoreFrom {
+        src: PathBuf,
+        ack: flume::Sender<CoreResult<()>>,
+    },
+    CleanupLibrary {
+        artwork_dir: PathBuf,
+        execute: bool,
+        ack: flume::Sender<CoreResult<LibraryCleanupReport>>,
+    },
+    ApplyTrackTagEdit {
+        edit: TrackTagEdit,
+        ack: flume::Sender<CoreResult<()>>,
+    },
+    ApplyAlbumIdentification {
+        album_id: i64,
+        title: String,
+        artist: String,
+        year: Option<i32>,
+        label: Option<String>,
         ack: flume::Sender<CoreResult<()>>,
     },
 }
@@ -317,6 +342,39 @@ pub fn apply_op(conn: &mut Connection, op: WriteOp) {
                 track_id,
                 synced_lrc.as_deref(),
                 plain.as_deref(),
+            ));
+        }
+        WriteOp::BackupTo { dest, ack } => {
+            let _ = ack.send(backup_to(conn, &dest));
+        }
+        WriteOp::RestoreFrom { src, ack } => {
+            let _ = ack.send(restore_from(conn, &src));
+        }
+        WriteOp::CleanupLibrary {
+            artwork_dir,
+            execute,
+            ack,
+        } => {
+            let _ = ack.send(cleanup_library(conn, &artwork_dir, execute));
+        }
+        WriteOp::ApplyTrackTagEdit { edit, ack } => {
+            let _ = ack.send(apply_track_tag_edit(conn, &edit));
+        }
+        WriteOp::ApplyAlbumIdentification {
+            album_id,
+            title,
+            artist,
+            year,
+            label,
+            ack,
+        } => {
+            let _ = ack.send(apply_album_identification(
+                conn,
+                album_id,
+                &title,
+                &artist,
+                year,
+                label.as_deref(),
             ));
         }
     }
@@ -1124,5 +1182,342 @@ fn set_pref(conn: &mut Connection, key: &str, value: &str) -> CoreResult<()> {
         params![key, value],
     )
     .map_err(db_err)?;
+    Ok(())
+}
+
+fn backup_to(conn: &mut Connection, dest: &Path) -> CoreResult<BackupInfo> {
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = dest.with_extension("db.tmp");
+    let _ = std::fs::remove_file(&tmp);
+    let tmp_str = tmp.to_string_lossy().to_string();
+    conn.execute("VACUUM INTO ?1", params![tmp_str])
+        .map_err(db_err)?;
+    std::fs::rename(&tmp, dest)?;
+    let size_bytes = std::fs::metadata(dest)?.len();
+    Ok(BackupInfo {
+        path: dest.to_path_buf(),
+        size_bytes,
+        created_epoch_secs: now_secs(),
+    })
+}
+
+fn restore_from(conn: &mut Connection, src: &Path) -> CoreResult<()> {
+    if !src.is_file() {
+        return Err(CoreError::Backend(format!(
+            "backup file not found: {}",
+            src.display()
+        )));
+    }
+    let src_conn = Connection::open_with_flags(src, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(db_err)?;
+    let check: String = src_conn
+        .query_row("PRAGMA quick_check", [], |r| r.get(0))
+        .map_err(db_err)?;
+    if !check.eq_ignore_ascii_case("ok") {
+        return Err(CoreError::Backend(format!("backup integrity check failed: {check}")));
+    }
+    let has_tracks: i64 = src_conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('tracks','albums')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(db_err)?;
+    if has_tracks < 2 {
+        return Err(CoreError::Backend(
+            "backup database is missing required library tables".into(),
+        ));
+    }
+
+    {
+        let backup = Backup::new(&src_conn, conn).map_err(db_err)?;
+        backup
+            .run_to_completion(256, Duration::from_millis(5), None)
+            .map_err(db_err)?;
+    }
+    drop(src_conn);
+    crate::schema::migrate(conn)?;
+    let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    Ok(())
+}
+
+fn cleanup_library(
+    conn: &mut Connection,
+    artwork_dir: &Path,
+    execute: bool,
+) -> CoreResult<LibraryCleanupReport> {
+    let mut missing_file_ids: Vec<i64> = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare("SELECT id, path FROM files")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+            .map_err(db_err)?;
+        for row in rows.flatten() {
+            if !Path::new(&row.1).exists() {
+                missing_file_ids.push(row.0);
+            }
+        }
+    }
+
+    let orphaned_albums: usize = conn
+        .query_row(
+            "SELECT COUNT(*) FROM albums a
+             WHERE NOT EXISTS (SELECT 1 FROM tracks t WHERE t.album_id = a.id)",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .map_err(db_err)? as usize;
+
+    let mut referenced_art = HashSet::new();
+    {
+        let mut stmt = conn
+            .prepare("SELECT artwork_path, artwork_large_path FROM albums")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?))
+            })
+            .map_err(db_err)?;
+        for row in rows.flatten() {
+            if let Some(p) = row.0 {
+                referenced_art.insert(PathBuf::from(p));
+            }
+            if let Some(p) = row.1 {
+                referenced_art.insert(PathBuf::from(p));
+            }
+        }
+    }
+
+    let mut stale_art = Vec::new();
+    let mut reclaimed_bytes = 0u64;
+    if artwork_dir.is_dir() {
+        for entry in std::fs::read_dir(artwork_dir)?.flatten() {
+            let p = entry.path();
+            if p.is_file() && !referenced_art.contains(&p) {
+                reclaimed_bytes += entry.metadata().map(|m| m.len()).unwrap_or(0);
+                stale_art.push(p);
+            }
+        }
+    }
+
+    if execute {
+        if !missing_file_ids.is_empty() {
+            let tx = conn.transaction().map_err(db_err)?;
+            for fid in &missing_file_ids {
+                tx.execute("DELETE FROM tracks WHERE file_id = ?1", params![fid])
+                    .map_err(db_err)?;
+                tx.execute("DELETE FROM files WHERE id = ?1", params![fid])
+                    .map_err(db_err)?;
+            }
+            cleanup_orphans(&tx)?;
+            tx.commit().map_err(db_err)?;
+        } else if orphaned_albums > 0 {
+            let tx = conn.transaction().map_err(db_err)?;
+            cleanup_orphans(&tx)?;
+            tx.commit().map_err(db_err)?;
+        }
+        for p in &stale_art {
+            let _ = std::fs::remove_file(p);
+        }
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA optimize;");
+    }
+
+    Ok(LibraryCleanupReport {
+        missing_files: missing_file_ids.len(),
+        orphaned_albums,
+        stale_artwork_files: stale_art.len(),
+        reclaimed_bytes,
+        executed: execute,
+    })
+}
+
+fn ensure_person_simple(tx: &Connection, name: &str) -> CoreResult<i64> {
+    let norm = normalize_key(name);
+    if let Some(id) = tx
+        .query_row(
+            "SELECT id FROM people WHERE norm_name = ?1",
+            params![norm],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(db_err)?
+    {
+        return Ok(id);
+    }
+    tx.execute(
+        "INSERT INTO people (name, norm_name) VALUES (?1, ?2)",
+        params![name.trim(), norm],
+    )
+    .map_err(db_err)?;
+    let id = tx.last_insert_rowid();
+    let _ = tx.execute(
+        "INSERT INTO fts_artists (rowid, title) VALUES (?1, ?2)",
+        params![id, name.trim()],
+    );
+    Ok(id)
+}
+
+fn apply_track_tag_edit(conn: &mut Connection, edit: &TrackTagEdit) -> CoreResult<()> {
+    let tx = conn.transaction().map_err(db_err)?;
+    let (album_id, file_id): (i64, i64) = tx
+        .query_row(
+            "SELECT album_id, file_id FROM tracks WHERE id = ?1",
+            params![edit.track_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(db_err)?;
+
+    let artist_name = if edit.artist.trim().is_empty() {
+        "Unknown Artist"
+    } else {
+        edit.artist.trim()
+    };
+    let aa_name = if edit.album_artist.trim().is_empty() {
+        artist_name
+    } else {
+        edit.album_artist.trim()
+    };
+    let artist_id = ensure_person_simple(&tx, artist_name)?;
+    let aa_id = ensure_person_simple(&tx, aa_name)?;
+    let title = edit.title.trim();
+    let album_title = edit.album.trim();
+    let genre = edit
+        .genre
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let composer = edit
+        .composer
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let label = edit
+        .label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    tx.execute(
+        "UPDATE tracks
+         SET title = ?1, artist_id = ?2, artist_name = ?3, genre = ?4, year = ?5,
+             track_no = COALESCE(?6, track_no), disc_no = COALESCE(?7, disc_no),
+             composer_name = ?8, label = ?9
+         WHERE id = ?10",
+        params![
+            title,
+            artist_id,
+            artist_name,
+            genre,
+            edit.year,
+            edit.track_no,
+            edit.disc_no,
+            composer,
+            label,
+            edit.track_id
+        ],
+    )
+    .map_err(db_err)?;
+
+    if !album_title.is_empty() {
+        tx.execute(
+            "UPDATE albums
+             SET title = ?1, norm_title = ?2, artist_id = ?3, artist_name = ?4, norm_artist = ?5,
+                 year = COALESCE(?6, year), genre = COALESCE(?7, genre),
+                 label = COALESCE(?8, label)
+             WHERE id = ?9",
+            params![
+                album_title,
+                normalize_key(album_title),
+                aa_id,
+                aa_name,
+                normalize_key(aa_name),
+                edit.year,
+                genre,
+                label,
+                album_id
+            ],
+        )
+        .map_err(db_err)?;
+    }
+
+    if let Ok(meta) = std::fs::metadata(&edit.path) {
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let _ = tx.execute(
+            "UPDATE files SET mtime_secs = ?1, size_bytes = ?2 WHERE id = ?3",
+            params![mtime, meta.len() as i64, file_id],
+        );
+    }
+
+    tx.execute("DELETE FROM fts_tracks WHERE rowid = ?1", params![edit.track_id])
+        .map_err(db_err)?;
+    tx.execute(
+        "INSERT INTO fts_tracks (rowid, title, subtitle) VALUES (?1, ?2, ?3)",
+        params![edit.track_id, title, format!("{artist_name} {album_title}")],
+    )
+    .map_err(db_err)?;
+    tx.execute("DELETE FROM fts_albums WHERE rowid = ?1", params![album_id])
+        .map_err(db_err)?;
+    tx.execute(
+        "INSERT INTO fts_albums (rowid, title, subtitle) VALUES (?1, ?2, ?3)",
+        params![album_id, album_title, aa_name],
+    )
+    .map_err(db_err)?;
+
+    tx.commit().map_err(db_err)?;
+    Ok(())
+}
+
+fn apply_album_identification(
+    conn: &mut Connection,
+    album_id: i64,
+    title: &str,
+    artist: &str,
+    year: Option<i32>,
+    label: Option<&str>,
+) -> CoreResult<()> {
+    let tx = conn.transaction().map_err(db_err)?;
+    let artist_id = ensure_person_simple(&tx, artist)?;
+    let trimmed_title = title.trim();
+    let trimmed_artist = artist.trim();
+    let norm = normalize_key(trimmed_title);
+    tx.execute(
+        "UPDATE albums
+         SET title = ?1, norm_title = ?2, artist_id = ?3, artist_name = ?4, norm_artist = ?5,
+             year = COALESCE(?6, year), label = COALESCE(?7, label)
+         WHERE id = ?8",
+        params![
+            trimmed_title,
+            norm,
+            artist_id,
+            trimmed_artist,
+            normalize_key(trimmed_artist),
+            year,
+            label,
+            album_id
+        ],
+    )
+    .map_err(db_err)?;
+    tx.execute(
+        "UPDATE tracks SET year = COALESCE(?1, year), label = COALESCE(?2, label) WHERE album_id = ?3",
+        params![year, label, album_id],
+    )
+    .map_err(db_err)?;
+    tx.execute("DELETE FROM fts_albums WHERE rowid = ?1", params![album_id])
+        .map_err(db_err)?;
+    tx.execute(
+        "INSERT INTO fts_albums (rowid, title, subtitle) VALUES (?1, ?2, ?3)",
+        params![album_id, trimmed_title, trimmed_artist],
+    )
+    .map_err(db_err)?;
+    tx.commit().map_err(db_err)?;
     Ok(())
 }

@@ -14,7 +14,7 @@ flowchart LR
     M3 --> M4["M4: Retrono DSP, OPRA\n& Windows ASIO (Done)"]
     M4 --> M5["M5: Graph Metadata,\nClassical & Focus (Done)"]
     M5 --> M6["M6: Multi-Room,\nORAT & SlimProto (Done)"]
-    M6 --> M7["M7: Polish, Packaging\n& Release"]
+    M6 --> M7["M7: Polish, Packaging\n& Release (Done)"]
 ```
 
 ---
@@ -143,7 +143,7 @@ flowchart LR
 
 ---
 
-## M7: Polish, Packaging & Release
+## M7: Polish, Packaging & Release *(Completed)*
 **Goal:** Complete full Settings ergonomics, cross-platform installers, accessibility, and production QA.
 
 - **Scope & Deliverables:**

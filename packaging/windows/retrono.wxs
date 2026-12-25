@@ -1,0 +1,56 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+    Name="Retrono 0.1.0-alpha"
+    Manufacturer="Retrono Open-Source Project"
+    Version="0.1.0"
+    UpgradeCode="{A7D8C5B1-4E92-4F6D-8B23-9E1C7A5402F8}"
+    Scope="perMachine">
+    <MajorUpgrade
+      AllowSameVersionUpgrades="yes"
+      DowngradeErrorMessage="A newer version of Retrono is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Icon Id="RetronoIcon" SourceFile="..\assets\retrono.ico" />
+    <Property Id="ARPPRODUCTICON" Value="RetronoIcon" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/chiay/retrono" />
+
+    <!-- Installs ONLY binaries under Program Files. User library DB, caches, and config in %LOCALAPPDATA%\retrono are never touched. -->
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Retrono" />
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ApplicationProgramsFolder" Name="Retrono" />
+    </StandardDirectory>
+
+    <Feature Id="Main" Title="Retrono" Level="1">
+      <ComponentGroupRef Id="RetronoBinaries" />
+      <ComponentRef Id="ApplicationShortcut" />
+    </Feature>
+
+    <ComponentGroup Id="RetronoBinaries" Directory="INSTALLFOLDER">
+      <Component Id="RetronoExe" Guid="*">
+        <File Id="retrono.exe" Source="..\..\target\release\retrono.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="RetronoServerExe" Guid="*">
+        <File Id="retrono_server.exe" Source="..\..\target\release\retrono-server.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="RetronoBridgeExe" Guid="*">
+        <File Id="retrono_bridge.exe" Source="..\..\target\release\retrono-bridge.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="LicenseDoc" Guid="*">
+        <File Id="README.md" Source="..\..\README.md" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <Component Id="ApplicationShortcut" Directory="ApplicationProgramsFolder" Guid="*">
+      <Shortcut
+        Id="StartMenuShortcut"
+        Name="Retrono"
+        Description="Open-source audiophile music player and media library"
+        Target="[INSTALLFOLDER]retrono.exe"
+        WorkingDirectory="INSTALLFOLDER"
+        Icon="RetronoIcon" />
+      <RemoveFolder Id="RemoveStartMenuFolder" Directory="ApplicationProgramsFolder" On="uninstall" />
+      <RegistryValue Root="HKCU" Key="Software\Retrono" Name="installed" Type="integer" Value="1" KeyPath="yes" />
+    </Component>
+  </Package>
+</Wix>

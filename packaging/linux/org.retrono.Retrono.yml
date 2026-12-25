@@ -1,0 +1,32 @@
+app-id: org.retrono.Retrono
+runtime: org.freedesktop.Platform
+runtime-version: '24.08'
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: retrono
+finish-args:
+  - --share=ipc
+  - --share=network
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --socket=pulseaudio
+  - --device=dri
+  - --device=all
+  - --filesystem=xdg-music:ro
+modules:
+  - name: retrono
+    buildsystem: simple
+    build-options:
+      append-path: /usr/lib/sdk/rust-stable/bin
+    build-commands:
+      - cargo build --release --bins
+      - install -Dm755 target/release/retrono /app/bin/retrono
+      - install -Dm755 target/release/retrono-server /app/bin/retrono-server
+      - install -Dm755 target/release/retrono-bridge /app/bin/retrono-bridge
+      - install -Dm644 packaging/linux/retrono.desktop /app/share/applications/org.retrono.Retrono.desktop
+      - install -Dm644 packaging/linux/org.retrono.Retrono.metainfo.xml /app/share/metainfo/org.retrono.Retrono.metainfo.xml
+      - install -Dm644 packaging/assets/retrono.png /app/share/icons/hicolor/512x512/apps/retrono.png
+    sources:
+      - type: dir
+        path: ../..

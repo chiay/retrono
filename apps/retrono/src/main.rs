@@ -4,6 +4,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mut remote: Option<String> = None;
     let mut data_dir: Option<PathBuf> = None;
+    let mut portable = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -16,6 +17,7 @@ fn main() {
                 data_dir = Some(PathBuf::from(&args[i + 1]));
                 i += 1;
             }
+            "--portable" => portable = true,
             _ => {}
         }
         i += 1;
@@ -29,10 +31,9 @@ fn main() {
                 std::process::exit(1);
             }
         }
-    } else if let Some(dir) = data_dir {
-        retrono_server::start_embedded_in(dir)
     } else {
-        retrono_server::start_embedded()
+        let (resolved_dir, is_portable) = retrono_server::resolve_data_dir(data_dir, portable);
+        retrono_server::start_embedded_with_options(resolved_dir, is_portable)
     };
 
     retrono_ui::run(core);

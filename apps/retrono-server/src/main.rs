@@ -5,14 +5,17 @@ use std::path::PathBuf;
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mut cfg = ServerConfig::default();
+    let mut explicit_dir: Option<PathBuf> = None;
+    let mut force_portable = false;
 
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
             "--data-dir" if i + 1 < args.len() => {
-                cfg.data_dir = PathBuf::from(&args[i + 1]);
+                explicit_dir = Some(PathBuf::from(&args[i + 1]));
                 i += 1;
             }
+            "--portable" => force_portable = true,
             "--bind" if i + 1 < args.len() => {
                 if let Ok(ip) = args[i + 1].parse() {
                     cfg.bind_ip = ip;
@@ -53,9 +56,16 @@ async fn main() {
         i += 1;
     }
 
+    let (resolved_dir, is_portable) = retrono_server::resolve_data_dir(explicit_dir, force_portable);
+    cfg.data_dir = resolved_dir;
+    cfg.is_portable = is_portable;
+    if is_portable {
+        cfg.mode_label = "Headless (Portable)".into();
+    }
+
     match retrono_server::start_headless(cfg) {
         Ok(srv) => {
-            println!("retrono-server started:");
+            println!("retrono-server started (portable={is_portable}):");
             if let Some(a) = srv.orat_addr {
                 println!("  ORAT remote control: {a}");
             }

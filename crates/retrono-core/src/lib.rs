@@ -6,6 +6,7 @@ pub mod library;
 pub mod metadata;
 pub mod nav;
 pub mod network;
+pub mod settings;
 pub mod traits;
 
 pub use analysis::{
@@ -39,6 +40,10 @@ pub use nav::{Route, ThemeMode};
 pub use network::{
     EndpointCapabilities, EndpointKind, NetworkEndpoint, NetworkSettings, ServerStatus,
     ZoneSummary, ZonesSnapshot,
+};
+pub use settings::{
+    AlbumIdentificationCandidate, BackupInfo, KeyBinding, LibraryCleanupReport, ShortcutAction,
+    ShortcutBinding, TrackTagEdit, default_shortcuts,
 };
 pub use traits::{
     AudioDecoder, CoreError, CoreResult, DecodedChunk, DspStage, LibraryStore, MetadataProvider,
