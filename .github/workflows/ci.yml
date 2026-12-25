@@ -5,34 +5,94 @@ on:
     branches: [main, master]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  check:
+  hygiene:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository (SHA-256)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          AUTH=$(printf "x-access-token:%s" "$GH_TOKEN" | base64 | tr -d '\n')
+          git -c "http.${GITHUB_SERVER_URL}/.extraheader=AUTHORIZATION: basic ${AUTH}" \
+            fetch --no-tags --prune --depth=1 origin "${GITHUB_SHA}" \
+            || git -c "http.${GITHUB_SERVER_URL}/.extraheader=AUTHORIZATION: basic ${AUTH}" \
+            fetch --no-tags --prune --depth=1 origin "${GITHUB_REF}"
+          git checkout --detach FETCH_HEAD
+
+      - name: Trademark scan
+        shell: bash
+        run: |
+          if grep -rnEi 'roon|raat|sooloos|valence|broo|\bmuse\b' crates apps docs README.md Cargo.toml; then
+            echo "Trademark reference detected!"
+            exit 1
+          fi
+          echo "Trademark scan passed (0 hits)."
+
+  test-and-build:
     strategy:
       fail-fast: false
       matrix:
         os: [windows-latest, macos-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository (SHA-256)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          AUTH=$(printf "x-access-token:%s" "$GH_TOKEN" | base64 | tr -d '\n')
+          git -c "http.${GITHUB_SERVER_URL}/.extraheader=AUTHORIZATION: basic ${AUTH}" \
+            fetch --no-tags --prune --depth=1 origin "${GITHUB_SHA}" \
+            || git -c "http.${GITHUB_SERVER_URL}/.extraheader=AUTHORIZATION: basic ${AUTH}" \
+            fetch --no-tags --prune --depth=1 origin "${GITHUB_REF}"
+          git checkout --detach FETCH_HEAD
 
       - name: Install Linux system dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y \
+            build-essential \
             libasound2-dev \
             libxkbcommon-dev \
             libxkbcommon-x11-dev \
             libxcb1-dev \
+            libx11-dev \
+            libx11-xcb-dev \
             libwayland-dev \
             libfontconfig1-dev \
             libvulkan-dev \
-            pkg-config
+            pkg-config \
+            cmake \
+            clang
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.101.0
+
+      - uses: Swatinem/rust-cache@v2
 
       - name: Test workspace
         run: cargo test --workspace
+
+      - name: Test transport (all features)
+        run: cargo test -p retrono-transport --all-features
+
+      - name: Benchmark DB indexing & Focus queries (release)
+        run: cargo test --release -p retrono-db
 
       - name: Build workspace
         run: cargo build --workspace

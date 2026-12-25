@@ -100,7 +100,7 @@ impl OutputBackend for AlsaBackend {
         })
     }
 
-    fn write_i32(&mut self, samples: &[i32], channels: usize) -> CoreResult<usize> {
+    fn write_i32(&mut self, samples: &[i32], _channels: usize) -> CoreResult<usize> {
         let Some(pcm) = self.pcm.as_ref() else {
             return Ok(0);
         };
