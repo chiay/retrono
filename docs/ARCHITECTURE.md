@@ -85,7 +85,7 @@ Hybrid strategy keeping pure-Rust builds effortless while covering archival form
 
 | OS | Primary Bit-Perfect Backend | Fallback / Shared Backend | Key Hardware Capabilities |
 | :--- | :--- | :--- | :--- |
-| **Windows** | `wasapi` crate: Event-Driven **WASAPI Exclusive Mode** | WASAPI Shared Mode; optional `--features asio` (Steinberg ASIO SDK / `cpal` ASIO) | Exact `WAVEFORMATEXTENSIBLE` negotiation, `GetDevicePeriod` alignment, `AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED` retry, automatic sample-rate switching, DoP. |
+| **Windows** | `wasapi` (Event-Driven **WASAPI Exclusive Mode**) + `azo` (pure-Rust MIT COM **ASIO**, zero Steinberg SDK) | WASAPI Shared Mode (per-track sample rate with autoconvert) | Exact `WAVEFORMATEXTENSIBLE` negotiation, `GetDevicePeriod` alignment, `AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED` retry, automatic sample-rate switching, DoP. Unified WASAPI + ASIO device enumeration, lock-free ASIO buffer-switch callback, PCM (`Int16/24/32`, `Float32/64`), Native ASIO DSD & DoP v1.1, `kAsioResetRequest` recovery, driver Control Panel launch. |
 | **macOS** | `coreaudio-rs` / `objc2-core-audio`: **Hog Mode** (`kAudioDevicePropertyHogMode`) + **Integer Mode** | CoreAudio Shared Mode | `kAudioDevicePropertyNominalSampleRate` switching with listener synchronization, DoP, unplug & sleep recovery guards. |
 | **Linux** | Direct `alsa` (`hw:CARD,DEV` / `plughw:`) bypassing mixers | **PipeWire** (`pipewire-rs`) with dynamic rate matching (`allowed-rates`) | Bit-perfect PCM, Native DSD (`DSD_U32_LE/BE`), DoP, graceful `EBUSY` detection when PipeWire owns device. |
 
@@ -231,6 +231,7 @@ Optional AirPlay 2 (RAOP), Chromecast, and OpenHome/UPnP/DLNA drivers.
 | :--- | :--- | :--- |
 | **Audio thread glitches / dropouts** | Audible pops, stutters under heavy UI or DB load | Zero allocations/locks/I/O on callback; `rtrb` SPSC ring buffers; stress-test scrolling 50k album grid while playing DSD256 + 131k-tap convolution. |
 | **Windows WASAPI Exclusive alignment failures** | Certain USB DACs refuse to open stream | Align buffers to `GetDevicePeriod`, handle `AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED` retry, gracefully fall back with explicit Signal Path badge. |
+| **Windows ASIO COM STA & driver resets** | Driver crashes, deadlocks, or silent streams on sample-rate / buffer-size change or cross-thread COM calls | Dedicate a single COM STA (`COINIT_APARTMENTTHREADED`) control thread per active ASIO driver; marshal `kAsioResetRequest` / `kAsioResyncRequest` callbacks off the real-time thread via atomic flags/channels for clean stop → re-init → restart; strictly zero allocations/locks inside `bufferSwitch`. |
 | **macOS Hog Mode leaks** | System audio stuck locked after crash/unplug | RAII drop guards, panic hooks, and `kAudioHardwarePropertyDevices` listener cleanup on sleep/unplug. |
 | **Linux ALSA `EBUSY` conflict** | Exclusive `hw:` fails when PipeWire holds device | Detect PipeWire automatically; support PipeWire dynamic rate-matching (`allowed-rates`) plus explicit ALSA `hw:` passthrough mode. |
 | **DSD + DSP mismatch** | Distortion or silence if DSP runs on 1-bit DSD | Automatically insert `DSD → f64 PCM` stage (plus optional `PCM → DSD` SDM) and surface every step in Signal Path. |

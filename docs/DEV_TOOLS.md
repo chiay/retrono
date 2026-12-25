@@ -16,7 +16,7 @@ Installation, verification, and uninstallation guide for all core, milestone-spe
 | **CMake** | M3 | Recommended | Builds native C sub-dependencies (e.g., `aubio`) when compiling from source. |
 | **FFmpeg (CLI)** | M3 | Recommended | Cross-checks `ebur128` LUFS/True Peak values (`±0.1 dB` gate) and generates test fixtures. |
 | **FFmpeg Dev Libraries (`vcpkg` / system dev)** | `--features ffmpeg` | Optional | Enables `ffmpeg-next` fallback decoder (`WavPack`, `APE`, `SACD ISO`, WMA, AC3/DTS, HLS). |
-| **Steinberg ASIO SDK** | `--features asio` (Windows) | Optional | Enables ASIO low-latency output backend on Windows. |
+| **Windows ASIO Driver (Runtime / Testing)** | M4+ (Windows) | Optional | Runtime only (e.g., DAC vendor driver or **FlexASIO** for local testing). No Steinberg ASIO SDK or `--features asio` flag is required (`azo` talks to COM directly). |
 | **PipeWire Dev Headers** | `--features pipewire` (Linux) | Optional | Enables `pipewire-rs` output backend with dynamic rate matching on Linux. |
 | **WiX Toolset / NSIS** | M7 (Windows) | Optional | Builds Windows `.msi` / `.exe` installers. |
 | **create-dmg** | M7 (macOS) | Optional | Builds Universal macOS `.dmg` disk images. |
@@ -278,22 +278,16 @@ Only required if building the optional `ffmpeg` fallback decoder (`WavPack`, `AP
   sudo apt-get autoremove -y
   ```
 
-### Steinberg ASIO SDK (`--features asio`, Windows only)
-Only required if building the optional ASIO output backend on Windows.
+### Windows ASIO Driver (Runtime / Testing, No SDK Required)
+Retrono uses the pure-Rust, MIT-licensed **`azo`** crate to communicate directly with Windows ASIO drivers over COM. **No Steinberg ASIO SDK download, `CPAL_ASIO_DIR`, or `--features asio` build flag is required.**
 
-**Install:**
-1. Download the ASIO SDK from Steinberg's developer site.
-2. Extract it to a path without spaces (e.g., `C:\sdk\asiosdk`).
-3. Point Cargo at the SDK:
-   ```powershell
-   [Environment]::SetEnvironmentVariable("CPAL_ASIO_DIR", "C:\sdk\asiosdk", "User")
-   ```
+At runtime on Windows, install your DAC manufacturer's ASIO driver. For local testing without dedicated ASIO hardware, you can optionally install a virtual ASIO driver such as **FlexASIO**:
+
+**Install (optional virtual driver for testing):**
+- Download the latest installer from the `dechamps/FlexASIO` GitHub releases page (or run `winget search FlexASIO` if available in your catalog).
 
 **Uninstall:**
-```powershell
-[Environment]::SetEnvironmentVariable("CPAL_ASIO_DIR", $null, "User")
-Remove-Item -Recurse -Force C:\sdk\asiosdk
-```
+- Remove via Windows **Settings → Apps → Installed apps** (or `winget uninstall FlexASIO`).
 
 ### PipeWire Dev Headers (`--features pipewire`, Linux only)
 Only required if building the optional `pipewire-rs` output backend on Linux.

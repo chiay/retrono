@@ -11,7 +11,7 @@ flowchart LR
     M0["M0: Foundation & CI (Done)"] --> M1["M1: Bit-Perfect Audio\n& Signal Path (Done)"]
     M1 --> M2["M2: Library Engine\n& Core UI (Done)"]
     M2 --> M3["M3: Analysis, Waveforms\n& Queue (Done)"]
-    M3 --> M4["M4: Retrono DSP\n& OPRA"]
+    M3 --> M4["M4: Retrono DSP, OPRA\n& Windows ASIO"]
     M4 --> M5["M5: Graph Metadata,\nClassical & Focus"]
     M5 --> M6["M6: Multi-Room,\nORAT & SlimProto"]
     M6 --> M7["M7: Polish, Packaging\n& Release"]
@@ -39,7 +39,7 @@ flowchart LR
   - `retrono-audio` with `symphonia` (FLAC, ALAC, WAV, AIFF, MP3, AAC, Ogg, Opus) + pure-Rust DSF/DFF parser and DoP v1.1 packer + optional feature-gated **`ffmpeg`** fallback decoder (`WavPack`, `APE`, `SACD ISO`, HLS).
   - Lock-free `rtrb` SPSC ring-buffer pipeline (Decoder → DSP passthrough → Callback) with zero callback allocations/locks.
   - Dual-decoder gapless playback + configurable Resync Delay (`0–5000 ms`).
-  - Direct OS exclusive backends behind `OutputBackend` (no `cpal` primary): Windows **`wasapi` Exclusive** (+ optional `asio` feature), macOS **`coreaudio-rs` Hog/Integer Mode**, Linux **`alsa` `hw:`** / **`pipewire-rs`**.
+  - Direct OS exclusive backends behind `OutputBackend` (no `cpal` primary): Windows **`wasapi` Exclusive & Shared** (ASIO promoted to first-class Windows backend in M4), macOS **`coreaudio-rs` Hog/Integer Mode**, Linux **`alsa` `hw:`** / **`pipewire-rs`**.
   - Live **Signal Path** state engine (4 exact color tiers: Purple / Blue / Green / Yellow) + bottom Playbar controls & Signal Path popover UI.
 - **Verification & Exit Criteria:**
   - Bit-exact verification against reference WAV/FLAC/DSF test fixtures (SHA-256 match on loopback/virtual sink).
@@ -80,8 +80,8 @@ flowchart LR
 
 ---
 
-## M4: Retrono DSP Suite (Precision Audio Control)
-**Goal:** Deliver studio-grade 64-bit `f64` per-zone signal processing with full OPRA headphone profile integration.
+## M4: Retrono DSP Suite, OPRA & Windows ASIO
+**Goal:** Deliver studio-grade 64-bit `f64` per-zone signal processing with full OPRA headphone profile integration and first-class Windows ASIO hardware output alongside WASAPI.
 
 - **Scope & Deliverables:**
   - `retrono-dsp` atomic-swap (`arc-swap`) 64-bit `f64` pipeline with coefficient ramping and TPDF dither/noise shaping on integer output.
@@ -95,10 +95,17 @@ flowchart LR
     7. **Crossfeed** (BS2B, Chu Moy, Jan Meier, Custom)
     8. **Procedural EQ** (configurable node/routing chain)
   - Per-zone DSP presets and live **Processing Speed (`XX.Xx`)** readout in Signal Path.
+  - **Windows ASIO Output Backend:**
+    - Pure-Rust, MIT-licensed COM-based Windows ASIO backend (`azo`, zero Steinberg SDK dependency) enabled by default alongside WASAPI behind `OutputBackend`.
+    - Unified Windows multi-backend device enumeration (`WASAPI` Exclusive/Shared + installed `ASIO` drivers via `HKLM\SOFTWARE\ASIO`) with backend badges in Device Picker & Audio Settings and seamless per-zone switching.
+    - Lock-free `rtrb` callback integration (zero allocations/locks), full ASIO PCM sample types (`Int16LSB`, `Int24LSB`, `Int32LSB`, `Float32LSB`, `Float64LSB`), automatic sample-rate switching + Resync Delay, **Native ASIO DSD** (`ASIOIoFormat` / `DSDInt8LSB1` / `DSDInt8MSB1`) + **DoP v1.1** fallback, `kAsioResetRequest` / buffer-size change recovery, and **Open ASIO Control Panel** action in Device Setup.
+    - Signal Path reporting: Purple (`Lossless`) on bit-perfect ASIO path, Blue (`Enhanced`) when DSP or Volume Leveling is active.
 - **Verification & Exit Criteria:**
   - Impulse-response and sine-sweep FFT tests match analytical magnitude/phase within `±0.05 dB`.
   - Live dragging of EQ nodes causes zero clicks/pops.
   - Processing speed telemetry accurately tracks real-time DSP load; DSD+DSP auto-conversion reports accurately in Signal Path.
+  - Windows Device Picker enumerates WASAPI and installed ASIO drivers concurrently and switches cleanly without leaks or audio glitches.
+  - Bit-exact PCM and Native DSD / DoP playback verified on an ASIO driver (physical DAC or virtual ASIO driver such as FlexASIO), including clean recovery from sample-rate changes and `kAsioResetRequest` callbacks.
 
 ---
 

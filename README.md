@@ -4,7 +4,7 @@ An open-source, free, local-first audiophile music player and media library writ
 
 ## Highlights
 
-- **Bit-Perfect Audio Playback** — Direct OS exclusive backends (`wasapi` Exclusive / optional ASIO on Windows, CoreAudio Hog/Integer on macOS, ALSA `hw:` / PipeWire on Linux), `symphonia` + pure-Rust DSF/DFF/DoP (+ optional `ffmpeg` fallback), lock-free ring buffers, and gapless playback.
+- **Bit-Perfect Audio Playback** — Direct OS exclusive backends (`wasapi` Exclusive & Shared + pure-Rust COM `ASIO` on Windows, CoreAudio Hog/Integer on macOS, ALSA `hw:` / PipeWire on Linux), `symphonia` + pure-Rust DSF/DFF/DoP (+ optional `ffmpeg` fallback), lock-free ring buffers, and gapless playback.
 - **Transparent Signal Path** — Color-coded bit-by-bit pipeline view (`Lossless`, `Enhanced`, `High Quality`, `Low Quality`) with live processing speed and clipping indicators.
 - **Retrono DSP (64-bit `f64`)** — Per-zone Headroom Management, Sample Rate Conversion (`rubato`), Parametric EQ, **OPRA** headphone profiles, partitioned FFT Convolution (`realfft`), Speaker Setup, Crossfeed, and Procedural EQ.
 - **Entity-Graph Library & Classical Modeling** — Embedded SQLite (`rusqlite` + `WAL` + `FTS5` + `sqlite-vec`), hyperlinked contributor Credits, classical Works/Performances grouping, and **Focus** faceted filtering with Bookmarks & Smart Playlists.
@@ -17,7 +17,7 @@ An open-source, free, local-first audiophile music player and media library writ
 - [x] **M1: Bit-Perfect Playback & Signal Path** ([#1](https://github.com/chiay/retrono/issues/1)) — `symphonia` + DSF/DFF/DoP decoders, lock-free pipeline, exclusive OS backends, Signal Path UI.
 - [x] **M2: Library Engine & Core Browsing UI** ([#2](https://github.com/chiay/retrono/issues/2)) — SQLite/FTS5/`sqlite-vec` schema, `lofty` + `notify` scanner, artwork cache, virtualized views, global search.
 - [x] **M3: Audio Analysis, Waveforms & Queue** ([#3](https://github.com/chiay/retrono/issues/3)) — `ebur128` + pure-Rust 23D acoustic vectors (`rustfft`), GPU waveform seekbar, Queue, Now Playing, Display Mode, profiles, OS media keys (`souvlaki`).
-- [ ] **M4: Retrono DSP Suite & OPRA** ([#4](https://github.com/chiay/retrono/issues/4)) — 64-bit DSP stages, interactive EQ plotter, OPRA catalog sync, convolution, live processing speed.
+- [ ] **M4: Retrono DSP Suite, OPRA & Windows ASIO** ([#4](https://github.com/chiay/retrono/issues/4)) — 64-bit DSP stages, interactive EQ plotter, OPRA catalog sync, convolution, live processing speed, and first-class Windows ASIO backend (PCM + Native DSD/DoP).
 - [ ] **M5: Graph Metadata, Classical & Focus** ([#5](https://github.com/chiay/retrono/issues/5)) — Open metadata enrichers, Credits, Compositions/Performances, Focus filters, Smart Playlists, Local Radio.
 - [ ] **M6: Multi-Room & Network Protocols** ([#6](https://github.com/chiay/retrono/issues/6)) — ORAT, SlimProto server, `retrono-server` / `retrono-bridge`, Zone Grouping & Transfer, WebSocket JSON-RPC API.
 - [ ] **M7: Polish, Packaging & Release** ([#7](https://github.com/chiay/retrono/issues/7)) — Backups/restore, tag editor, keybindings, Windows/macOS/Linux installers, QA pass.

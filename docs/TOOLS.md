@@ -20,7 +20,7 @@ This document lists the core, milestone-specific, packaging, and optional featur
 | **`create-dmg`** | M7 (macOS) | Building universal `.dmg` disk images | Packaging only |
 | **`cargo-deb` / `flatpak-builder`** | M7 (Linux) | Building `.deb` and Flatpak packages | Packaging only |
 | **FFmpeg Dev Libraries (`vcpkg` / system)** | Optional (`--features ffmpeg`) | `ffmpeg-next` fallback decoder (WavPack, APE, SACD ISO, HLS) | Optional |
-| **Steinberg ASIO SDK** | Optional (`--features asio`) | Windows ASIO hardware output backend | Optional (Windows) |
+| **Windows ASIO Driver (Runtime / Testing)** | M4+ (Windows) | Runtime DAC driver or optional FlexASIO for testing (no Steinberg SDK required; uses pure-Rust `azo` COM crate) | Runtime / Optional |
 | **`libpipewire-0.3-dev`** | Optional (`--features pipewire`) | Linux PipeWire output backend | Optional (Linux) |
 
 ---
@@ -426,28 +426,17 @@ sudo apt-get autoremove -y
 
 ---
 
-### 4.2 `--features asio` (Windows Steinberg ASIO SDK)
+### 4.2 Windows ASIO Driver (Runtime / Testing, No SDK Required)
 
-Needed only to build the optional Windows ASIO output backend.
+Retrono uses the pure-Rust, MIT-licensed **`azo`** crate to talk directly to Windows ASIO driver COM interfaces. **No Steinberg ASIO SDK download, `CPAL_ASIO_DIR`, or `--features asio` build flag is required.**
 
-**Install (PowerShell):**
-1. Download the Steinberg ASIO SDK archive from Steinberg's developer portal.
-2. Extract it to a path without spaces (e.g., `C:\sdks\asiosdk`).
-3. Set `CPAL_ASIO_DIR`:
-   ```powershell
-   [Environment]::SetEnvironmentVariable("CPAL_ASIO_DIR", "C:\sdks\asiosdk", "User")
-   ```
+At runtime on Windows, install your DAC manufacturer's ASIO driver. If you do not have ASIO hardware and want to test/verify the ASIO backend locally, you can optionally install **FlexASIO**:
 
-**Verify:**
-```powershell
-Test-Path "$env:CPAL_ASIO_DIR\common\asio.h"
-```
+**Install (optional virtual driver for testing):**
+- Download the latest installer from the `dechamps/FlexASIO` GitHub releases page (or check `winget search FlexASIO`).
 
-**Uninstall (PowerShell):**
-```powershell
-[Environment]::SetEnvironmentVariable("CPAL_ASIO_DIR", $null, "User")
-Remove-Item -Recurse -Force C:\sdks\asiosdk
-```
+**Uninstall:**
+- Remove **FlexASIO** via Windows **Settings → Apps → Installed apps** (or `winget uninstall FlexASIO`).
 
 ---
 
