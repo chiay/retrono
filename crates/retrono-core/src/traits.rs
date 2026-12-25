@@ -34,6 +34,17 @@ pub trait OutputBackend: Send {
     fn open(&mut self, format: AudioFormat, config: &OutputConfig) -> CoreResult<SignalStage>;
     /// Write interleaved MSB-aligned `i32` samples (returns frames written). Must not allocate on hot path.
     fn write_i32(&mut self, samples: &[i32], channels: usize) -> CoreResult<usize>;
+    fn supports_native_dsd(&self) -> bool {
+        false
+    }
+    fn write_dsd_bytes(&mut self, _bytes: &[u8], _channels: usize) -> CoreResult<usize> {
+        Ok(0)
+    }
+    fn open_control_panel(&self, _device_id: Option<&str>) -> CoreResult<()> {
+        Err(CoreError::Unsupported(
+            "control panel not supported by this backend".into(),
+        ))
+    }
     fn pause(&mut self) {}
     fn resume(&mut self) {}
     fn drain(&mut self);

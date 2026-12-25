@@ -26,5 +26,6 @@ pub fn route_icon(route: Route) -> IconName {
         Route::Search => IconName::Search,
         Route::NowPlaying => IconName::Maximize2,
         Route::DisplayMode => IconName::Monitor,
+        Route::Dsp => IconName::SlidersHorizontal,
     }
 }

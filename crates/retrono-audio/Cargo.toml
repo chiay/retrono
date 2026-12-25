@@ -12,6 +12,7 @@ asio = []
 pipewire = []
 
 [dependencies]
+arc-swap.workspace = true
 flume.workspace = true
 retrono-core.workspace = true
 retrono-dsp.workspace = true
@@ -19,6 +20,7 @@ rtrb.workspace = true
 symphonia.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
+azo = "0.6.1"
 wasapi = "0.28.0"
 
 [target.'cfg(target_os = "macos")'.dependencies]

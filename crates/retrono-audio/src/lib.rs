@@ -6,8 +6,9 @@ pub mod signal_path;
 use output::default_backend;
 use pipeline::{ActivePipeline, EngineCtrl};
 use retrono_core::{
-    CoreResult, DeviceInfo, OutputBackend, OutputConfig, PlaybackState, RepeatMode,
+    CoreResult, DeviceInfo, DspConfig, OutputBackend, OutputConfig, PlaybackState, RepeatMode,
 };
+use retrono_dsp::DspHandle;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -24,6 +25,7 @@ pub struct AudioEngine {
     repeat: RepeatMode,
     crossfade_secs: f32,
     leveling_gain_db: f32,
+    dsp_handle: DspHandle,
     config: OutputConfig,
     volume: f32,
     muted: bool,
@@ -56,12 +58,34 @@ impl AudioEngine {
             repeat: RepeatMode::Off,
             crossfade_secs: 0.0,
             leveling_gain_db: 0.0,
+            dsp_handle: DspHandle::default(),
             config: OutputConfig::default(),
             volume: 1.0,
             muted: false,
             backend_factory,
             on_update,
         }
+    }
+
+    pub fn dsp_handle(&self) -> DspHandle {
+        self.dsp_handle.clone()
+    }
+
+    pub fn dsp_config(&self) -> DspConfig {
+        (*self.dsp_handle.load()).clone()
+    }
+
+    pub fn set_dsp_config(&mut self, cfg: DspConfig) {
+        self.dsp_handle.update(cfg);
+        if let Some(pipeline) = &self.pipeline {
+            pipeline.send(EngineCtrl::RefreshDsp);
+        } else {
+            (self.on_update)(self.state());
+        }
+    }
+
+    pub fn open_control_panel(&self, device_id: Option<&str>) -> CoreResult<()> {
+        (self.backend_factory)().open_control_panel(device_id)
     }
 
     pub fn list_devices(&self) -> CoreResult<Vec<DeviceInfo>> {
@@ -233,6 +257,7 @@ impl AudioEngine {
             self.crossfade_secs,
             self.leveling_gain_db,
             self.repeat == RepeatMode::One,
+            self.dsp_handle.clone(),
             self.on_update.clone(),
         ));
     }

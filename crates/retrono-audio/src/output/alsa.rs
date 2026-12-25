@@ -38,6 +38,7 @@ impl OutputBackend for AlsaBackend {
                 is_default: false,
                 backend: "ALSA".into(),
                 supports_exclusive: true,
+                supports_control_panel: false,
             },
             DeviceInfo {
                 id: "default".into(),
@@ -45,6 +46,7 @@ impl OutputBackend for AlsaBackend {
                 is_default: true,
                 backend: "ALSA".into(),
                 supports_exclusive: false,
+                supports_control_panel: false,
             },
         ])
     }

@@ -1,0 +1,317 @@
+use audioadapter_buffers::direct::InterleavedSlice;
+use retrono_core::{SrcConfig, SrcSteepness};
+use rubato::{Fft, FixedSync, Resampler, WindowFunction};
+use std::f64::consts::PI;
+
+const SRC_CHUNK: usize = 1024;
+
+pub struct SrcStage {
+    in_rate: u32,
+    out_rate: u32,
+    channels: usize,
+    steepness: SrcSteepness,
+    resampler: Option<Fft<f64>>,
+    in_fifo: Vec<f64>,
+    in_block: Vec<f64>,
+    out_block: Vec<f64>,
+    out_accum: Vec<f64>,
+}
+
+impl Default for SrcStage {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SrcStage {
+    pub fn new() -> Self {
+        Self {
+            in_rate: 0,
+            out_rate: 0,
+            channels: 0,
+            steepness: SrcSteepness::Precise,
+            resampler: None,
+            in_fifo: Vec::with_capacity(SRC_CHUNK * 8),
+            in_block: Vec::new(),
+            out_block: Vec::new(),
+            out_accum: Vec::with_capacity(SRC_CHUNK * 16),
+        }
+    }
+
+    pub fn ensure(&mut self, in_rate: u32, out_rate: u32, channels: usize, cfg: &SrcConfig) {
+        let ch = channels.max(1);
+        if in_rate == out_rate || in_rate == 0 || out_rate == 0 {
+            self.resampler = None;
+            self.in_rate = in_rate;
+            self.out_rate = out_rate;
+            self.channels = ch;
+            self.in_fifo.clear();
+            return;
+        }
+        if self.in_rate == in_rate
+            && self.out_rate == out_rate
+            && self.channels == ch
+            && self.steepness == cfg.filter_steepness
+            && self.resampler.is_some()
+        {
+            return;
+        }
+        let window = match cfg.filter_steepness {
+            SrcSteepness::Smooth => WindowFunction::Hann,
+            SrcSteepness::Precise => WindowFunction::BlackmanHarris,
+            SrcSteepness::Steep => WindowFunction::BlackmanHarris2,
+        };
+        let sub_chunks = match cfg.filter_steepness {
+            SrcSteepness::Smooth => 4,
+            SrcSteepness::Precise => 2,
+            SrcSteepness::Steep => 1,
+        };
+        let rs = Fft::<f64>::new_custom(
+            in_rate as usize,
+            out_rate as usize,
+            SRC_CHUNK,
+            sub_chunks,
+            ch,
+            window,
+            FixedSync::Input,
+        )
+        .ok();
+        if let Some(ref r) = rs {
+            let need_in = r.input_frames_max() * ch;
+            let need_out = r.output_frames_max() * ch;
+            self.in_block.resize(need_in, 0.0);
+            self.out_block.resize(need_out, 0.0);
+        }
+        self.in_rate = in_rate;
+        self.out_rate = out_rate;
+        self.channels = ch;
+        self.steepness = cfg.filter_steepness;
+        self.in_fifo.clear();
+        self.resampler = rs;
+    }
+
+    pub fn process(&mut self, samples: &mut Vec<f64>, channels: usize, in_rate: u32, out_rate: u32, cfg: &SrcConfig) {
+        self.ensure(in_rate, out_rate, channels, cfg);
+        let Some(ref mut rs) = self.resampler else {
+            return;
+        };
+        let ch = channels.max(1);
+        self.in_fifo.extend_from_slice(samples);
+        self.out_accum.clear();
+
+        while self.in_fifo.len() >= rs.input_frames_next() * ch {
+            let need_frames = rs.input_frames_next();
+            let need_samples = need_frames * ch;
+            let out_cap_frames = rs.output_frames_next();
+            let out_cap_samples = out_cap_frames * ch;
+            if self.out_block.len() < out_cap_samples {
+                self.out_block.resize(out_cap_samples, 0.0);
+            }
+            self.in_block[..need_samples].copy_from_slice(&self.in_fifo[..need_samples]);
+
+            let in_ad = InterleavedSlice::new(&self.in_block[..need_samples], ch, need_frames);
+            let out_ad = InterleavedSlice::new_mut(&mut self.out_block[..out_cap_samples], ch, out_cap_frames);
+            if let (Ok(in_buf), Ok(mut out_buf)) = (in_ad, out_ad) {
+                if let Ok((_, out_written)) = rs.process_into_buffer(&in_buf, &mut out_buf, None) {
+                    self.out_accum.extend_from_slice(&self.out_block[..out_written * ch]);
+                }
+            }
+            self.in_fifo.drain(..need_samples);
+        }
+
+        samples.clear();
+        samples.extend_from_slice(&self.out_accum);
+    }
+
+    pub fn flush_all(&mut self, samples: &mut Vec<f64>) {
+        let Some(ref mut rs) = self.resampler else {
+            return;
+        };
+        let ch = self.channels.max(1);
+        if self.in_fifo.is_empty() {
+            return;
+        }
+        let rem_frames = self.in_fifo.len() / ch;
+        let need_frames = rs.input_frames_next();
+        let need_samples = need_frames * ch;
+        let out_cap_frames = rs.output_frames_next();
+        let out_cap_samples = out_cap_frames * ch;
+        if self.in_block.len() < need_samples {
+            self.in_block.resize(need_samples, 0.0);
+        }
+        if self.out_block.len() < out_cap_samples {
+            self.out_block.resize(out_cap_samples, 0.0);
+        }
+        let take = rem_frames.min(need_frames) * ch;
+        self.in_block[..take].copy_from_slice(&self.in_fifo[..take]);
+        self.in_block[take..need_samples].fill(0.0);
+        self.in_fifo.clear();
+        let idx = rubato::Indexing::new().partial_len(rem_frames.min(need_frames));
+        if let (Ok(in_buf), Ok(mut out_buf)) = (
+            InterleavedSlice::new(&self.in_block[..need_samples], ch, need_frames),
+            InterleavedSlice::new_mut(&mut self.out_block[..out_cap_samples], ch, out_cap_frames),
+        ) {
+            if let Ok((_, out_written)) = rs.process_into_buffer(&in_buf, &mut out_buf, Some(&idx)) {
+                samples.extend_from_slice(&self.out_block[..out_written * ch]);
+            }
+        }
+    }
+}
+
+/// Resample planar/interleaved `f64` buffer once (used for IR rate matching).
+pub fn resample_offline(input: &[f64], channels: usize, in_rate: u32, out_rate: u32) -> Vec<f64> {
+    if in_rate == out_rate || in_rate == 0 || out_rate == 0 || input.is_empty() {
+        return input.to_vec();
+    }
+    let ch = channels.max(1);
+    let mut stage = SrcStage::new();
+    let cfg = SrcConfig {
+        enabled: true,
+        filter_steepness: SrcSteepness::Steep,
+        ..Default::default()
+    };
+    let mut buf = input.to_vec();
+    let mut out = Vec::with_capacity((input.len() as f64 * out_rate as f64 / in_rate as f64) as usize + ch * 1024);
+    let step = SRC_CHUNK * ch * 2;
+    let mut pos = 0;
+    while pos < buf.len() {
+        let end = (pos + step).min(buf.len());
+        let mut chunk = buf[pos..end].to_vec();
+        stage.process(&mut chunk, ch, in_rate, out_rate, &cfg);
+        out.extend_from_slice(&chunk);
+        pos = end;
+    }
+    let mut tail = Vec::new();
+    stage.flush_all(&mut tail);
+    out.extend_from_slice(&tail);
+    buf.clear();
+    out
+}
+
+const DSD_TAPS: usize = 64;
+
+/// Pure-Rust windowed-sinc 16:1 FIR decimator converting MSB-first 1-bit DSD bytes into `f64` PCM.
+pub struct DsdToPcmDecimator {
+    taps: [f64; DSD_TAPS],
+    history: Vec<[f64; DSD_TAPS]>,
+    pos: usize,
+}
+
+impl Default for DsdToPcmDecimator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DsdToPcmDecimator {
+    pub fn new() -> Self {
+        let fc = 0.028; // normalized low-pass cutoff below Nyquist of 16:1 decimated stream
+        let mut taps = [0.0f64; DSD_TAPS];
+        let mid = (DSD_TAPS - 1) as f64 * 0.5;
+        let mut sum = 0.0;
+        for (i, tap) in taps.iter_mut().enumerate() {
+            let n = i as f64 - mid;
+            let sinc = if n.abs() < 1e-12 {
+                2.0 * fc
+            } else {
+                (2.0 * PI * fc * n).sin() / (PI * n)
+            };
+            let win = 0.42
+                - 0.5 * (2.0 * PI * i as f64 / (DSD_TAPS - 1) as f64).cos()
+                + 0.08 * (4.0 * PI * i as f64 / (DSD_TAPS - 1) as f64).cos();
+            *tap = sinc * win;
+            sum += *tap;
+        }
+        if sum.abs() > 1e-12 {
+            for t in &mut taps {
+                *t /= sum;
+            }
+        }
+        Self {
+            taps,
+            history: Vec::new(),
+            pos: 0,
+        }
+    }
+
+    pub fn decimate_to_f64(&mut self, dsd_bytes: &[u8], channels: usize, out: &mut Vec<f64>) {
+        let ch = channels.max(1);
+        if self.history.len() != ch {
+            self.history.resize(ch, [0.0; DSD_TAPS]);
+            self.pos = 0;
+        }
+        let pair_stride = ch * 2;
+        let out_frames = dsd_bytes.len() / pair_stride;
+        out.clear();
+        out.reserve(out_frames * ch);
+
+        for f in 0..out_frames {
+            let base = f * pair_stride;
+            for b_idx in 0..2 {
+                let row = base + b_idx * ch;
+                for bit in (0..8).rev() {
+                    for c in 0..ch {
+                        let s = if (dsd_bytes[row + c] >> bit) & 1 == 1 {
+                            1.0
+                        } else {
+                            -1.0
+                        };
+                        self.history[c][self.pos] = s;
+                    }
+                    self.pos = (self.pos + 1) % DSD_TAPS;
+                }
+            }
+            for c in 0..ch {
+                let mut acc = 0.0;
+                for (k, &tap) in self.taps.iter().enumerate() {
+                    let idx = (self.pos + DSD_TAPS - 1 - k) % DSD_TAPS;
+                    acc += self.history[c][idx] * tap;
+                }
+                out.push(acc.clamp(-1.0, 1.0));
+            }
+        }
+    }
+}
+
+/// 2nd-order Sigma-Delta Modulator converting normalized `f64` PCM into MSB-first 1-bit DSD bytes.
+#[derive(Debug, Clone, Default)]
+pub struct SdmModulator {
+    states: Vec<(f64, f64, f64)>,
+}
+
+impl SdmModulator {
+    pub fn modulate_to_dsd(&mut self, pcm: &[f64], channels: usize, osr: usize, out: &mut Vec<u8>) {
+        let ch = channels.max(1);
+        if self.states.len() != ch {
+            self.states.resize(ch, (0.0, 0.0, 0.0));
+        }
+        let osr = osr.max(8);
+        let frames = pcm.len() / ch;
+        let total_bits = frames * osr;
+        let out_bytes_per_ch = total_bits / 8;
+        out.clear();
+        out.reserve(out_bytes_per_ch * ch);
+
+        let mut acc_bytes = vec![0u8; ch];
+        let mut bit_count = 0usize;
+        for f in 0..frames {
+            for _ in 0..osr {
+                for c in 0..ch {
+                    let x = (pcm[f * ch + c] * 0.5).clamp(-0.5, 0.5);
+                    let (i1, i2, q_prev) = &mut self.states[c];
+                    *i1 += x - *q_prev;
+                    *i2 += *i1 - *q_prev;
+                    let q = if *i2 >= 0.0 { 1.0 } else { -1.0 };
+                    *q_prev = q;
+                    acc_bytes[c] = (acc_bytes[c] << 1) | if q > 0.0 { 1 } else { 0 };
+                }
+                bit_count += 1;
+                if bit_count == 8 {
+                    out.extend_from_slice(&acc_bytes);
+                    acc_bytes.fill(0);
+                    bit_count = 0;
+                }
+            }
+        }
+    }
+}

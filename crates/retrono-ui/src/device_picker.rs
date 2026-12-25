@@ -1,16 +1,27 @@
 use crate::{icons::icon, theme::Palette};
 use gpui_kit::{assets::IconName, prelude::FluentBuilder, *};
-use retrono_core::{DeviceInfo, OutputConfig, OutputMode};
+use retrono_core::{DeviceInfo, DsdStrategy, OutputConfig, OutputMode};
 
 const RESYNC_PRESETS_MS: &[u32] = &[0, 100, 500, 1000];
+const ASIO_BUFFERS: &[Option<u32>] = &[None, Some(128), Some(256), Some(512), Some(1024)];
 
 pub fn render_device_picker(
     devices: &[DeviceInfo],
     config: &OutputConfig,
     palette: Palette,
     on_select: impl Fn(OutputConfig, &mut Window, &mut App) + Clone + 'static,
+    on_open_asio_panel: impl Fn(Option<String>, &mut Window, &mut App) + Clone + 'static,
     on_close: impl Fn(&mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
+    let active_dev = devices.iter().find(|dev| {
+        config.device_id.as_deref() == Some(dev.id.as_str())
+            || (config.device_id.is_none() && dev.is_default)
+    });
+    let is_asio = active_dev.is_some_and(|d| d.supports_control_panel)
+        || config
+            .device_id
+            .as_deref()
+            .is_some_and(|id| id.starts_with("asio:"));
     let mut list = div()
         .id("dp-device-list")
         .flex()
@@ -197,19 +208,123 @@ pub fn render_device_picker(
                 .justify_between()
                 .w_full()
                 .gap_2()
-                .child(div().text_xs().text_color(palette.text_secondary).child("Mode"))
                 .child(
                     div()
-                        .flex()
-                        .flex_shrink_0()
-                        .gap_1()
-                        .child(mode_btn("mode-excl", "Exclusive", config.mode == OutputMode::Exclusive, palette, move |w, cx| {
-                            cb_excl(excl_cfg.clone(), w, cx);
-                        }))
-                        .child(mode_btn("mode-shared", "Shared", config.mode == OutputMode::Shared, palette, move |w, cx| {
-                            cb_shared(shared_cfg.clone(), w, cx);
-                        })),
-                ),
+                        .text_xs()
+                        .text_color(palette.text_secondary)
+                        .child(if is_asio { "ASIO Buffer" } else { "Mode" }),
+                )
+                .when(!is_asio, |el| {
+                    el.child(
+                        div()
+                            .flex()
+                            .flex_shrink_0()
+                            .gap_1()
+                            .child(mode_btn(
+                                "mode-excl",
+                                "Exclusive",
+                                config.mode == OutputMode::Exclusive,
+                                palette,
+                                move |w, cx| {
+                                    cb_excl(excl_cfg.clone(), w, cx);
+                                },
+                            ))
+                            .child(mode_btn(
+                                "mode-shared",
+                                "Shared",
+                                config.mode == OutputMode::Shared,
+                                palette,
+                                move |w, cx| {
+                                    cb_shared(shared_cfg.clone(), w, cx);
+                                },
+                            )),
+                    )
+                })
+                .when(is_asio, |el| {
+                    let mut buf_row = div().flex().flex_shrink_0().gap_1();
+                    for (bi, &bs) in ASIO_BUFFERS.iter().enumerate() {
+                        let active = config.asio_buffer_size == bs;
+                        let next = OutputConfig {
+                            asio_buffer_size: bs,
+                            ..config.clone()
+                        };
+                        let cb = on_select.clone();
+                        let label = match bs {
+                            None => "Auto",
+                            Some(128) => "128",
+                            Some(256) => "256",
+                            Some(512) => "512",
+                            _ => "1024",
+                        };
+                        buf_row = buf_row.child(mode_btn(
+                            match bi {
+                                0 => "asio-b0",
+                                1 => "asio-b1",
+                                2 => "asio-b2",
+                                3 => "asio-b3",
+                                _ => "asio-b4",
+                            },
+                            label,
+                            active,
+                            palette,
+                            move |w, cx| cb(next.clone(), w, cx),
+                        ));
+                    }
+                    el.child(buf_row)
+                }),
+        )
+        .when(is_asio, |el| {
+            let dev_id = config.device_id.clone();
+            let cb_panel = on_open_asio_panel.clone();
+            el.child(
+                div()
+                    .id("asio-control-panel")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .py_1p5()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .bg(palette.bg_sidebar)
+                    .border_1()
+                    .border_color(palette.border_subtle)
+                    .text_xs()
+                    .text_color(palette.accent_primary)
+                    .hover(|s| s.bg(palette.bg_hover))
+                    .on_click(move |_, w, cx| cb_panel(dev_id.clone(), w, cx))
+                    .child("Open ASIO Control Panel"),
+            )
+        })
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .w_full()
+                .gap_2()
+                .child(div().text_xs().text_color(palette.text_secondary).child("DSD"))
+                .child({
+                    let mut dsd_row = div().flex().flex_shrink_0().gap_1();
+                    for (id, label, strat) in [
+                        ("dsd-nat", "Native", DsdStrategy::Native),
+                        ("dsd-dop", "DoP", DsdStrategy::DoP),
+                        ("dsd-pcm", "PCM", DsdStrategy::ConvertToPcm),
+                    ] {
+                        let next = OutputConfig {
+                            dsd_strategy: strat,
+                            ..config.clone()
+                        };
+                        let cb = on_select.clone();
+                        dsd_row = dsd_row.child(mode_btn(
+                            id,
+                            label,
+                            config.dsd_strategy == strat,
+                            palette,
+                            move |w, cx| cb(next.clone(), w, cx),
+                        ));
+                    }
+                    dsd_row
+                }),
         )
         .child(
             div()

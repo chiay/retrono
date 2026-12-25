@@ -13,6 +13,7 @@ pub fn render_playbar(
     palette: Palette,
     hover_ratio: Option<f32>,
     queue_open: bool,
+    dsp_active: bool,
     on_toggle_play: impl Fn(&mut Window, &mut App) + 'static,
     on_prev: impl Fn(&mut Window, &mut App) + 'static,
     on_next: impl Fn(&mut Window, &mut App) + 'static,
@@ -21,6 +22,7 @@ pub fn render_playbar(
     on_open_now_playing: impl Fn(&mut Window, &mut App) + 'static,
     on_open_display: impl Fn(&mut Window, &mut App) + 'static,
     on_toggle_queue: impl Fn(&mut Window, &mut App) + 'static,
+    on_open_dsp: impl Fn(&mut Window, &mut App) + 'static,
     on_toggle_mute: impl Fn(&mut Window, &mut App) + 'static,
     on_toggle_signal_path: impl Fn(&mut Window, &mut App) + 'static,
     on_toggle_devices: impl Fn(&mut Window, &mut App) + 'static,
@@ -180,6 +182,45 @@ pub fn render_playbar(
                         .on_click(move |_, w, cx| on_toggle_signal_path(w, cx))
                         .child(div().size(px(8.0)).rounded_full().bg(led_color))
                         .child(icon(IconName::AudioWaveform, 14.0, palette.text_primary)),
+                )
+                .child(
+                    div()
+                        .id("pb-dsp")
+                        .relative()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(28.0))
+                        .rounded_md()
+                        .cursor_pointer()
+                        .when(dsp_active, |el| el.bg(palette.accent_primary))
+                        .when(!dsp_active, |el| {
+                            el.bg(palette.bg_surface)
+                                .border_1()
+                                .border_color(palette.border_subtle)
+                                .hover(|s| s.bg(palette.bg_hover))
+                        })
+                        .on_click(move |_, w, cx| on_open_dsp(w, cx))
+                        .child(icon(
+                            IconName::SlidersHorizontal,
+                            14.0,
+                            if dsp_active {
+                                rgb(0xFFFFFF)
+                            } else {
+                                palette.text_primary
+                            },
+                        ))
+                        .when(playback.signal_path.clipping, |el| {
+                            el.child(
+                                div()
+                                    .absolute()
+                                    .top(px(2.0))
+                                    .right(px(2.0))
+                                    .size(px(6.0))
+                                    .rounded_full()
+                                    .bg(rgb(0xF04E58)),
+                            )
+                        }),
                 )
                 .child(
                     div()

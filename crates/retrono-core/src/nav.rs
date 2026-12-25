@@ -22,6 +22,7 @@ pub enum Route {
     Search,
     NowPlaying,
     DisplayMode,
+    Dsp,
 }
 
 impl Route {
@@ -46,6 +47,7 @@ impl Route {
             Self::Search => "Search",
             Self::NowPlaying => "Now Playing",
             Self::DisplayMode => "Display",
+            Self::Dsp => "DSP",
         }
     }
 
@@ -70,6 +72,7 @@ impl Route {
             Self::Search => 16,
             Self::NowPlaying => 17,
             Self::DisplayMode => 18,
+            Self::Dsp => 19,
         }
     }
 }

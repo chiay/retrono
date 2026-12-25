@@ -86,6 +86,8 @@ pub struct DeviceInfo {
     pub is_default: bool,
     pub backend: String,
     pub supports_exclusive: bool,
+    #[serde(default)]
+    pub supports_control_panel: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,6 +96,8 @@ pub struct OutputConfig {
     pub mode: OutputMode,
     pub dsd_strategy: DsdStrategy,
     pub resync_delay_ms: u32,
+    #[serde(default)]
+    pub asio_buffer_size: Option<u32>,
 }
 
 impl Default for OutputConfig {
@@ -103,6 +107,7 @@ impl Default for OutputConfig {
             mode: OutputMode::Exclusive,
             dsd_strategy: DsdStrategy::DoP,
             resync_delay_ms: 0,
+            asio_buffer_size: None,
         }
     }
 }

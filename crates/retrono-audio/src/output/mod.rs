@@ -1,9 +1,13 @@
+#[cfg(target_os = "windows")]
+pub mod asio;
 #[cfg(target_os = "linux")]
 pub mod alsa;
 #[cfg(target_os = "macos")]
 pub mod coreaudio;
 #[cfg(target_os = "windows")]
 pub mod wasapi;
+#[cfg(target_os = "windows")]
+pub mod windows;
 
 use retrono_core::{
     AudioFormat, CoreResult, DeviceInfo, OutputBackend, OutputConfig, OutputMode, SignalQuality,
@@ -14,7 +18,7 @@ use std::sync::{Arc, Mutex};
 pub fn default_backend() -> Box<dyn OutputBackend> {
     #[cfg(target_os = "windows")]
     {
-        Box::new(wasapi::WasapiBackend::new())
+        Box::new(windows::WindowsMultiBackend::new())
     }
     #[cfg(target_os = "macos")]
     {
@@ -71,6 +75,7 @@ impl OutputBackend for LoopbackSink {
             is_default: true,
             backend: "Loopback".into(),
             supports_exclusive: true,
+            supports_control_panel: false,
         }])
     }
 

@@ -269,6 +269,7 @@ impl retrono_core::OutputBackend for WasapiBackend {
                 is_default,
                 backend: "WASAPI".into(),
                 supports_exclusive: true,
+                supports_control_panel: false,
             });
         }
         Ok(out)

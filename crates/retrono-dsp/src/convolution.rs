@@ -1,0 +1,391 @@
+use crate::src::resample_offline;
+use realfft::{ComplexToReal, RealFftPlanner, RealToComplex, num_complex::Complex};
+use retrono_core::{CoreError, CoreResult};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+const BLOCK_SIZE: usize = 1024;
+const FFT_SIZE: usize = BLOCK_SIZE * 2;
+const COMPLEX_BINS: usize = FFT_SIZE / 2 + 1;
+
+#[derive(Debug, Clone)]
+pub struct ImpulseResponse {
+    pub sample_rate: u32,
+    pub channels: usize,
+    /// Matrix entries in `[out_ch][in_ch]`, each storing normalized `f64` taps.
+    /// Length 1 = mono shared, 2 = dual mono (L, R), 4 = true stereo (LL, LR, RL, RR).
+    pub taps: Vec<Vec<f64>>,
+    pub gain_db: f64,
+}
+
+pub fn load_ir_from_path(path: &Path, target_rate: u32, true_stereo: bool) -> CoreResult<ImpulseResponse> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "wav" => load_ir_wav_file(path, target_rate, true_stereo),
+        "cfg" => load_ir_cfg(path, target_rate, true_stereo),
+        "zip" => load_ir_zip(path, target_rate, true_stereo),
+        _ => Err(CoreError::Unsupported(format!(
+            "unsupported IR file format: .{ext}"
+        ))),
+    }
+}
+
+fn load_ir_wav_bytes(bytes: &[u8], target_rate: u32, true_stereo: bool) -> CoreResult<ImpulseResponse> {
+    let mut reader = hound::WavReader::new(std::io::Cursor::new(bytes))
+        .map_err(|e| CoreError::Backend(format!("IR wav read: {e}")))?;
+    let spec = reader.spec();
+    let ch = spec.channels.max(1) as usize;
+    let interleaved: Vec<f64> = match spec.sample_format {
+        hound::SampleFormat::Float => reader
+            .samples::<f32>()
+            .map(|s| s.unwrap_or(0.0) as f64)
+            .collect(),
+        hound::SampleFormat::Int => {
+            let max_val = ((1i64 << (spec.bits_per_sample.saturating_sub(1).max(1))) - 1) as f64;
+            reader
+                .samples::<i32>()
+                .map(|s| s.unwrap_or(0) as f64 / max_val)
+                .collect()
+        }
+    };
+    let resampled = if target_rate > 0 && spec.sample_rate != target_rate {
+        resample_offline(&interleaved, ch, spec.sample_rate, target_rate)
+    } else {
+        interleaved
+    };
+    let out_sr = if target_rate > 0 { target_rate } else { spec.sample_rate };
+    let frames = resampled.len() / ch;
+    let mut deinter = vec![Vec::with_capacity(frames); ch];
+    for f in resampled.chunks_exact(ch) {
+        for (c, &v) in f.iter().enumerate() {
+            deinter[c].push(v);
+        }
+    }
+    let taps = if ch >= 4 && true_stereo {
+        deinter.into_iter().take(4).collect()
+    } else if ch >= 2 {
+        deinter.into_iter().take(2).collect()
+    } else {
+        deinter
+    };
+    Ok(ImpulseResponse {
+        sample_rate: out_sr,
+        channels: taps.len(),
+        taps,
+        gain_db: 0.0,
+    })
+}
+
+fn load_ir_wav_file(path: &Path, target_rate: u32, true_stereo: bool) -> CoreResult<ImpulseResponse> {
+    let bytes = std::fs::read(path)?;
+    load_ir_wav_bytes(&bytes, target_rate, true_stereo)
+}
+
+fn load_ir_cfg(path: &Path, target_rate: u32, true_stereo: bool) -> CoreResult<ImpulseResponse> {
+    let text = std::fs::read_to_string(path)?;
+    let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let mut wav_paths: Vec<PathBuf> = Vec::new();
+    let mut gain_db = 0.0f64;
+
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        if lower.contains(".wav") {
+            let candidate = line
+                .split_whitespace()
+                .find(|t| t.to_ascii_lowercase().ends_with(".wav"))
+                .unwrap_or(line)
+                .trim_matches('"');
+            let p = Path::new(candidate);
+            wav_paths.push(if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                base_dir.join(p)
+            });
+        } else if let Some(rest) = lower.strip_prefix("gain") {
+            if let Some(v) = rest.split_whitespace().next().and_then(|s| s.parse::<f64>().ok()) {
+                gain_db = v;
+            }
+        }
+    }
+    let first = wav_paths
+        .first()
+        .ok_or_else(|| CoreError::Unsupported("REW .cfg contains no .wav IR reference".into()))?;
+    let mut ir = load_ir_wav_file(first, target_rate, true_stereo)?;
+    ir.gain_db = gain_db;
+    Ok(ir)
+}
+
+fn load_ir_zip(path: &Path, target_rate: u32, true_stereo: bool) -> CoreResult<ImpulseResponse> {
+    let file = std::fs::File::open(path)?;
+    let mut archive = zip::ZipArchive::new(file)
+        .map_err(|e| CoreError::Backend(format!("IR zip open: {e}")))?;
+
+    let mut best_idx: Option<usize> = None;
+    let mut best_score = u32::MAX;
+    for i in 0..archive.len() {
+        let Ok(entry) = archive.by_index(i) else {
+            continue;
+        };
+        let Ok(raw_name) = entry.name() else {
+            continue;
+        };
+        let name = raw_name.to_ascii_lowercase();
+        if !name.ends_with(".wav") {
+            continue;
+        }
+        let mut score = 100_000u32;
+        if target_rate > 0 {
+            let rate_str = target_rate.to_string();
+            let khz_str = format!("{}k", target_rate / 1000);
+            if name.contains(&rate_str) || name.contains(&khz_str) {
+                score = 0;
+            } else {
+                score = 10_000;
+            }
+        }
+        if score < best_score {
+            best_score = score;
+            best_idx = Some(i);
+        }
+    }
+
+    let idx = best_idx
+        .ok_or_else(|| CoreError::Unsupported("IR zip contains no .wav file".into()))?;
+    let mut entry = archive
+        .by_index(idx)
+        .map_err(|e| CoreError::Backend(format!("IR zip entry: {e}")))?;
+    let mut bytes = Vec::with_capacity(entry.size() as usize);
+    entry.read_to_end(&mut bytes)?;
+    load_ir_wav_bytes(&bytes, target_rate, true_stereo)
+}
+
+struct PartitionedFilter {
+    ir_parts: Vec<Vec<Complex<f64>>>,
+    fdl: Vec<Vec<Complex<f64>>>,
+    fdl_pos: usize,
+}
+
+impl PartitionedFilter {
+    fn from_taps(taps: &[f64], fft: &Arc<dyn RealToComplex<f64>>, scratch: &mut [Complex<f64>]) -> Self {
+        let n_parts = taps.len().div_ceil(BLOCK_SIZE).max(1);
+        let mut ir_parts = Vec::with_capacity(n_parts);
+        let mut time_buf = vec![0.0f64; FFT_SIZE];
+        for p in 0..n_parts {
+            time_buf.fill(0.0);
+            let start = p * BLOCK_SIZE;
+            if start < taps.len() {
+                let end = (start + BLOCK_SIZE).min(taps.len());
+                time_buf[..end - start].copy_from_slice(&taps[start..end]);
+            }
+            let mut spec = vec![Complex::new(0.0, 0.0); COMPLEX_BINS];
+            let _ = fft.process_with_scratch(&mut time_buf, &mut spec, scratch);
+            ir_parts.push(spec);
+        }
+        let fdl = vec![vec![Complex::new(0.0, 0.0); COMPLEX_BINS]; n_parts];
+        Self {
+            ir_parts,
+            fdl,
+            fdl_pos: 0,
+        }
+    }
+
+    fn process_spectrum(&mut self, in_spec: &[Complex<f64>], accum_spec: &mut [Complex<f64>]) {
+        let n_parts = self.ir_parts.len();
+        self.fdl[self.fdl_pos].copy_from_slice(in_spec);
+        for p in 0..n_parts {
+            let fdl_idx = (self.fdl_pos + n_parts - p) % n_parts;
+            let x = &self.fdl[fdl_idx];
+            let h = &self.ir_parts[p];
+            for k in 0..COMPLEX_BINS {
+                accum_spec[k] += x[k] * h[k];
+            }
+        }
+        self.fdl_pos = (self.fdl_pos + 1) % n_parts;
+    }
+}
+
+/// Uniform partitioned overlap-save FFT convolver (zero allocations during `process`).
+pub struct PartitionedConvolver {
+    fft: Arc<dyn RealToComplex<f64>>,
+    ifft: Arc<dyn ComplexToReal<f64>>,
+    fft_scratch: Vec<Complex<f64>>,
+    ifft_scratch: Vec<Complex<f64>>,
+    filters: Vec<PartitionedFilter>, // 1=mono, 2=(L,R), 4=(LL,LR,RL,RR)
+    in_fifo_l: Vec<f64>,
+    in_fifo_r: Vec<f64>,
+    prev_l: Vec<f64>,
+    prev_r: Vec<f64>,
+    time_buf: Vec<f64>,
+    spec_l: Vec<Complex<f64>>,
+    spec_r: Vec<Complex<f64>>,
+    out_spec_l: Vec<Complex<f64>>,
+    out_spec_r: Vec<Complex<f64>>,
+    out_fifo_l: Vec<f64>,
+    out_fifo_r: Vec<f64>,
+    inv_fft_scale: f64,
+    gain_lin: f64,
+    loaded_path: Option<PathBuf>,
+    loaded_rate: u32,
+    loaded_true_stereo: bool,
+}
+
+impl PartitionedConvolver {
+    pub fn from_ir(ir: &ImpulseResponse, extra_gain_db: f64) -> Self {
+        let mut planner = RealFftPlanner::<f64>::new();
+        let fft = planner.plan_fft_forward(FFT_SIZE);
+        let ifft = planner.plan_fft_inverse(FFT_SIZE);
+        let mut fft_scratch = fft.make_scratch_vec();
+        let ifft_scratch = ifft.make_scratch_vec();
+
+        let filters: Vec<PartitionedFilter> = ir
+            .taps
+            .iter()
+            .map(|t| PartitionedFilter::from_taps(t, &fft, &mut fft_scratch))
+            .collect();
+
+        Self {
+            fft,
+            ifft,
+            fft_scratch,
+            ifft_scratch,
+            filters,
+            in_fifo_l: Vec::with_capacity(BLOCK_SIZE * 4),
+            in_fifo_r: Vec::with_capacity(BLOCK_SIZE * 4),
+            prev_l: vec![0.0; BLOCK_SIZE],
+            prev_r: vec![0.0; BLOCK_SIZE],
+            time_buf: vec![0.0; FFT_SIZE],
+            spec_l: vec![Complex::new(0.0, 0.0); COMPLEX_BINS],
+            spec_r: vec![Complex::new(0.0, 0.0); COMPLEX_BINS],
+            out_spec_l: vec![Complex::new(0.0, 0.0); COMPLEX_BINS],
+            out_spec_r: vec![Complex::new(0.0, 0.0); COMPLEX_BINS],
+            out_fifo_l: Vec::with_capacity(BLOCK_SIZE * 4),
+            out_fifo_r: Vec::with_capacity(BLOCK_SIZE * 4),
+            inv_fft_scale: 1.0 / FFT_SIZE as f64,
+            gain_lin: 10_f64.powf((ir.gain_db + extra_gain_db) / 20.0),
+            loaded_path: None,
+            loaded_rate: ir.sample_rate,
+            loaded_true_stereo: ir.channels >= 4,
+        }
+    }
+
+    pub fn load_file(path: &Path, sample_rate: u32, extra_gain_db: f64, true_stereo: bool) -> CoreResult<Self> {
+        let ir = load_ir_from_path(path, sample_rate, true_stereo)?;
+        let mut conv = Self::from_ir(&ir, extra_gain_db);
+        conv.loaded_path = Some(path.to_path_buf());
+        conv.loaded_rate = sample_rate;
+        conv.loaded_true_stereo = true_stereo;
+        Ok(conv)
+    }
+
+    pub fn matches(&self, path: &Path, sample_rate: u32, true_stereo: bool) -> bool {
+        self.loaded_path.as_deref() == Some(path)
+            && self.loaded_rate == sample_rate
+            && self.loaded_true_stereo == true_stereo
+    }
+
+    pub fn set_extra_gain_db(&mut self, gain_db: f64) {
+        self.gain_lin = 10_f64.powf(gain_db / 20.0);
+    }
+
+    pub fn process(&mut self, samples: &mut [f64], channels: usize) {
+        if self.filters.is_empty() {
+            return;
+        }
+        let ch = channels.max(1);
+        for frame in samples.chunks_exact(ch) {
+            self.in_fifo_l.push(frame[0]);
+            self.in_fifo_r.push(if ch >= 2 { frame[1] } else { frame[0] });
+        }
+
+        while self.in_fifo_l.len() >= BLOCK_SIZE {
+            // Forward FFT Left
+            self.time_buf[..BLOCK_SIZE].copy_from_slice(&self.prev_l);
+            self.time_buf[BLOCK_SIZE..].copy_from_slice(&self.in_fifo_l[..BLOCK_SIZE]);
+            self.prev_l.copy_from_slice(&self.in_fifo_l[..BLOCK_SIZE]);
+            let _ = self.fft.process_with_scratch(&mut self.time_buf, &mut self.spec_l, &mut self.fft_scratch);
+
+            // Forward FFT Right
+            self.time_buf[..BLOCK_SIZE].copy_from_slice(&self.prev_r);
+            self.time_buf[BLOCK_SIZE..].copy_from_slice(&self.in_fifo_r[..BLOCK_SIZE]);
+            self.prev_r.copy_from_slice(&self.in_fifo_r[..BLOCK_SIZE]);
+            let _ = self.fft.process_with_scratch(&mut self.time_buf, &mut self.spec_r, &mut self.fft_scratch);
+
+            self.out_spec_l.fill(Complex::new(0.0, 0.0));
+            self.out_spec_r.fill(Complex::new(0.0, 0.0));
+
+            match self.filters.len() {
+                1 => {
+                    self.filters[0].process_spectrum(&self.spec_l, &mut self.out_spec_l);
+                    for k in 0..COMPLEX_BINS {
+                        self.out_spec_r[k] = self.out_spec_l[k];
+                    }
+                }
+                2 | 3 => {
+                    self.filters[0].process_spectrum(&self.spec_l, &mut self.out_spec_l);
+                    self.filters[1].process_spectrum(&self.spec_r, &mut self.out_spec_r);
+                }
+                _ => {
+                    // True-stereo 4-ch matrix: [LL, LR, RL, RR]
+                    self.filters[0].process_spectrum(&self.spec_l, &mut self.out_spec_l);
+                    self.filters[1].process_spectrum(&self.spec_l, &mut self.out_spec_r);
+                    self.filters[2].process_spectrum(&self.spec_r, &mut self.out_spec_l);
+                    self.filters[3].process_spectrum(&self.spec_r, &mut self.out_spec_r);
+                }
+            }
+
+            // Inverse FFT Left
+            let _ = self.ifft.process_with_scratch(&mut self.out_spec_l, &mut self.time_buf, &mut self.ifft_scratch);
+            for &v in &self.time_buf[BLOCK_SIZE..] {
+                self.out_fifo_l.push(v * self.inv_fft_scale * self.gain_lin);
+            }
+            // Inverse FFT Right
+            let _ = self.ifft.process_with_scratch(&mut self.out_spec_r, &mut self.time_buf, &mut self.ifft_scratch);
+            for &v in &self.time_buf[BLOCK_SIZE..] {
+                self.out_fifo_r.push(v * self.inv_fft_scale * self.gain_lin);
+            }
+
+            self.in_fifo_l.drain(..BLOCK_SIZE);
+            self.in_fifo_r.drain(..BLOCK_SIZE);
+        }
+
+        let avail = self.out_fifo_l.len().min(self.out_fifo_r.len());
+        let want_frames = samples.len() / ch;
+        let emit = avail.min(want_frames);
+        for f in 0..emit {
+            let base = f * ch;
+            samples[base] = self.out_fifo_l[f];
+            if ch >= 2 {
+                samples[base + 1] = self.out_fifo_r[f];
+            }
+        }
+        if emit < want_frames {
+            for f in emit..want_frames {
+                let base = f * ch;
+                samples[base] = 0.0;
+                if ch >= 2 {
+                    samples[base + 1] = 0.0;
+                }
+            }
+        }
+        if emit > 0 {
+            self.out_fifo_l.drain(..emit);
+            self.out_fifo_r.drain(..emit);
+        }
+    }
+
+    pub fn flush_remaining(&mut self, channels: usize, out: &mut Vec<f64>) {
+        let zeros = vec![0.0f64; BLOCK_SIZE * channels.max(1)];
+        let mut tmp = zeros;
+        self.process(&mut tmp, channels);
+        out.extend_from_slice(&tmp);
+    }
+}

@@ -1,5 +1,6 @@
 pub mod analysis;
 pub mod audio;
+pub mod dsp;
 pub mod events;
 pub mod library;
 pub mod nav;
@@ -14,6 +15,12 @@ pub use analysis::{
 pub use audio::{
     AudioFormat, Codec, DeviceInfo, DsdStrategy, OutputConfig, OutputMode, PlaybackState,
     SampleEncoding, SignalPath, SignalQuality, SignalStage, TrackMeta,
+};
+pub use dsp::{
+    ConvolutionConfig, CrossfeedConfig, CrossfeedPreset, DspConfig, DspPreset, DspStageKind,
+    HeadroomConfig, OpraEqConfig, OpraProfile, ParametricEqConfig, PeQBand, PeQChannel,
+    PeQFilterType, ProceduralEqConfig, ProceduralNode, SpeakerSetupConfig, SrcConfig, SrcMode,
+    SrcPhase, SrcSteepness,
 };
 pub use events::{CoreCommand, CoreEvent};
 pub use library::{

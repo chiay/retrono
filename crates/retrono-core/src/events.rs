@@ -2,6 +2,7 @@ use crate::analysis::{
     PlayActionPrefs, QueueSnapshot, UserStateSnapshot, VolumeLevelingConfig,
 };
 use crate::audio::{DeviceInfo, OutputConfig, PlaybackState};
+use crate::dsp::{DspConfig, DspPreset, OpraProfile};
 use crate::library::{
     AlbumDetail, ArtistDetail, FolderEntry, LibrarySnapshot, SearchResults,
 };
@@ -68,6 +69,16 @@ pub enum CoreCommand {
     RemoveListenLater(i64),
     ClearHistory,
     SetPlayActions(PlayActionPrefs),
+    SetDspConfig(DspConfig),
+    SaveDspPreset {
+        name: String,
+        config: DspConfig,
+    },
+    DeleteDspPreset(String),
+    SyncOpraCatalog,
+    SearchOpra(String),
+    ApplyOpraProfile(String),
+    OpenAsioControlPanel(Option<String>),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -93,6 +104,15 @@ pub enum CoreEvent {
         analyzing: bool,
         analyzed: u64,
         total: u64,
+    },
+    DspConfigUpdated {
+        config: DspConfig,
+        presets: Vec<DspPreset>,
+    },
+    OpraCatalogUpdated {
+        syncing: bool,
+        total: usize,
+        results: Vec<OpraProfile>,
     },
     Error(String),
 }

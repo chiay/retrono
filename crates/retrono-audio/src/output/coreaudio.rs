@@ -32,6 +32,7 @@ impl OutputBackend for CoreAudioBackend {
             is_default: true,
             backend: "CoreAudio".into(),
             supports_exclusive: true,
+            supports_control_panel: false,
         }])
     }
 

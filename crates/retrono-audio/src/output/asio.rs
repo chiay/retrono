@@ -1,0 +1,726 @@
+use azo::driver::{Driver, Metadata, Proxy};
+use azo::future::{CanDoIoFormat, SetIoFormat};
+use azo::sys::{Bool, Callbacks, IoFormat, IoFormatType, MessageSelector, SampleType, Time};
+use azo::{Host, windows_core::GUID};
+use retrono_core::{
+    AudioFormat, CoreError, CoreResult, DeviceInfo, DsdStrategy, OutputBackend, OutputConfig,
+    SampleEncoding, SignalQuality, SignalStage,
+};
+use rtrb::{Consumer, Producer, RingBuffer};
+use std::ffi::{c_long, c_void};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
+use std::time::Duration;
+
+pub const ASIO_ID_PREFIX: &str = "asio:";
+const PCM_RING_SAMPLES: usize = 262_144;
+const DSD_RING_BYTES: usize = 262_144;
+const SCRATCH_SAMPLES: usize = 16_384;
+
+static ACTIVE_CB: AtomicPtr<AsioCallbackCtx> = AtomicPtr::new(std::ptr::null_mut());
+
+struct AsioCallbackCtx {
+    pcm_cons: Consumer<i32>,
+    dsd_cons: Consumer<u8>,
+    buf_ptrs: Vec<[*mut c_void; 2]>,
+    sample_type: SampleType,
+    buffer_size: usize,
+    channels: usize,
+    is_native_dsd: bool,
+    paused: AtomicBool,
+    reset_requested: AtomicBool,
+    resync_requested: AtomicBool,
+    dropped_buffers: AtomicU64,
+    scratch_i32: Vec<i32>,
+    scratch_u8: Vec<u8>,
+}
+
+// SAFETY: accessed solely inside ASIO's serialized real-time callback once installed in ACTIVE_CB.
+unsafe impl Send for AsioCallbackCtx {}
+
+/// Pure-Rust COM-based Windows ASIO output backend via `azo` (no Steinberg SDK required).
+pub struct AsioBackend {
+    host: Option<Arc<Host>>,
+    driver: Option<Proxy>,
+    active_clsid: Option<GUID>,
+    active_name: String,
+    active_format: Option<AudioFormat>,
+    active_config: Option<OutputConfig>,
+    pcm_prod: Option<Producer<i32>>,
+    dsd_prod: Option<Producer<u8>>,
+    cb_box: Option<Box<AsioCallbackCtx>>,
+    sample_rate: u32,
+    sample_type: SampleType,
+    buffer_size: usize,
+    channels: usize,
+    is_native_dsd: bool,
+    supports_output_ready: bool,
+}
+
+impl Default for AsioBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AsioBackend {
+    pub fn new() -> Self {
+        Self {
+            host: None,
+            driver: None,
+            active_clsid: None,
+            active_name: String::new(),
+            active_format: None,
+            active_config: None,
+            pcm_prod: None,
+            dsd_prod: None,
+            cb_box: None,
+            sample_rate: 48_000,
+            sample_type: SampleType::PCM_I32_LSB,
+            buffer_size: 512,
+            channels: 2,
+            is_native_dsd: false,
+            supports_output_ready: false,
+        }
+    }
+
+    pub fn is_asio_id(id: &str) -> bool {
+        id.starts_with(ASIO_ID_PREFIX)
+    }
+
+    fn ensure_host(&mut self) -> Arc<Host> {
+        self.host.get_or_insert_with(Host::new).clone()
+    }
+
+    fn parse_clsid(device_id: &str) -> Option<GUID> {
+        let raw = device_id.strip_prefix(ASIO_ID_PREFIX)?;
+        raw.trim_matches(['{', '}']).try_into().ok()
+    }
+
+    fn format_clsid(guid: &GUID) -> String {
+        format!("{ASIO_ID_PREFIX}{{{guid:?}}}")
+    }
+
+    fn find_metadata(device_id: &str) -> CoreResult<Metadata> {
+        let target = Self::parse_clsid(device_id);
+        let list = Metadata::enumerate().unwrap_or_default();
+        if let Some(clsid) = target {
+            if let Some(meta) = list.into_iter().find(|m| m.clsid == clsid) {
+                return Ok(meta);
+            }
+            return Ok(Metadata {
+                clsid,
+                description: "ASIO Device".into(),
+            });
+        }
+        Err(CoreError::Backend(format!(
+            "invalid ASIO device id: {device_id}"
+        )))
+    }
+
+    fn check_and_recover_reset(&mut self) {
+        let need_reset = self
+            .cb_box
+            .as_ref()
+            .is_some_and(|ctx| ctx.reset_requested.swap(false, Ordering::AcqRel));
+        if !need_reset {
+            return;
+        }
+        if let (Some(fmt), Some(cfg)) = (self.active_format, self.active_config.clone()) {
+            let _ = self.open(fmt, &cfg);
+        }
+    }
+}
+
+impl OutputBackend for AsioBackend {
+    fn name(&self) -> &'static str {
+        "ASIO"
+    }
+
+    fn list_devices(&self) -> CoreResult<Vec<DeviceInfo>> {
+        let drivers = match Metadata::enumerate() {
+            Ok(list) => list,
+            Err(_) => return Ok(Vec::new()),
+        };
+        Ok(drivers
+            .into_iter()
+            .map(|m| DeviceInfo {
+                id: Self::format_clsid(&m.clsid),
+                name: m.description.to_string_lossy(),
+                is_default: false,
+                backend: "ASIO".into(),
+                supports_exclusive: true,
+                supports_control_panel: true,
+            })
+            .collect())
+    }
+
+    fn open(&mut self, format: AudioFormat, config: &OutputConfig) -> CoreResult<SignalStage> {
+        self.close();
+        let dev_id = config
+            .device_id
+            .as_deref()
+            .ok_or_else(|| CoreError::Backend("ASIO requires an explicit device id".into()))?;
+        let meta = Self::find_metadata(dev_id)?;
+        let dev_name = meta.description.to_string_lossy();
+        let host = self.ensure_host();
+
+        let driver = host
+            .create_driver(&meta.clsid)
+            .map_err(|e| CoreError::Backend(format!("ASIO create_driver ({dev_name}): {e}")))?;
+        if !driver.init(None) {
+            let msg = driver.last_error().to_string_lossy().into_owned();
+            return Err(CoreError::Backend(format!("ASIO init failed ({dev_name}): {msg}")));
+        }
+
+        // Negotiate Native ASIO DSD when requested and supported by the driver.
+        let want_native_dsd = matches!(format.encoding, SampleEncoding::Dsd { .. })
+            && config.dsd_strategy == DsdStrategy::Native;
+        let mut native_dsd = false;
+        if want_native_dsd {
+            let mut query_fmt = IoFormat {
+                format_type: IoFormatType::DSD,
+                _placeholder: [0; 512 - std::mem::size_of::<IoFormatType>()],
+            };
+            if driver.future::<CanDoIoFormat>(&mut query_fmt).is_ok()
+                && driver.future::<SetIoFormat>(&mut query_fmt).is_ok()
+            {
+                native_dsd = true;
+            }
+        } else {
+            let mut pcm_fmt = IoFormat {
+                format_type: IoFormatType::PCM,
+                _placeholder: [0; 512 - std::mem::size_of::<IoFormatType>()],
+            };
+            let _ = driver.future::<SetIoFormat>(&mut pcm_fmt);
+        }
+
+        let target_sr = format.sample_rate as f64;
+        if driver.can_sample_rate(target_sr).is_ok() {
+            let _ = driver.set_sample_rate(target_sr);
+        }
+        let active_sr = driver.get_sample_rate().unwrap_or(target_sr).max(8_000.0);
+
+        let counts = driver
+            .channel_counts()
+            .map_err(|e| CoreError::Backend(format!("ASIO channel_counts: {e}")))?;
+        let out_count = (counts.out.max(0) as usize).min(format.channels.max(1) as usize);
+        if out_count == 0 {
+            return Err(CoreError::Backend("ASIO driver exposes zero output channels".into()));
+        }
+
+        let chan_ids: Vec<azo::dto::ChannelId> = (0..out_count)
+            .map(|idx| azo::dto::ChannelId {
+                input: false,
+                index: idx as c_long,
+            })
+            .collect();
+        let ch_info = driver
+            .channel_info(chan_ids[0])
+            .map_err(|e| CoreError::Backend(format!("ASIO channel_info: {e}")))?;
+        let sample_type = ch_info.sample_type;
+        if native_dsd
+            && !matches!(
+                sample_type,
+                SampleType::DSD_I8_MSB_1 | SampleType::DSD_I8_LSB_1
+            )
+        {
+            native_dsd = false;
+        }
+
+        let bs_info = driver
+            .buffer_size()
+            .map_err(|e| CoreError::Backend(format!("ASIO buffer_size: {e}")))?;
+        let chosen_bs = match config.asio_buffer_size {
+            Some(req) if req > 0 => (req as i32).clamp(bs_info.min, bs_info.max),
+            _ => bs_info.preferred.clamp(bs_info.min, bs_info.max),
+        }
+        .max(64) as usize;
+
+        // SAFETY: CALLBACKS is static and ACTIVE_CB is populated strictly before start() and cleared before dispose_buffers().
+        let buf_ptrs: Vec<[*mut c_void; 2]> = unsafe {
+            driver
+                .create_buffers(chan_ids, chosen_bs as c_long, &raw const CALLBACKS)
+                .map_err(|e| CoreError::Backend(format!("ASIO create_buffers: {e}")))?
+                .collect()
+        };
+
+        let (pcm_prod, pcm_cons) = RingBuffer::<i32>::new(PCM_RING_SAMPLES);
+        let (dsd_prod, dsd_cons) = RingBuffer::<u8>::new(DSD_RING_BYTES);
+
+        let mut cb_box = Box::new(AsioCallbackCtx {
+            pcm_cons,
+            dsd_cons,
+            buf_ptrs,
+            sample_type,
+            buffer_size: chosen_bs,
+            channels: out_count,
+            is_native_dsd: native_dsd,
+            paused: AtomicBool::new(false),
+            reset_requested: AtomicBool::new(false),
+            resync_requested: AtomicBool::new(false),
+            dropped_buffers: AtomicU64::new(0),
+            scratch_i32: vec![0i32; SCRATCH_SAMPLES],
+            scratch_u8: vec![0u8; SCRATCH_SAMPLES],
+        });
+        ACTIVE_CB.store(&mut *cb_box, Ordering::Release);
+
+        if let Err(e) = driver.start() {
+            ACTIVE_CB.store(std::ptr::null_mut(), Ordering::Release);
+            let _ = driver.dispose_buffers();
+            return Err(CoreError::Backend(format!("ASIO start failed: {e}")));
+        }
+
+        let supports_output_ready = driver.output_ready().is_ok();
+        self.driver = Some(driver);
+        self.active_clsid = Some(meta.clsid);
+        self.active_name = dev_name.clone();
+        self.active_format = Some(format);
+        self.active_config = Some(config.clone());
+        self.pcm_prod = Some(pcm_prod);
+        self.dsd_prod = Some(dsd_prod);
+        self.cb_box = Some(cb_box);
+        self.sample_rate = active_sr as u32;
+        self.sample_type = sample_type;
+        self.buffer_size = chosen_bs;
+        self.channels = out_count;
+        self.is_native_dsd = native_dsd;
+        self.supports_output_ready = supports_output_ready;
+
+        let mode_detail = if native_dsd {
+            format!("{dev_name} · Native DSD · {} Hz · buf {chosen_bs}", self.sample_rate)
+        } else {
+            format!(
+                "{dev_name} · {:?} · {} Hz · buf {chosen_bs}",
+                self.sample_type, self.sample_rate
+            )
+        };
+        Ok(SignalStage {
+            name: "ASIO".into(),
+            detail: mode_detail,
+            quality: SignalQuality::Lossless,
+        })
+    }
+
+    fn write_i32(&mut self, samples: &[i32], channels: usize) -> CoreResult<usize> {
+        self.check_and_recover_reset();
+        let Some(ref mut prod) = self.pcm_prod else {
+            return Ok(0);
+        };
+        let ch = channels.max(1);
+        let slots = (prod.slots() / ch) * ch;
+        if slots < ch {
+            return Ok(0);
+        }
+        let take = slots.min((samples.len() / ch) * ch);
+        if take == 0 {
+            return Ok(0);
+        }
+        if let Ok(mut chunk) = prod.write_chunk(take) {
+            let (first, second) = chunk.as_mut_slices();
+            let n1 = first.len();
+            first.copy_from_slice(&samples[..n1]);
+            if !second.is_empty() {
+                second.copy_from_slice(&samples[n1..take]);
+            }
+            chunk.commit_all();
+            if self.supports_output_ready {
+                if let Some(ref drv) = self.driver {
+                    let _ = drv.output_ready();
+                }
+            }
+            return Ok(take / ch);
+        }
+        Ok(0)
+    }
+
+    fn supports_native_dsd(&self) -> bool {
+        self.is_native_dsd
+    }
+
+    fn write_dsd_bytes(&mut self, bytes: &[u8], channels: usize) -> CoreResult<usize> {
+        self.check_and_recover_reset();
+        let Some(ref mut prod) = self.dsd_prod else {
+            return Ok(0);
+        };
+        let ch = channels.max(1);
+        let slots = (prod.slots() / ch) * ch;
+        let take = slots.min((bytes.len() / ch) * ch);
+        if take == 0 {
+            return Ok(0);
+        }
+        if let Ok(mut chunk) = prod.write_chunk(take) {
+            let (first, second) = chunk.as_mut_slices();
+            let n1 = first.len();
+            first.copy_from_slice(&bytes[..n1]);
+            if !second.is_empty() {
+                second.copy_from_slice(&bytes[n1..take]);
+            }
+            chunk.commit_all();
+            return Ok(take);
+        }
+        Ok(0)
+    }
+
+    fn open_control_panel(&self, device_id: Option<&str>) -> CoreResult<()> {
+        if let Some(ref drv) = self.driver {
+            if device_id.is_none()
+                || device_id
+                    .and_then(Self::parse_clsid)
+                    .is_some_and(|g| Some(g) == self.active_clsid)
+            {
+                return drv
+                    .open_control_panel()
+                    .map_err(|e| CoreError::Backend(format!("ASIO control panel: {e}")));
+            }
+        }
+        let id = device_id
+            .ok_or_else(|| CoreError::Backend("no ASIO device selected".into()))?;
+        let meta = Self::find_metadata(id)?;
+        let host = self
+            .host
+            .clone()
+            .unwrap_or_else(Host::new);
+        let drv = host
+            .create_driver(&meta.clsid)
+            .map_err(|e| CoreError::Backend(format!("ASIO create_driver: {e}")))?;
+        let _ = drv.init(None);
+        drv.open_control_panel()
+            .map_err(|e| CoreError::Backend(format!("ASIO control panel: {e}")))
+    }
+
+    fn pause(&mut self) {
+        if let Some(ref ctx) = self.cb_box {
+            ctx.paused.store(true, Ordering::Release);
+        }
+    }
+
+    fn resume(&mut self) {
+        if let Some(ref ctx) = self.cb_box {
+            ctx.paused.store(false, Ordering::Release);
+        }
+    }
+
+    fn drain(&mut self) {
+        let wait_ms = ((self.buffer_size as u64 * 2000) / self.sample_rate.max(1) as u64).min(200);
+        if wait_ms > 0 {
+            std::thread::sleep(Duration::from_millis(wait_ms));
+        }
+    }
+
+    fn close(&mut self) {
+        if let Some(ref drv) = self.driver {
+            let _ = drv.stop();
+        }
+        ACTIVE_CB.store(std::ptr::null_mut(), Ordering::Release);
+        if let Some(drv) = self.driver.take() {
+            let _ = drv.dispose_buffers();
+        }
+        self.pcm_prod = None;
+        self.dsd_prod = None;
+        self.cb_box = None;
+        self.is_native_dsd = false;
+    }
+}
+
+impl Drop for AsioBackend {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+static CALLBACKS: Callbacks = Callbacks {
+    buffer_switch: on_buffer_switch,
+    sample_rate_did_change: on_sample_rate_did_change,
+    asio_message: on_asio_message,
+    buffer_switch_time_info: on_buffer_switch_time_info,
+};
+
+/// Real-time ASIO callback: zero allocations, zero locks, zero I/O.
+unsafe extern "system" fn on_buffer_switch(double_buffer_index: c_long, _direct_process: Bool) {
+    let ptr = ACTIVE_CB.load(Ordering::Acquire);
+    if ptr.is_null() {
+        return;
+    }
+    let ctx = unsafe { &mut *ptr };
+    let buf_idx = (double_buffer_index.clamp(0, 1)) as usize;
+    let frames = ctx.buffer_size;
+    let ch = ctx.channels.max(1);
+    let paused = ctx.paused.load(Ordering::Relaxed);
+
+    if ctx.is_native_dsd {
+        let bytes_per_ch = frames;
+        let need_bytes = bytes_per_ch * ch;
+        let avail = ctx.dsd_cons.slots();
+        let copy_bytes = if paused {
+            0
+        } else {
+            avail.min(need_bytes).min(ctx.scratch_u8.len())
+        };
+        if copy_bytes > 0 {
+            if let Ok(chunk) = ctx.dsd_cons.read_chunk(copy_bytes) {
+                let (a, b) = chunk.as_slices();
+                ctx.scratch_u8[..a.len()].copy_from_slice(a);
+                if !b.is_empty() {
+                    ctx.scratch_u8[a.len()..copy_bytes].copy_from_slice(b);
+                }
+                chunk.commit_all();
+            }
+        } else if !paused && avail < need_bytes {
+            ctx.dropped_buffers.fetch_add(1, Ordering::Relaxed);
+        }
+        let cap_u8 = need_bytes.min(ctx.scratch_u8.len());
+        if copy_bytes < cap_u8 {
+            ctx.scratch_u8[copy_bytes..cap_u8].fill(0x69);
+        }
+        for c in 0..ch {
+            let dst_ptr = ctx.buf_ptrs[c][buf_idx].cast::<u8>();
+            if dst_ptr.is_null() {
+                continue;
+            }
+            let dst = unsafe { std::slice::from_raw_parts_mut(dst_ptr, bytes_per_ch) };
+            pack_asio_dsd_channel(
+                ctx.sample_type,
+                dst,
+                &ctx.scratch_u8[..cap_u8],
+                c,
+                ch,
+                bytes_per_ch,
+            );
+        }
+        return;
+    }
+
+    let need_samples = frames * ch;
+    let clamped_need = need_samples.min(ctx.scratch_i32.len());
+    let avail = ctx.pcm_cons.slots();
+    let copy_n = if paused {
+        0
+    } else {
+        (avail.min(clamped_need) / ch) * ch
+    };
+    if copy_n > 0 {
+        if let Ok(chunk) = ctx.pcm_cons.read_chunk(copy_n) {
+            let (a, b) = chunk.as_slices();
+            ctx.scratch_i32[..a.len()].copy_from_slice(a);
+            if !b.is_empty() {
+                ctx.scratch_i32[a.len()..copy_n].copy_from_slice(b);
+            }
+            chunk.commit_all();
+        }
+    } else if !paused && avail < ch {
+        ctx.dropped_buffers.fetch_add(1, Ordering::Relaxed);
+    }
+    if copy_n < clamped_need {
+        ctx.scratch_i32[copy_n..clamped_need].fill(0);
+    }
+
+    let sample_bytes = asio_sample_bytes(ctx.sample_type);
+    for c in 0..ch {
+        let dst_ptr = ctx.buf_ptrs[c][buf_idx].cast::<u8>();
+        if dst_ptr.is_null() {
+            continue;
+        }
+        let dst = unsafe { std::slice::from_raw_parts_mut(dst_ptr, frames * sample_bytes) };
+        pack_asio_pcm_channel(
+            ctx.sample_type,
+            dst,
+            &ctx.scratch_i32[..clamped_need],
+            c,
+            ch,
+            frames,
+        );
+    }
+}
+
+unsafe extern "system" fn on_buffer_switch_time_info(
+    params: *mut Time,
+    double_buffer_index: c_long,
+    direct_process: Bool,
+) -> *mut Time {
+    unsafe { on_buffer_switch(double_buffer_index, direct_process) };
+    params
+}
+
+unsafe extern "system" fn on_sample_rate_did_change(_rate: f64) {
+    let ptr = ACTIVE_CB.load(Ordering::Acquire);
+    if !ptr.is_null() {
+        unsafe { (*ptr).reset_requested.store(true, Ordering::Release) };
+    }
+}
+
+unsafe extern "system" fn on_asio_message(
+    selector: MessageSelector,
+    value: c_long,
+    _message: *const c_void,
+    _opt: *const f64,
+) -> c_long {
+    match selector {
+        MessageSelector::SELECTOR_SUPPORTED => {
+            let v = MessageSelector(value);
+            if matches!(
+                v,
+                MessageSelector::ENGINE_VERSION
+                    | MessageSelector::RESET_REQUEST
+                    | MessageSelector::BUFFER_SIZE_CHANGE
+                    | MessageSelector::RESYNC_REQUEST
+                    | MessageSelector::LATENCIES_CHANGED
+                    | MessageSelector::SUPPORTS_TIME_INFO
+            ) {
+                Bool::TRUE.0
+            } else {
+                Bool::FALSE.0
+            }
+        }
+        MessageSelector::ENGINE_VERSION => 2,
+        MessageSelector::RESET_REQUEST | MessageSelector::BUFFER_SIZE_CHANGE => {
+            let ptr = ACTIVE_CB.load(Ordering::Acquire);
+            if !ptr.is_null() {
+                unsafe { (*ptr).reset_requested.store(true, Ordering::Release) };
+            }
+            Bool::TRUE.0
+        }
+        MessageSelector::RESYNC_REQUEST => {
+            let ptr = ACTIVE_CB.load(Ordering::Acquire);
+            if !ptr.is_null() {
+                unsafe { (*ptr).resync_requested.store(true, Ordering::Release) };
+            }
+            Bool::TRUE.0
+        }
+        MessageSelector::LATENCIES_CHANGED | MessageSelector::SUPPORTS_TIME_INFO => Bool::TRUE.0,
+        _ => Bool::FALSE.0,
+    }
+}
+
+pub fn asio_sample_bytes(sample_type: SampleType) -> usize {
+    match sample_type {
+        SampleType::PCM_I16_LSB | SampleType::PCM_I16_MSB => 2,
+        SampleType::PCM_I24_LSB | SampleType::PCM_I24_MSB => 3,
+        SampleType::PCM_F64_LSB | SampleType::PCM_F64_MSB => 8,
+        SampleType::DSD_I8_LSB_1 | SampleType::DSD_I8_MSB_1 | SampleType::DSD_I8_NER_8 => 1,
+        _ => 4,
+    }
+}
+
+/// Packs one channel of MSB-aligned `i32` PCM samples into the driver's native ASIO buffer format.
+pub fn pack_asio_pcm_channel(
+    sample_type: SampleType,
+    dst: &mut [u8],
+    interleaved: &[i32],
+    ch_idx: usize,
+    channels: usize,
+    frames: usize,
+) {
+    let ch = channels.max(1);
+    let step = asio_sample_bytes(sample_type);
+    for f in 0..frames {
+        let s = interleaved
+            .get(f * ch + ch_idx)
+            .copied()
+            .unwrap_or(0);
+        let out = &mut dst[f * step..(f + 1) * step];
+        match sample_type {
+            SampleType::PCM_I16_LSB => out.copy_from_slice(&((s >> 16) as i16).to_le_bytes()),
+            SampleType::PCM_I16_MSB => out.copy_from_slice(&((s >> 16) as i16).to_be_bytes()),
+            SampleType::PCM_I24_LSB => out.copy_from_slice(&s.to_le_bytes()[1..4]),
+            SampleType::PCM_I24_MSB => out.copy_from_slice(&s.to_be_bytes()[0..3]),
+            SampleType::PCM_I32_LSB => out.copy_from_slice(&s.to_le_bytes()),
+            SampleType::PCM_I32_MSB => out.copy_from_slice(&s.to_be_bytes()),
+            SampleType::PCM_I32_LSB_24 => out.copy_from_slice(&(s >> 8).to_le_bytes()),
+            SampleType::PCM_I32_MSB_24 => out.copy_from_slice(&(s >> 8).to_be_bytes()),
+            SampleType::PCM_I32_LSB_20 => out.copy_from_slice(&(s >> 12).to_le_bytes()),
+            SampleType::PCM_I32_MSB_20 => out.copy_from_slice(&(s >> 12).to_be_bytes()),
+            SampleType::PCM_I32_LSB_18 => out.copy_from_slice(&(s >> 14).to_le_bytes()),
+            SampleType::PCM_I32_MSB_18 => out.copy_from_slice(&(s >> 14).to_be_bytes()),
+            SampleType::PCM_I32_LSB_16 => out.copy_from_slice(&(s >> 16).to_le_bytes()),
+            SampleType::PCM_I32_MSB_16 => out.copy_from_slice(&(s >> 16).to_be_bytes()),
+            SampleType::PCM_F32_LSB => {
+                let v = (s as f64 / (i32::MAX as f64 + 1.0)) as f32;
+                out.copy_from_slice(&v.to_le_bytes());
+            }
+            SampleType::PCM_F32_MSB => {
+                let v = (s as f64 / (i32::MAX as f64 + 1.0)) as f32;
+                out.copy_from_slice(&v.to_be_bytes());
+            }
+            SampleType::PCM_F64_LSB => {
+                let v = s as f64 / (i32::MAX as f64 + 1.0);
+                out.copy_from_slice(&v.to_le_bytes());
+            }
+            SampleType::PCM_F64_MSB => {
+                let v = s as f64 / (i32::MAX as f64 + 1.0);
+                out.copy_from_slice(&v.to_be_bytes());
+            }
+            _ => out.fill(0),
+        }
+    }
+}
+
+/// Packs one channel of MSB-first 1-bit DSD bytes into a native ASIO DSD buffer (`0x69` silence fill).
+pub fn pack_asio_dsd_channel(
+    sample_type: SampleType,
+    dst: &mut [u8],
+    interleaved: &[u8],
+    ch_idx: usize,
+    channels: usize,
+    bytes_per_ch: usize,
+) {
+    let ch = channels.max(1);
+    let reverse = sample_type == SampleType::DSD_I8_LSB_1;
+    for i in 0..bytes_per_ch {
+        let raw = interleaved.get(i * ch + ch_idx).copied().unwrap_or(0x69);
+        dst[i] = if reverse { raw.reverse_bits() } else { raw };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_devices_never_panics_or_errors_without_asio_drivers() {
+        let backend = AsioBackend::new();
+        assert!(backend.list_devices().is_ok());
+    }
+
+    #[test]
+    fn pack_asio_pcm_formats_match_expected_layouts() {
+        let samples = [0x1234_5600_i32, -0x2000_0000_i32];
+        let mut dst16 = [0u8; 2];
+        pack_asio_pcm_channel(SampleType::PCM_I16_LSB, &mut dst16, &samples, 0, 2, 1);
+        assert_eq!(dst16, 0x1234_i16.to_le_bytes());
+
+        let mut dst24 = [0u8; 3];
+        pack_asio_pcm_channel(SampleType::PCM_I24_LSB, &mut dst24, &samples, 0, 2, 1);
+        assert_eq!(dst24, [0x56, 0x34, 0x12]);
+
+        let mut dst32 = [0u8; 4];
+        pack_asio_pcm_channel(SampleType::PCM_I32_LSB, &mut dst32, &samples, 0, 2, 1);
+        assert_eq!(dst32, 0x1234_5600_i32.to_le_bytes());
+
+        let mut dst32_24 = [0u8; 4];
+        pack_asio_pcm_channel(SampleType::PCM_I32_LSB_24, &mut dst32_24, &samples, 0, 2, 1);
+        assert_eq!(dst32_24, (0x1234_5600_i32 >> 8).to_le_bytes());
+
+        let mut dstf32 = [0u8; 4];
+        pack_asio_pcm_channel(SampleType::PCM_F32_LSB, &mut dstf32, &samples, 1, 2, 1);
+        let fv = f32::from_le_bytes(dstf32);
+        assert!((fv + 0.25).abs() < 1e-6);
+
+        let mut dstf64 = [0u8; 8];
+        pack_asio_pcm_channel(SampleType::PCM_F64_LSB, &mut dstf64, &samples, 1, 2, 1);
+        let dv = f64::from_le_bytes(dstf64);
+        assert!((dv + 0.25).abs() < 1e-9);
+    }
+
+    #[test]
+    fn pack_asio_dsd_handles_msb_lsb_and_silence_fill() {
+        let interleaved = [0b1011_0001_u8, 0xAA];
+        let mut msb = [0u8; 2];
+        pack_asio_dsd_channel(SampleType::DSD_I8_MSB_1, &mut msb, &interleaved, 0, 2, 2);
+        assert_eq!(msb, [0b1011_0001_u8, 0x69]);
+
+        let mut lsb = [0u8; 2];
+        pack_asio_dsd_channel(SampleType::DSD_I8_LSB_1, &mut lsb, &interleaved, 0, 2, 2);
+        assert_eq!(lsb, [0b1000_1101_u8, 0x69_u8.reverse_bits()]);
+    }
+}

@@ -1,0 +1,1188 @@
+use crate::{icons::icon, theme::Palette, views::dsp_eq_canvas::render_eq_canvas};
+use gpui_kit::{
+    assets::IconName,
+    component::input::{Input, InputState},
+    prelude::FluentBuilder,
+    *,
+};
+use retrono_core::{
+    CrossfeedPreset, DspConfig, DspPreset, DspStageKind, OpraProfile, PeQBand, PeQChannel,
+    PeQFilterType, ProceduralNode, SignalPath, SrcMode, SrcPhase, SrcSteepness,
+};
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_dsp(
+    config: &DspConfig,
+    presets: &[DspPreset],
+    signal_path: &SignalPath,
+    selected_stage: DspStageKind,
+    selected_band: usize,
+    dragging_band: Option<usize>,
+    opra_search_input: &Entity<InputState>,
+    opra_results: &[OpraProfile],
+    opra_total: usize,
+    opra_syncing: bool,
+    palette: Palette,
+    on_update: impl Fn(DspConfig, &mut Window, &mut App) + Clone + 'static,
+    on_select_stage: impl Fn(DspStageKind, &mut Window, &mut App) + Clone + 'static,
+    on_select_band: impl Fn(usize, &mut Window, &mut App) + Clone + 'static,
+    on_drag_band: impl Fn(Option<usize>, &mut Window, &mut App) + Clone + 'static,
+    on_save_preset: impl Fn(&mut Window, &mut App) + 'static,
+    on_apply_preset: impl Fn(DspConfig, &mut Window, &mut App) + Clone + 'static,
+    on_sync_opra: impl Fn(&mut Window, &mut App) + 'static,
+    on_apply_opra: impl Fn(String, &mut Window, &mut App) + Clone + 'static,
+    on_pick_ir: impl Fn(&mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let mut preset_row = div().flex().flex_wrap().items_center().gap_1p5();
+    for (i, pr) in presets.iter().enumerate() {
+        let cfg = pr.config.clone();
+        let cb = on_apply_preset.clone();
+        preset_row = preset_row.child(chip_btn(
+            ("dsp-pr", i).into(),
+            pr.name.clone(),
+            false,
+            palette,
+            move |w, cx| cb(cfg.clone(), w, cx),
+        ));
+    }
+    preset_row = preset_row.child(
+        div()
+            .id("dsp-save-preset")
+            .flex()
+            .items_center()
+            .gap_1()
+            .px_2p5()
+            .py_1()
+            .rounded_md()
+            .cursor_pointer()
+            .bg(palette.bg_surface)
+            .border_1()
+            .border_color(palette.border_subtle)
+            .text_xs()
+            .text_color(palette.accent_primary)
+            .hover(|s| s.bg(palette.bg_hover))
+            .on_click(move |_, w, cx| on_save_preset(w, cx))
+            .child(icon(IconName::Plus, 12.0, palette.accent_primary))
+            .child("Save Preset"),
+    );
+
+    let master_cfg = config.clone();
+    let master_cb = on_update.clone();
+
+    let mut stage_list = div().flex().flex_col().w(px(250.0)).flex_shrink_0().gap_1p5();
+    let stage_count = config.stage_order.len();
+    for (idx, &kind) in config.stage_order.iter().enumerate() {
+        let is_sel = kind == selected_stage;
+        let is_on = config.is_stage_active(kind);
+        let sel_cb = on_select_stage.clone();
+
+        let mut tog_cfg = config.clone();
+        let tog_cb = on_update.clone();
+        match kind {
+            DspStageKind::Headroom => tog_cfg.headroom.enabled = !tog_cfg.headroom.enabled,
+            DspStageKind::SampleRateConversion => tog_cfg.src.enabled = !tog_cfg.src.enabled,
+            DspStageKind::ParametricEq => {
+                tog_cfg.parametric_eq.enabled = !tog_cfg.parametric_eq.enabled
+            }
+            DspStageKind::OpraEq => tog_cfg.opra_eq.enabled = !tog_cfg.opra_eq.enabled,
+            DspStageKind::Convolution => {
+                tog_cfg.convolution.enabled = !tog_cfg.convolution.enabled
+            }
+            DspStageKind::SpeakerSetup => {
+                tog_cfg.speaker_setup.enabled = !tog_cfg.speaker_setup.enabled
+            }
+            DspStageKind::Crossfeed => tog_cfg.crossfeed.enabled = !tog_cfg.crossfeed.enabled,
+            DspStageKind::ProceduralEq => {
+                tog_cfg.procedural_eq.enabled = !tog_cfg.procedural_eq.enabled
+            }
+        }
+
+        let up_cb = on_update.clone();
+        let down_cb = on_update.clone();
+        let up_cfg = if idx > 0 {
+            let mut c = config.clone();
+            c.stage_order.swap(idx, idx - 1);
+            Some(c)
+        } else {
+            None
+        };
+        let down_cfg = if idx + 1 < stage_count {
+            let mut c = config.clone();
+            c.stage_order.swap(idx, idx + 1);
+            Some(c)
+        } else {
+            None
+        };
+
+        stage_list = stage_list.child(
+            div()
+                .id(("dsp-st", idx))
+                .flex()
+                .items_center()
+                .justify_between()
+                .px_2p5()
+                .py_2()
+                .gap_2()
+                .rounded_md()
+                .cursor_pointer()
+                .when(is_sel, |el| {
+                    el.bg(palette.bg_hover)
+                        .border_1()
+                        .border_color(palette.accent_primary)
+                })
+                .when(!is_sel, |el| {
+                    el.bg(palette.bg_surface)
+                        .border_1()
+                        .border_color(palette.border_subtle)
+                        .hover(|s| s.bg(palette.bg_hover))
+                })
+                .on_click(move |_, w, cx| sel_cb(kind, w, cx))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .min_w_0()
+                        .flex_1()
+                        .child(
+                            div()
+                                .id(("dsp-tog", idx))
+                                .size(px(10.0))
+                                .rounded_full()
+                                .flex_shrink_0()
+                                .cursor_pointer()
+                                .bg(if is_on {
+                                    palette.signal_color(retrono_core::SignalQuality::Enhanced)
+                                } else {
+                                    palette.border_subtle
+                                })
+                                .on_click(move |_, w, cx| {
+                                    cx.stop_propagation();
+                                    tog_cb(tog_cfg.clone(), w, cx);
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(if is_sel {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(if is_on {
+                                    palette.text_primary
+                                } else {
+                                    palette.text_secondary
+                                })
+                                .truncate()
+                                .child(kind.label()),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_0p5()
+                        .flex_shrink_0()
+                        .when_some(up_cfg, |el, cfg| {
+                            el.child(
+                                div()
+                                    .id(("dsp-up", idx))
+                                    .p_0p5()
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(palette.bg_sidebar))
+                                    .on_click(move |_, w, cx| {
+                                        cx.stop_propagation();
+                                        up_cb(cfg.clone(), w, cx);
+                                    })
+                                    .child(icon(IconName::ChevronUp, 12.0, palette.text_secondary)),
+                            )
+                        })
+                        .when_some(down_cfg, |el, cfg| {
+                            el.child(
+                                div()
+                                    .id(("dsp-dn", idx))
+                                    .p_0p5()
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(palette.bg_sidebar))
+                                    .on_click(move |_, w, cx| {
+                                        cx.stop_propagation();
+                                        down_cb(cfg.clone(), w, cx);
+                                    })
+                                    .child(icon(IconName::ChevronDown, 12.0, palette.text_secondary)),
+                            )
+                        }),
+                ),
+        );
+    }
+
+    let detail = match selected_stage {
+        DspStageKind::Headroom => render_headroom_panel(config, palette, on_update.clone()).into_any_element(),
+        DspStageKind::SampleRateConversion => render_src_panel(config, palette, on_update.clone()).into_any_element(),
+        DspStageKind::ParametricEq => render_peq_panel(
+            config,
+            selected_band,
+            dragging_band,
+            palette,
+            on_update.clone(),
+            on_select_band,
+            on_drag_band,
+        )
+        .into_any_element(),
+        DspStageKind::OpraEq => render_opra_panel(
+            config,
+            opra_search_input,
+            opra_results,
+            opra_total,
+            opra_syncing,
+            palette,
+            on_update.clone(),
+            on_sync_opra,
+            on_apply_opra,
+        )
+        .into_any_element(),
+        DspStageKind::Convolution => {
+            render_convolution_panel(config, palette, on_update.clone(), on_pick_ir)
+                .into_any_element()
+        }
+        DspStageKind::SpeakerSetup => {
+            render_speaker_panel(config, palette, on_update.clone()).into_any_element()
+        }
+        DspStageKind::Crossfeed => {
+            render_crossfeed_panel(config, palette, on_update.clone()).into_any_element()
+        }
+        DspStageKind::ProceduralEq => {
+            render_procedural_panel(config, palette, on_update).into_any_element()
+        }
+    };
+
+    div()
+        .id("view-dsp")
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .p_6()
+        .gap_5()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_4()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            div()
+                                .text_2xl()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(palette.text_primary)
+                                .child("Retrono DSP"),
+                        )
+                        .child(chip_btn(
+                            "dsp-master-toggle".into(),
+                            if config.enabled { "Enabled" } else { "Bypassed" },
+                            config.enabled,
+                            palette,
+                            move |w, cx| {
+                                let mut next = master_cfg.clone();
+                                next.enabled = !next.enabled;
+                                master_cb(next, w, cx);
+                            },
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .when_some(signal_path.processing_speed, |el, speed| {
+                            el.child(
+                                div()
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(palette.bg_surface)
+                                    .border_1()
+                                    .border_color(palette.border_subtle)
+                                    .text_xs()
+                                    .text_color(palette.text_secondary)
+                                    .child(format!("Speed: {speed:.1}x")),
+                            )
+                        })
+                        .when(signal_path.clipping, |el| {
+                            el.child(
+                                div()
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(rgb(0xF04E58))
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xFFFFFF))
+                                    .child("CLIPPING"),
+                            )
+                        }),
+                ),
+        )
+        .child(preset_row)
+        .child(
+            div()
+                .flex()
+                .items_start()
+                .gap_5()
+                .w_full()
+                .min_w_0()
+                .child(stage_list)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .p_5()
+                        .rounded_lg()
+                        .bg(palette.bg_surface)
+                        .border_1()
+                        .border_color(palette.border_subtle)
+                        .child(detail),
+                ),
+        )
+}
+
+fn render_headroom_panel(
+    config: &DspConfig,
+    palette: Palette,
+    on_update: impl Fn(DspConfig, &mut Window, &mut App) + Clone + 'static,
+) -> impl IntoElement {
+    let presets = [0.0, -1.0, -2.0, -3.0, -6.0, -12.0];
+    let mut row = div().flex().flex_wrap().items_center().gap_1p5();
+    for (i, db) in presets.into_iter().enumerate() {
+        let mut next = config.clone();
+        next.headroom.gain_db = db;
+        next.headroom.enabled = true;
+        let cb = on_update.clone();
+        row = row.child(chip_btn(
+            ("hr-db", i).into(),
+            format!("{db:.0} dB"),
+            (config.headroom.gain_db - db).abs() < 0.05,
+            palette,
+            move |w, cx| cb(next.clone(), w, cx),
+        ));
+    }
+    let mut tog = config.clone();
+    tog.headroom.enabled = !tog.headroom.enabled;
+    let cb_tog = on_update.clone();
+    let mut clip_cfg = config.clone();
+    clip_cfg.headroom.clipping_indicator = !clip_cfg.headroom.clipping_indicator;
+    let cb_clip = on_update.clone();
+    let mut dn_cfg = config.clone();
+    dn_cfg.headroom.gain_db = (dn_cfg.headroom.gain_db - 0.5).clamp(-30.0, 0.0);
+    let mut up_cfg = config.clone();
+    up_cfg.headroom.gain_db = (up_cfg.headroom.gain_db + 0.5).clamp(-30.0, 0.0);
+    let cb_dn = on_update.clone();
+    let cb_up = on_update;
+
+    div()
+        .flex()
+        .flex_col()
+        .gap_4()
+        .child(panel_header("Headroom Management", config.headroom.enabled, palette, move |w, cx| {
+            cb_tog(tog.clone(), w, cx);
+        }))
+        .child(row)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(div().text_xs().text_color(palette.text_secondary).child("Attenuation"))
+                .child(chip_btn("hr-dn".into(), "-0.5 dB", false, palette, move |w, cx| {
+                    cb_dn(dn_cfg.clone(), w, cx);
+                }))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette.text_primary)
+                        .child(format!("{:+.1} dB", config.headroom.gain_db)),
+                )
+                .child(chip_btn("hr-up".into(), "+0.5 dB", false, palette, move |w, cx| {
+                    cb_up(up_cfg.clone(), w, cx);
+                })),
+        )
+        .child(chip_btn(
+            "hr-clip".into(),
+            if config.headroom.clipping_indicator {
+                "Clipping Indicator: On"
+            } else {
+                "Clipping Indicator: Off"
+            },
+            config.headroom.clipping_indicator,
+            palette,
+            move |w, cx| cb_clip(clip_cfg.clone(), w, cx),
+        ))
+}
+
+fn render_src_panel(
+    config: &DspConfig,
+    palette: Palette,
+    on_update: impl Fn(DspConfig, &mut Window, &mut App) + Clone + 'static,
+) -> impl IntoElement {
+    let modes: &[(&str, SrcMode)] = &[
+        ("Disabled", SrcMode::Disabled),
+        ("Max PCM", SrcMode::MaxPcmRate),
+        ("Power of 2", SrcMode::MaxPcmRatePowerOf2),
+        ("48 kHz", SrcMode::Custom(48_000)),
+        ("96 kHz", SrcMode::Custom(96_000)),
+        ("176.4 kHz", SrcMode::Custom(176_400)),
+        ("192 kHz", SrcMode::Custom(192_000)),
+        ("384 kHz", SrcMode::Custom(384_000)),
+    ];
+    let mut mode_row = div().flex().flex_wrap().gap_1p5();
+    for (i, &(label, mode)) in modes.iter().enumerate() {
+        let mut next = config.clone();
+        next.src.mode = mode;
+        next.src.enabled = mode != SrcMode::Disabled;
+        let cb = on_update.clone();
+        mode_row = mode_row.child(chip_btn(
+            ("src-m", i).into(),
+            label,
+            config.src.mode == mode,
+            palette,
+            move |w, cx| cb(next.clone(), w, cx),
+        ));
+    }
+
+    let mut phase_row = div().flex().gap_1p5();
+    for (i, ph) in [SrcPhase::Linear, SrcPhase::Minimum].into_iter().enumerate() {
+        let mut next = config.clone();
+        next.src.filter_phase = ph;
+        let cb = on_update.clone();
+        phase_row = phase_row.child(chip_btn(
+            ("src-ph", i).into(),
+            ph.label(),
+            config.src.filter_phase == ph,
+            palette,
+            move |w, cx| cb(next.clone(), w, cx),
+        ));
+    }
+
+    let mut steep_row = div().flex().gap_1p5();
+    for (i, st) in [SrcSteepness::Smooth, SrcSteepness::Precise, SrcSteepness::Steep]
+        .into_iter()
+        .enumerate()
+    {
+        let mut next = config.clone();
+        next.src.filter_steepness = st;
+        let cb = on_update.clone();
+        steep_row = steep_row.child(chip_btn(
+            ("src-st", i).into(),
+            st.label(),
+            config.src.filter_steepness == st,
+            palette,
+            move |w, cx| cb(next.clone(), w, cx),
+        ));
+    }
+
+    let mut tog = config.clone();
+    tog.src.enabled = !tog.src.enabled;
+    let cb_tog = on_update;
+
+    div()
+        .flex()
+        .flex_col()
+        .gap_4()
+        .child(panel_header(
+            "Sample Rate Conversion (rubato)",
+            config.src.enabled,
+            palette,
+            move |w, cx| cb_tog(tog.clone(), w, cx),
+        ))
+        .child(labeled_row("Target Rate", mode_row, palette))
+        .child(labeled_row("Filter Phase", phase_row, palette))
+        .child(labeled_row("Filter Steepness", steep_row, palette))
+}
+
+fn render_peq_panel(
+    config: &DspConfig,
+    selected_band: usize,
+    dragging_band: Option<usize>,
+    palette: Palette,
+    on_update: impl Fn(DspConfig, &mut Window, &mut App) + Clone + 'static,
+    on_select_band: impl Fn(usize, &mut Window, &mut App) + Clone + 'static,
+    on_drag_band: impl Fn(Option<usize>, &mut Window, &mut App) + Clone + 'static,
+) -> impl IntoElement {
+    let bands = config.parametric_eq.active_bands();
+    let sel_idx = selected_band.min(bands.len().saturating_sub(1));
+
+    let cfg_move = config.clone();
+    let cb_move = on_update.clone();
+    let cfg_q = config.clone();
+    let cb_q = on_update.clone();
+    let eq_canvas = render_eq_canvas(
+        bands,
+        0.0,
+        sel_idx,
+        dragging_band,
+        palette,
+        on_select_band.clone(),
+        on_drag_band,
+        move |idx, freq, gain, w, cx| {
+            let mut next = cfg_move.clone();
+            next.enabled = true;
+            next.parametric_eq.enabled = true;
+            if let Some(b) = next.parametric_eq.active_bands_mut().get_mut(idx) {
+                b.freq_hz = freq.round();
+                b.gain_db = (gain * 10.0).round() / 10.0;
+            }
+            cb_move(next, w, cx);
+        },
+        move |idx, q, w, cx| {
+            let mut next = cfg_q.clone();
+            if let Some(b) = next.parametric_eq.active_bands_mut().get_mut(idx) {
+                b.q = (q * 100.0).round() / 100.0;
+            }
+            cb_q(next, w, cx);
+        },
+    );
+
+    let mut tog = config.clone();
+    tog.parametric_eq.enabled = !tog.parametric_eq.enabled;
+    let cb_tog = on_update.clone();
+
+    let mut slot_a = config.clone();
+    slot_a.parametric_eq.ab_slot_b = false;
+    let mut slot_b = config.clone();
+    slot_b.parametric_eq.ab_slot_b = true;
+    let cb_a = on_update.clone();
+    let cb_b = on_update.clone();
+
+    let mut add_cfg = config.clone();
+    add_cfg.parametric_eq.active_bands_mut().push(PeQBand::default());
+    let cb_add = on_update.clone();
+
+    let mut band_chips = div().flex().flex_wrap().gap_1p5();
+    for (i, b) in bands.iter().enumerate() {
+        let cb_sel = on_select_band.clone();
+        band_chips = band_chips.child(chip_btn(
+            ("peq-b", i).into(),
+            format!("B{} · {:.0} Hz {:+.1} dB", i + 1, b.freq_hz, b.gain_db),
+            i == sel_idx,
+            palette,
+            move |w, cx| cb_sel(i, w, cx),
+        ));
+    }
+
+    let editor = bands.get(sel_idx).map(|band| {
+        let mut type_row = div().flex().flex_wrap().gap_1();
+        for (ti, &ft) in PeQFilterType::ALL.iter().enumerate() {
+            let mut next = config.clone();
+            if let Some(b) = next.parametric_eq.active_bands_mut().get_mut(sel_idx) {
+                b.filter_type = ft;
+            }
+            let cb = on_update.clone();
+            type_row = type_row.child(chip_btn(
+                ("peq-ft", ti).into(),
+                ft.label(),
+                band.filter_type == ft,
+                palette,
+                move |w, cx| cb(next.clone(), w, cx),
+            ));
+        }
+
+        let mut ch_row = div().flex().gap_1();
+        for (ci, ch) in [PeQChannel::Both, PeQChannel::Left, PeQChannel::Right]
+            .into_iter()
+            .enumerate()
+        {
+            let mut next = config.clone();
+            if let Some(b) = next.parametric_eq.active_bands_mut().get_mut(sel_idx) {
+                b.channel = ch;
+            }
+            let cb = on_update.clone();
+            ch_row = ch_row.child(chip_btn(
+                ("peq-ch", ci).into(),
+                ch.label(),
+                band.channel == ch,
+                palette,
+                move |w, cx| cb(next.clone(), w, cx),
+            ));
+        }
+
+        let mut del_cfg = config.clone();
+        if del_cfg.parametric_eq.active_bands().len() > 1 {
+            del_cfg.parametric_eq.active_bands_mut().remove(sel_idx);
+        }
+        let cb_del = on_update.clone();
+
+        let mut q_dn = config.clone();
+        if let Some(b) = q_dn.parametric_eq.active_bands_mut().get_mut(sel_idx) {
+            b.q = (b.q - 0.25).clamp(0.2, 12.0);
+        }
+        let mut q_up = config.clone();
+        if let Some(b) = q_up.parametric_eq.active_bands_mut().get_mut(sel_idx) {
+            b.q = (b.q + 0.25).clamp(0.2, 12.0);
+        }
+        let cb_qdn = on_update.clone();
+        let cb_qup = on_update;
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_3()
+            .rounded_md()
+            .bg(palette.bg_sidebar)
+            .border_1()
+            .border_color(palette.border_subtle)
+            .child(labeled_row("Filter Type", type_row, palette))
+            .child(labeled_row("Channel", ch_row, palette))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_xs()
+                            .text_color(palette.text_secondary)
+                            .child(format!(
+                                "Freq: {:.0} Hz  ·  Gain: {:+.1} dB  ·  Q: {:.2}",
+                                band.freq_hz, band.gain_db, band.q
+                            ))
+                            .child(chip_btn("peq-qdn".into(), "Q-", false, palette, move |w, cx| {
+                                cb_qdn(q_dn.clone(), w, cx);
+                            }))
+                            .child(chip_btn("peq-qup".into(), "Q+", false, palette, move |w, cx| {
+                                cb_qup(q_up.clone(), w, cx);
+                            })),
+                    )
+                    .child(chip_btn("peq-del".into(), "Remove Band", false, palette, move |w, cx| {
+                        cb_del(del_cfg.clone(), w, cx);
+                    })),
+            )
+    });
+
+    div()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(panel_header(
+                    "Parametric EQ (drag nodes, scroll for Q)",
+                    config.parametric_eq.enabled,
+                    palette,
+                    move |w, cx| cb_tog(tog.clone(), w, cx),
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .gap_1p5()
+                        .child(chip_btn("peq-a".into(), "A", !config.parametric_eq.ab_slot_b, palette, move |w, cx| {
+                            cb_a(slot_a.clone(), w, cx);
+                        }))
+                        .child(chip_btn("peq-b".into(), "B", config.parametric_eq.ab_slot_b, palette, move |w, cx| {
+                            cb_b(slot_b.clone(), w, cx);
+                        }))
+                        .child(chip_btn("peq-add".into(), "+ Band", false, palette, move |w, cx| {
+                            cb_add(add_cfg.clone(), w, cx);
+                        })),
+                ),
+        )
+        .child(eq_canvas)
+        .child(band_chips)
+        .children(editor)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_opra_panel(
+    config: &DspConfig,
+    search_input: &Entity<InputState>,
+    results: &[OpraProfile],
+    total: usize,
+    syncing: bool,
+    palette: Palette,
+    on_update: impl Fn(DspConfig, &mut Window, &mut App) + Clone + 'static,
+    on_sync: impl Fn(&mut Window, &mut App) + 'static,
+    on_apply: impl Fn(String, &mut Window, &mut App) + Clone + 'static,
+) -> impl IntoElement {
+    let mut tog = config.clone();
+    tog.opra_eq.enabled = !tog.opra_eq.enabled;
+
+    let mut list = div()
+        .id("opra-list")
+        .flex()
+        .flex_col()
+        .max_h(px(300.0))
+        .overflow_y_scroll()
+        .gap_1p5();
+    for (i, prof) in results.iter().enumerate() {
+        let active = config.opra_eq.selected_profile_id.as_deref() == Some(prof.id.as_str());
+        let id = prof.id.clone();
+        let cb = on_apply.clone();
+        list = list.child(
+            div()
+                .id(("opra-item", i))
+                .flex()
+                .items_center()
+                .justify_between()
+                .px_3()
+                .py_2()
+                .rounded_md()
+                .bg(palette.bg_sidebar)
+                .border_1()
+                .border_color(if active {
+                    palette.accent_primary
+                } else {
+                    palette.border_subtle
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .min_w_0()
+                        .flex_1()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette.text_primary)
+                                .truncate()
+                                .child(prof.display_name()),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(palette.text_secondary)
+                                .truncate()
+                                .child(format!(
+                                    "{} · {} bands · {:+.1} dB",
+                                    prof.author,
+                                    prof.bands.len(),
+                                    prof.gain_db
+                                )),
+                        ),
+                )
+                .child(chip_btn(
+                    ("opra-apply", i).into(),
+                    if active { "Applied" } else { "Apply" },
+                    active,
+                    palette,
+                    move |w, cx| cb(id.clone(), w, cx),
+                )),
+        );
+    }
+
+    div()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(panel_header(
+            "OPRA Headphone EQ",
+            config.opra_eq.enabled,
+            palette,
+            move |w, cx| on_update(tog.clone(), w, cx),
+        ))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .bg(palette.bg_sidebar)
+                        .border_1()
+                        .border_color(palette.border_subtle)
+                        .child(
+                            Input::new(search_input)
+                                .appearance(false)
+                                .cleanable(true)
+                                .prefix(icon(IconName::Search, 13.0, palette.text_secondary)),
+                        ),
+                )
+                .child(chip_btn(
+                    "opra-sync".into(),
+                    if syncing {
+                        "Syncing...".into()
+                    } else {
+                        format!("Sync Catalog ({total})")
+                    },
+                    false,
+                    palette,
+                    move |w, cx| on_sync(w, cx),
+                )),
+        )
+        .when_some(config.opra_eq.profile_name.clone(), |el, name| {
+            el.child(
+                div()
+                    .text_xs()
+                    .text_color(palette.accent_primary)
+                    .child(format!(
+                        "Active profile: {name} ({} bands, preamp {:+.1} dB)",
+                        config.opra_eq.bands.len(),
+                        config.opra_eq.gain_db
+                    )),
+            )
+        })
+        .child(list)
+}
+
+fn render_convolution_panel(
+    config: &DspConfig,
+    palette: Palette,
+    on_update: impl Fn(DspConfig, &mut Window, &mut App) + Clone + 'static,
+    on_pick_ir: impl Fn(&mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let mut tog = config.clone();
+    tog.convolution.enabled = !tog.convolution.enabled;
+    let cb_tog = on_update.clone();
+
+    let mut ts = config.clone();
+    ts.convolution.true_stereo = !ts.convolution.true_stereo;
+    let cb_ts = on_update.clone();
+
+    let mut clr = config.clone();
+    clr.convolution.ir_path = None;
+    clr.convolution.enabled = false;
+    let cb_clr = on_update;
+
+    div()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(panel_header(
+            "Convolution (Partitioned FFT)",
+            config.convolution.enabled,
+            palette,
+            move |w, cx| cb_tog(tog.clone(), w, cx),
+        ))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(chip_btn("conv-pick".into(), "Load IR (.wav / .cfg / .zip)", true, palette, move |w, cx| {
+                    on_pick_ir(w, cx);
+                }))
+                .child(chip_btn("conv-clr".into(), "Clear", false, palette, move |w, cx| {
+                    cb_clr(clr.clone(), w, cx);
+                })),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(palette.text_secondary)
+                .child(
+                    config
+                        .convolution
+                        .ir_path
+                        .as_ref()
+                        .map(|p| format!("IR: {}", p.display()))
+                        .unwrap_or_else(|| "No impulse response file loaded.".into()),
+                ),
+        )
+        .child(chip_btn(
+            "conv-ts".into(),
+            if config.convolution.true_stereo {
+                "True Stereo (4-ch Matrix): On"
+            } else {
+                "True Stereo (4-ch Matrix): Off"
+            },
+            config.convolution.true_stereo,
+            palette,
+            move |w, cx| cb_ts(ts.clone(), w, cx),
+        ))
+}
+
+fn render_speaker_panel(
+    config: &DspConfig,
+    palette: Palette,
+    on_update: impl Fn(DspConfig, &mut Window, &mut App) + Clone + 'static,
+) -> impl IntoElement {
+    let mut tog = config.clone();
+    tog.speaker_setup.enabled = !tog.speaker_setup.enabled;
+    let cb_tog = on_update.clone();
+
+    let mut inv_l = config.clone();
+    inv_l.speaker_setup.invert_left = !inv_l.speaker_setup.invert_left;
+    let mut inv_r = config.clone();
+    inv_r.speaker_setup.invert_right = !inv_r.speaker_setup.invert_right;
+    let mut swap = config.clone();
+    swap.speaker_setup.swap_lr = !swap.speaker_setup.swap_lr;
+    let cb_il = on_update.clone();
+    let cb_ir = on_update.clone();
+    let cb_sw = on_update;
+
+    div()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(panel_header(
+            "Speaker Setup",
+            config.speaker_setup.enabled,
+            palette,
+            move |w, cx| cb_tog(tog.clone(), w, cx),
+        ))
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .child(chip_btn(
+                    "sp-inv-l".into(),
+                    "Invert Left 180°",
+                    config.speaker_setup.invert_left,
+                    palette,
+                    move |w, cx| cb_il(inv_l.clone(), w, cx),
+                ))
+                .child(chip_btn(
+                    "sp-inv-r".into(),
+                    "Invert Right 180°",
+                    config.speaker_setup.invert_right,
+                    palette,
+                    move |w, cx| cb_ir(inv_r.clone(), w, cx),
+                ))
+                .child(chip_btn(
+                    "sp-swap".into(),
+                    "Swap L / R",
+                    config.speaker_setup.swap_lr,
+                    palette,
+                    move |w, cx| cb_sw(swap.clone(), w, cx),
+                )),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(palette.text_secondary)
+                .child(format!(
+                    "Delay L: {:.2} ms · R: {:.2} ms  |  Gain L: {:+.1} dB · R: {:+.1} dB",
+                    config.speaker_setup.left_delay_ms,
+                    config.speaker_setup.right_delay_ms,
+                    config.speaker_setup.left_gain_db,
+                    config.speaker_setup.right_gain_db
+                )),
+        )
+}
+
+fn render_crossfeed_panel(
+    config: &DspConfig,
+    palette: Palette,
+    on_update: impl Fn(DspConfig, &mut Window, &mut App) + Clone + 'static,
+) -> impl IntoElement {
+    let mut tog = config.clone();
+    tog.crossfeed.enabled = !tog.crossfeed.enabled;
+    let cb_tog = on_update.clone();
+
+    let mut row = div().flex().flex_wrap().gap_1p5();
+    for (i, preset) in [
+        CrossfeedPreset::Bs2b,
+        CrossfeedPreset::ChuMoy,
+        CrossfeedPreset::JanMeier,
+        CrossfeedPreset::Custom,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut next = config.clone();
+        next.crossfeed.preset = preset;
+        let (fc, feed) = preset.params();
+        next.crossfeed.cutoff_hz = fc;
+        next.crossfeed.feed_db = feed;
+        let cb = on_update.clone();
+        row = row.child(chip_btn(
+            ("cf-p", i).into(),
+            preset.label(),
+            config.crossfeed.preset == preset,
+            palette,
+            move |w, cx| cb(next.clone(), w, cx),
+        ));
+    }
+
+    div()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(panel_header(
+            "Crossfeed (Headphone Spatial Simulation)",
+            config.crossfeed.enabled,
+            palette,
+            move |w, cx| cb_tog(tog.clone(), w, cx),
+        ))
+        .child(row)
+        .child(
+            div()
+                .text_xs()
+                .text_color(palette.text_secondary)
+                .child(format!(
+                    "Cutoff: {:.0} Hz · Feed Level: {:.1} dB",
+                    config.crossfeed.cutoff_hz, config.crossfeed.feed_db
+                )),
+        )
+}
+
+fn render_procedural_panel(
+    config: &DspConfig,
+    palette: Palette,
+    on_update: impl Fn(DspConfig, &mut Window, &mut App) + Clone + 'static,
+) -> impl IntoElement {
+    let mut tog = config.clone();
+    tog.procedural_eq.enabled = !tog.procedural_eq.enabled;
+    let cb_tog = on_update.clone();
+
+    let mut add_gain = config.clone();
+    add_gain.procedural_eq.nodes.push(ProceduralNode::Gain {
+        db: -3.0,
+        channel: PeQChannel::Both,
+    });
+    let mut add_inv = config.clone();
+    add_inv.procedural_eq.nodes.push(ProceduralNode::InvertPhase {
+        channel: PeQChannel::Left,
+    });
+    let mut add_xover = config.clone();
+    add_xover.procedural_eq.nodes.push(ProceduralNode::Crossover {
+        freq_hz: 120.0,
+        is_highpass: true,
+        order: 4,
+        channel: PeQChannel::Both,
+    });
+    let cb_g = on_update.clone();
+    let cb_i = on_update.clone();
+    let cb_x = on_update.clone();
+
+    let mut node_list = div().flex().flex_col().gap_1p5();
+    for (idx, node) in config.procedural_eq.nodes.iter().enumerate() {
+        let mut rm = config.clone();
+        rm.procedural_eq.nodes.remove(idx);
+        let cb_rm = on_update.clone();
+        node_list = node_list.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .px_3()
+                .py_1p5()
+                .rounded_md()
+                .bg(palette.bg_sidebar)
+                .border_1()
+                .border_color(palette.border_subtle)
+                .text_xs()
+                .text_color(palette.text_primary)
+                .child(format!("{}. {:?}", idx + 1, node))
+                .child(chip_btn(
+                    ("proc-rm", idx).into(),
+                    "Remove",
+                    false,
+                    palette,
+                    move |w, cx| cb_rm(rm.clone(), w, cx),
+                )),
+        );
+    }
+
+    div()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(panel_header(
+            "Procedural EQ",
+            config.procedural_eq.enabled,
+            palette,
+            move |w, cx| cb_tog(tog.clone(), w, cx),
+        ))
+        .child(
+            div()
+                .flex()
+                .gap_1p5()
+                .child(chip_btn("proc-add-g".into(), "+ Gain (-3 dB)", false, palette, move |w, cx| {
+                    cb_g(add_gain.clone(), w, cx);
+                }))
+                .child(chip_btn("proc-add-i".into(), "+ Invert L", false, palette, move |w, cx| {
+                    cb_i(add_inv.clone(), w, cx);
+                }))
+                .child(chip_btn("proc-add-x".into(), "+ Crossover 120Hz", false, palette, move |w, cx| {
+                    cb_x(add_xover.clone(), w, cx);
+                })),
+        )
+        .child(node_list)
+}
+
+fn panel_header(
+    title: &'static str,
+    enabled: bool,
+    palette: Palette,
+    on_toggle: impl Fn(&mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .child(
+            div()
+                .text_base()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(palette.text_primary)
+                .child(title),
+        )
+        .child(chip_btn(
+            ("ph-tog", title.len()).into(),
+            if enabled { "On" } else { "Off" },
+            enabled,
+            palette,
+            on_toggle,
+        ))
+}
+
+fn labeled_row(label: &'static str, content: impl IntoElement, palette: Palette) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(div().text_xs().text_color(palette.text_secondary).child(label))
+        .child(content)
+}
+
+fn chip_btn(
+    id: ElementId,
+    label: impl Into<SharedString>,
+    active: bool,
+    palette: Palette,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .px_2p5()
+        .py_1()
+        .rounded_md()
+        .cursor_pointer()
+        .text_xs()
+        .when(active, |el| {
+            el.bg(palette.accent_primary).text_color(rgb(0xFFFFFF))
+        })
+        .when(!active, |el| {
+            el.bg(palette.bg_sidebar)
+                .border_1()
+                .border_color(palette.border_subtle)
+                .text_color(palette.text_secondary)
+                .hover(|s| s.bg(palette.bg_hover))
+        })
+        .on_click(move |_, w, cx| on_click(w, cx))
+        .child(label.into())
+}

@@ -12,6 +12,7 @@ use crate::{
         albums::render_albums,
         artist_detail::render_artist_detail,
         artists::render_artists,
+        dsp::render_dsp,
         empty_state,
         folders::render_folders,
         genres::render_genres,
@@ -36,8 +37,9 @@ use gpui_kit::{
 };
 use retrono_core::{
     AlbumDetail, AlbumSummary, ArtistDetail, ArtistSummary, CoreCommand, CoreEvent, DeviceInfo,
-    FolderEntry, LibrarySnapshot, PlayActionPrefs, PlaybackState, QueueSnapshot, Route,
-    SearchResults, ThemeMode, TrackRow, UserStateSnapshot, VolumeLevelingConfig,
+    DspConfig, DspPreset, DspStageKind, FolderEntry, LibrarySnapshot, OpraProfile,
+    PlayActionPrefs, PlaybackState, QueueSnapshot, Route, SearchResults, ThemeMode, TrackRow,
+    UserStateSnapshot, VolumeLevelingConfig,
 };
 use retrono_server::CoreHandle;
 use std::path::PathBuf;
@@ -60,6 +62,7 @@ struct PlaybarEntity {
     playback: PlaybackState,
     hover_ratio: Option<f32>,
     queue_open: bool,
+    dsp_active: bool,
     theme_mode: ThemeMode,
 }
 
@@ -75,6 +78,7 @@ impl Render for PlaybarEntity {
         let sh_np = self.shell.clone();
         let sh_dm = self.shell.clone();
         let sh_q = self.shell.clone();
+        let sh_dsp = self.shell.clone();
         let sh_sp = self.shell.clone();
         let sh_dev = self.shell.clone();
 
@@ -83,6 +87,7 @@ impl Render for PlaybarEntity {
             palette,
             self.hover_ratio,
             self.queue_open,
+            self.dsp_active,
             move |_, _| {
                 let _ = cmd_play.send(CoreCommand::TogglePlayPause);
             },
@@ -111,6 +116,15 @@ impl Render for PlaybarEntity {
             },
             move |_, cx| {
                 let _ = sh_q.update(cx, |this, cx| this.toggle_popover(ActivePopover::Queue, cx));
+            },
+            move |_, cx| {
+                let _ = sh_dsp.update(cx, |this, cx| {
+                    if this.route == Route::Dsp {
+                        this.go_back(cx);
+                    } else {
+                        this.navigate(Route::Dsp, cx);
+                    }
+                });
             },
             move |_, _| {
                 let _ = cmd_mute.send(CoreCommand::ToggleMute);
@@ -197,6 +211,15 @@ pub struct ShellView {
     artists_arc: Arc<[ArtistSummary]>,
     queue: QueueSnapshot,
     user_state: UserStateSnapshot,
+    dsp_config: DspConfig,
+    dsp_presets: Vec<DspPreset>,
+    dsp_selected_stage: DspStageKind,
+    dsp_selected_band: usize,
+    dsp_dragging_band: Option<usize>,
+    opra_search_input: Entity<InputState>,
+    opra_results: Vec<OpraProfile>,
+    opra_total: usize,
+    opra_syncing: bool,
     album_detail: Option<AlbumDetail>,
     artist_detail: Option<ArtistDetail>,
     folder_current: Option<PathBuf>,
@@ -219,6 +242,7 @@ pub struct ShellView {
     media_controls: OsMediaControls,
     _event_task: Task<()>,
     _search_sub: Subscription,
+    _opra_sub: Subscription,
     _search_debounce: Option<Task<()>>,
 }
 
@@ -234,6 +258,7 @@ impl ShellView {
             playback: PlaybackState::default(),
             hover_ratio: None,
             queue_open: false,
+            dsp_active: false,
             theme_mode,
         });
         let status_entity = cx.new(|_| StatusBadgeEntity {
@@ -271,6 +296,15 @@ impl ShellView {
             }
         });
 
+        let opra_search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search headphones..."));
+        let cmd_opra = core.cmd_tx.clone();
+        let opra_sub = cx.subscribe(&opra_search_input, move |_, state, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change | InputEvent::PressEnter { .. }) {
+                let q = state.read(cx).value().to_string();
+                let _ = cmd_opra.send(CoreCommand::SearchOpra(q));
+            }
+        });
+
         let evt_rx = core.evt_rx.clone();
         let event_task = cx.spawn(async move |this, cx| {
             while let Ok(event) = evt_rx.recv_async().await {
@@ -288,8 +322,26 @@ impl ShellView {
                                 // Avoid re-rendering the entire library view on every 250 ms tick.
                                 notify_shell = matches!(
                                     view.route,
-                                    Route::NowPlaying | Route::DisplayMode
+                                    Route::NowPlaying | Route::DisplayMode | Route::Dsp
                                 ) || view.popover == ActivePopover::SignalPath;
+                            }
+                            CoreEvent::DspConfigUpdated { config, presets } => {
+                                let dsp_on = config.is_effectively_active();
+                                view.playbar_entity.update(cx, |pb, cx| {
+                                    pb.dsp_active = dsp_on;
+                                    cx.notify();
+                                });
+                                view.dsp_config = config;
+                                view.dsp_presets = presets;
+                            }
+                            CoreEvent::OpraCatalogUpdated {
+                                syncing,
+                                total,
+                                results,
+                            } => {
+                                view.opra_syncing = syncing;
+                                view.opra_total = total;
+                                view.opra_results = results;
                             }
                             CoreEvent::DevicesUpdated(devices) => view.devices = devices,
                             CoreEvent::LibraryUpdated(snapshot) => {
@@ -377,6 +429,15 @@ impl ShellView {
             artists_arc: Arc::from([]),
             queue: QueueSnapshot::default(),
             user_state: UserStateSnapshot::default(),
+            dsp_config: DspConfig::default(),
+            dsp_presets: Vec::new(),
+            dsp_selected_stage: DspStageKind::ParametricEq,
+            dsp_selected_band: 0,
+            dsp_dragging_band: None,
+            opra_search_input,
+            opra_results: Vec::new(),
+            opra_total: 0,
+            opra_syncing: false,
             album_detail: None,
             artist_detail: None,
             folder_current: None,
@@ -399,6 +460,7 @@ impl ShellView {
             media_controls,
             _event_task: event_task,
             _search_sub: search_sub,
+            _opra_sub: opra_sub,
             _search_debounce: None,
         }
     }
@@ -499,6 +561,28 @@ impl ShellView {
             if let Ok(Ok(Some(paths))) = rx.await {
                 if !paths.is_empty() {
                     let _ = cmd_tx.send(CoreCommand::AddWatchedFolders(paths));
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn prompt_pick_ir(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Select Convolution IR (.wav / .cfg / .zip)".into()),
+        });
+        let mut cfg = self.dsp_config.clone();
+        let cmd_tx = self.core.cmd_tx.clone();
+        cx.spawn(async move |_, _| {
+            if let Ok(Ok(Some(mut paths))) = rx.await {
+                if let Some(p) = paths.pop() {
+                    cfg.enabled = true;
+                    cfg.convolution.enabled = true;
+                    cfg.convolution.ir_path = Some(p);
+                    let _ = cmd_tx.send(CoreCommand::SetDspConfig(cfg));
                 }
             }
         })
@@ -824,9 +908,90 @@ impl ShellView {
                 )
                 .into_any_element()
             }
+            Route::Dsp => {
+                let v_upd = view.clone();
+                let v_stage = view.clone();
+                let v_band = view.clone();
+                let v_drag = view.clone();
+                let v_save = view.clone();
+                let v_pr = view.clone();
+                let v_sync = view.clone();
+                let v_opra = view.clone();
+                let v_ir = view;
+                let preset_count = self.dsp_presets.len();
+                render_dsp(
+                    &self.dsp_config,
+                    &self.dsp_presets,
+                    &self.playback.signal_path,
+                    self.dsp_selected_stage,
+                    self.dsp_selected_band,
+                    self.dsp_dragging_band,
+                    &self.opra_search_input,
+                    &self.opra_results,
+                    self.opra_total,
+                    self.opra_syncing,
+                    palette,
+                    move |cfg, _, cx| {
+                        let _ = v_upd.update(cx, |this, cx| {
+                            this.dsp_config = cfg.clone();
+                            this.send_cmd(CoreCommand::SetDspConfig(cfg));
+                            cx.notify();
+                        });
+                    },
+                    move |st, _, cx| {
+                        let _ = v_stage.update(cx, |this, cx| {
+                            this.dsp_selected_stage = st;
+                            cx.notify();
+                        });
+                    },
+                    move |idx, _, cx| {
+                        let _ = v_band.update(cx, |this, cx| {
+                            this.dsp_selected_band = idx;
+                            cx.notify();
+                        });
+                    },
+                    move |idx, _, cx| {
+                        let _ = v_drag.update(cx, |this, cx| {
+                            if this.dsp_dragging_band != idx {
+                                this.dsp_dragging_band = idx;
+                                cx.notify();
+                            }
+                        });
+                    },
+                    move |_, cx| {
+                        let _ = v_save.update(cx, |this, _| {
+                            this.send_cmd(CoreCommand::SaveDspPreset {
+                                name: format!("Preset {}", preset_count + 1),
+                                config: this.dsp_config.clone(),
+                            });
+                        });
+                    },
+                    move |cfg, _, cx| {
+                        let _ = v_pr.update(cx, |this, cx| {
+                            this.dsp_config = cfg.clone();
+                            this.send_cmd(CoreCommand::SetDspConfig(cfg));
+                            cx.notify();
+                        });
+                    },
+                    move |_, cx| {
+                        let _ = v_sync.update(cx, |this, _| {
+                            this.send_cmd(CoreCommand::SyncOpraCatalog);
+                        });
+                    },
+                    move |id, _, cx| {
+                        let _ = v_opra.update(cx, |this, _| {
+                            this.send_cmd(CoreCommand::ApplyOpraProfile(id));
+                        });
+                    },
+                    move |_, cx| {
+                        let _ = v_ir.update(cx, |this, cx| this.prompt_pick_ir(cx));
+                    },
+                )
+                .into_any_element()
+            }
             other => empty_state(
                 other.label(),
-                "Planned for an upcoming milestone (M4–M6).",
+                "Planned for an upcoming milestone (M5–M6).",
                 palette,
             )
             .into_any_element(),
@@ -880,6 +1045,7 @@ impl Render for ShellView {
         let view_dev_close = view.clone();
         let view_backdrop_close = view.clone();
         let view_dev_sel = view.clone();
+        let view_asio_panel = view.clone();
         let view_q_jump = view.clone();
         let view_q_rm = view.clone();
         let view_q_mv = view.clone();
@@ -920,6 +1086,11 @@ impl Render for ShellView {
                     move |cfg, _, cx| {
                         let _ = view_dev_sel.update(cx, |this, _| {
                             this.send_cmd(CoreCommand::SelectDevice(cfg));
+                        });
+                    },
+                    move |dev_id, _, cx| {
+                        let _ = view_asio_panel.update(cx, |this, _| {
+                            this.send_cmd(CoreCommand::OpenAsioControlPanel(dev_id));
                         });
                     },
                     move |_, cx| {

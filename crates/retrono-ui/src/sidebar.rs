@@ -51,6 +51,10 @@ pub fn render_sidebar(
                 .pt_2()
                 .border_t_1()
                 .border_color(palette.border_subtle)
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .child(nav_item(Route::Dsp, active, collapsed, palette, on_select.clone()))
                 .child(nav_item(Route::Settings, active, collapsed, palette, on_select)),
         )
 }

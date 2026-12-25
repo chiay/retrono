@@ -2,7 +2,8 @@ use retrono_audio::decoder::dsd::{DsdDecoder, pack_dop_v11};
 use retrono_audio::decoder::open_decoder;
 use retrono_audio::output::LoopbackSink;
 use retrono_audio::pipeline::ActivePipeline;
-use retrono_core::{AudioDecoder, OutputConfig, OutputMode, SignalQuality};
+use retrono_core::{AudioDecoder, DspConfig, OutputConfig, OutputMode, SignalQuality};
+use retrono_dsp::DspHandle;
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::fs;
@@ -89,6 +90,7 @@ fn wav_16bit_and_24bit_bit_exact_through_pipeline() {
             0.0,
             0.0,
             false,
+            DspHandle::default(),
             Arc::new(move |st| {
                 if !st.playing && st.current_track.is_some() {
                     done_c.store(true, std::sync::atomic::Ordering::Release);
@@ -137,6 +139,7 @@ fn gapless_matching_wav_splice_has_zero_gap() {
         0.0,
         0.0,
         false,
+        DspHandle::default(),
         Arc::new(move |st| {
             if !st.playing && st.queue_len == 0 && st.current_track.is_some() {
                 done_c.store(true, std::sync::atomic::Ordering::Release);
@@ -304,6 +307,7 @@ fn crossfade_transition_is_click_free() {
         0.05,
         0.0,
         false,
+        DspHandle::default(),
         Arc::new(move |st| {
             if !st.playing && st.queue_len == 0 && st.current_track.is_some() {
                 done_c.store(true, std::sync::atomic::Ordering::Release);
@@ -415,6 +419,7 @@ fn partial_write_backend_preserves_every_sample_bit_exact() {
             0.0,
             0.0,
             false,
+            DspHandle::default(),
             Arc::new(move |st| {
                 if !st.playing && st.current_track.is_some() {
                     done_c.store(true, std::sync::atomic::Ordering::Release);
@@ -480,6 +485,7 @@ fn dop_stream_ignores_software_volume_and_mutes_with_valid_markers() {
         0.0,
         0.0,
         false,
+        DspHandle::default(),
         Arc::new(move |st| {
             if !st.playing && st.current_track.is_some() {
                 d1.store(true, std::sync::atomic::Ordering::Release);
@@ -515,6 +521,7 @@ fn dop_stream_ignores_software_volume_and_mutes_with_valid_markers() {
         0.0,
         0.0,
         false,
+        DspHandle::default(),
         Arc::new(move |st| {
             if !st.playing && st.current_track.is_some() {
                 d2.store(true, std::sync::atomic::Ordering::Release);
@@ -554,6 +561,7 @@ fn drain_respects_muted_state() {
         0.0,
         0.0,
         false,
+        DspHandle::default(),
         Arc::new(move |st| {
             if !st.playing && st.current_track.is_some() {
                 d.store(true, std::sync::atomic::Ordering::Release);
@@ -568,4 +576,76 @@ fn drain_respects_muted_state() {
     let out = cap.samples();
     assert_eq!(out.len(), samples.len());
     assert!(out.iter().all(|&s| s == 0), "muted drain leaked non-zero audio");
+}
+
+#[test]
+fn dsd_with_active_dsp_inserts_pcm_stage_and_reports_processing_speed() {
+    let block_size = 64usize;
+    let left_raw: Vec<u8> = (0..block_size).map(|i| if i % 2 == 0 { 0xCC } else { 0x33 }).collect();
+    let right_raw = left_raw.clone();
+    let data_bytes = (block_size * 2) as u32;
+    let mut dsf = Vec::new();
+    dsf.extend_from_slice(b"DSD ");
+    dsf.extend_from_slice(&28u64.to_le_bytes());
+    dsf.extend_from_slice(&(28u64 + 52 + 12 + data_bytes as u64).to_le_bytes());
+    dsf.extend_from_slice(&0u64.to_le_bytes());
+    dsf.extend_from_slice(b"fmt ");
+    dsf.extend_from_slice(&52u64.to_le_bytes());
+    dsf.extend_from_slice(&1u32.to_le_bytes());
+    dsf.extend_from_slice(&0u32.to_le_bytes());
+    dsf.extend_from_slice(&2u32.to_le_bytes());
+    dsf.extend_from_slice(&2u32.to_le_bytes());
+    dsf.extend_from_slice(&2_822_400u32.to_le_bytes());
+    dsf.extend_from_slice(&1u32.to_le_bytes());
+    dsf.extend_from_slice(&((block_size * 8) as u64).to_le_bytes());
+    dsf.extend_from_slice(&(block_size as u32).to_le_bytes());
+    dsf.extend_from_slice(&0u32.to_le_bytes());
+    dsf.extend_from_slice(b"data");
+    dsf.extend_from_slice(&(12 + data_bytes as u64).to_le_bytes());
+    dsf.extend_from_slice(&left_raw);
+    dsf.extend_from_slice(&right_raw);
+
+    let path = temp_path("dsd_dsp_blue.dsf");
+    fs::write(&path, dsf).unwrap();
+
+    let mut cfg = DspConfig::default();
+    cfg.enabled = true;
+    cfg.headroom.enabled = true;
+    cfg.headroom.gain_db = -3.0;
+    let dsp_handle = DspHandle::new(cfg);
+
+    let (sink, cap) = LoopbackSink::new();
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let d = done.clone();
+    let p = ActivePipeline::spawn(
+        path.clone(),
+        VecDeque::new(),
+        OutputConfig {
+            dsd_strategy: retrono_core::DsdStrategy::DoP,
+            ..Default::default()
+        },
+        Box::new(sink),
+        1.0,
+        false,
+        0.0,
+        0.0,
+        false,
+        dsp_handle.clone(),
+        Arc::new(move |st| {
+            if !st.playing && st.current_track.is_some() {
+                d.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }),
+    );
+    while !done.load(std::sync::atomic::Ordering::Acquire) {
+        std::thread::yield_now();
+    }
+    let snap = p.snapshot();
+    p.stop();
+    let _ = fs::remove_file(&path);
+
+    assert_eq!(snap.signal_path.overall_quality(), SignalQuality::Enhanced);
+    assert!(snap.signal_path.stages.iter().any(|s| s.name == "DSD to PCM"));
+    assert!(dsp_handle.processing_speed().is_some());
+    assert!(!cap.samples().is_empty());
 }

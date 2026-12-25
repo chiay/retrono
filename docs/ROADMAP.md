@@ -11,7 +11,7 @@ flowchart LR
     M0["M0: Foundation & CI (Done)"] --> M1["M1: Bit-Perfect Audio\n& Signal Path (Done)"]
     M1 --> M2["M2: Library Engine\n& Core UI (Done)"]
     M2 --> M3["M3: Analysis, Waveforms\n& Queue (Done)"]
-    M3 --> M4["M4: Retrono DSP, OPRA\n& Windows ASIO"]
+    M3 --> M4["M4: Retrono DSP, OPRA\n& Windows ASIO (Done)"]
     M4 --> M5["M5: Graph Metadata,\nClassical & Focus"]
     M5 --> M6["M6: Multi-Room,\nORAT & SlimProto"]
     M6 --> M7["M7: Polish, Packaging\n& Release"]
@@ -80,7 +80,7 @@ flowchart LR
 
 ---
 
-## M4: Retrono DSP Suite, OPRA & Windows ASIO
+## M4: Retrono DSP Suite, OPRA & Windows ASIO *(Completed)*
 **Goal:** Deliver studio-grade 64-bit `f64` per-zone signal processing with full OPRA headphone profile integration and first-class Windows ASIO hardware output alongside WASAPI.
 
 - **Scope & Deliverables:**

@@ -2,6 +2,8 @@ pub mod album_detail;
 pub mod albums;
 pub mod artist_detail;
 pub mod artists;
+pub mod dsp;
+pub mod dsp_eq_canvas;
 pub mod folders;
 pub mod genres;
 pub mod history;

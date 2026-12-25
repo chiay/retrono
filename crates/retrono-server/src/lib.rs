@@ -1,9 +1,10 @@
 use retrono_audio::AudioEngine;
 use retrono_core::{
-    CoreCommand, CoreEvent, PlayActionPrefs, PlaybackState, QueueEntry, QueueSnapshot,
-    VolumeLevelingConfig, VolumeLevelingMode,
+    CoreCommand, CoreEvent, DspConfig, DspPreset, OpraProfile, OutputConfig, PlayActionPrefs,
+    PlaybackState, QueueEntry, QueueSnapshot, VolumeLevelingConfig, VolumeLevelingMode,
 };
 use retrono_db::SqliteStore;
+use retrono_dsp::opra::{OPRA_DATABASE_URL, builtin_opra_profiles, parse_opra_jsonl, search_opra};
 use retrono_library::{LibraryManager, analysis::compute_album_lufs, artwork::ArtworkCache};
 use retrono_metadata::Enricher;
 use retrono_transport::TransportManager;
@@ -153,12 +154,17 @@ pub struct CoreHandle {
 }
 
 struct CoreRuntime {
+    data_dir: PathBuf,
     audio: AudioEngine,
     library: LibraryManager,
     meta_resolver: TrackMetaResolver,
     active_profile_id: i64,
     play_actions: PlayActionPrefs,
     volume_leveling: VolumeLevelingConfig,
+    dsp_config: DspConfig,
+    dsp_presets: Vec<DspPreset>,
+    opra_catalog: Arc<Mutex<Vec<OpraProfile>>>,
+    opra_syncing: Arc<AtomicBool>,
     sleep_timer_end: Option<Instant>,
     scanning: Arc<AtomicBool>,
     scan_pending: Arc<AtomicBool>,
@@ -212,6 +218,32 @@ impl CoreRuntime {
             .flatten()
             .and_then(|s| s.parse::<f32>().ok())
             .unwrap_or(0.0);
+        let dsp_config: DspConfig = library
+            .db()
+            .get_pref("dsp_config_json")
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        let dsp_presets: Vec<DspPreset> = library
+            .db()
+            .get_pref("dsp_presets_json")
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        let saved_output_cfg: Option<OutputConfig> = library
+            .db()
+            .get_pref("output_config_json")
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str(&s).ok());
+        let opra_cache_path = data_dir.join("opra_database_v1.jsonl");
+        let initial_opra = std::fs::read_to_string(&opra_cache_path)
+            .ok()
+            .map(|txt| parse_opra_jsonl(&txt))
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(builtin_opra_profiles);
 
         let watch_db = library.db().clone();
         let watch_tx = evt_tx.clone();
@@ -229,14 +261,23 @@ impl CoreRuntime {
 
         let mut audio = AudioEngine::new(on_update);
         audio.set_crossfade_secs(crossfade_secs);
+        audio.set_dsp_config(dsp_config.clone());
+        if let Some(cfg) = saved_output_cfg {
+            audio.set_output_config(cfg);
+        }
 
         Self {
+            data_dir,
             audio,
             library,
             meta_resolver,
             active_profile_id,
             play_actions,
             volume_leveling,
+            dsp_config,
+            dsp_presets,
+            opra_catalog: Arc::new(Mutex::new(initial_opra)),
+            opra_syncing: Arc::new(AtomicBool::new(false)),
             sleep_timer_end: None,
             scanning: Arc::new(AtomicBool::new(false)),
             scan_pending: Arc::new(AtomicBool::new(false)),
@@ -318,6 +359,87 @@ impl CoreRuntime {
         {
             let _ = self.evt_tx.send(CoreEvent::UserStateUpdated(us));
         }
+    }
+
+    fn emit_dsp(&self) {
+        let _ = self.evt_tx.send(CoreEvent::DspConfigUpdated {
+            config: self.dsp_config.clone(),
+            presets: self.dsp_presets.clone(),
+        });
+    }
+
+    fn emit_opra(&self, query: &str) {
+        let cat = self.opra_catalog.lock().unwrap();
+        let _ = self.evt_tx.send(CoreEvent::OpraCatalogUpdated {
+            syncing: self.opra_syncing.load(Ordering::Relaxed),
+            total: cat.len(),
+            results: search_opra(&cat, query, 40),
+        });
+    }
+
+    fn persist_dsp(&self) {
+        if let Ok(json) = serde_json::to_string(&self.dsp_config) {
+            let _ = self.library.db().set_pref("dsp_config_json".into(), json);
+        }
+    }
+
+    fn persist_presets(&self) {
+        if let Ok(json) = serde_json::to_string(&self.dsp_presets) {
+            let _ = self.library.db().set_pref("dsp_presets_json".into(), json);
+        }
+    }
+
+    fn spawn_opra_sync(&self) {
+        if self.opra_syncing.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let cache_path = self.data_dir.join("opra_database_v1.jsonl");
+        let cat_arc = self.opra_catalog.clone();
+        let syncing = self.opra_syncing.clone();
+        let tx = self.evt_tx.clone();
+        {
+            let cat = cat_arc.lock().unwrap();
+            let _ = tx.send(CoreEvent::OpraCatalogUpdated {
+                syncing: true,
+                total: cat.len(),
+                results: search_opra(&cat, "", 40),
+            });
+        }
+
+        tokio::spawn(async move {
+            let res = async {
+                let client = reqwest::Client::builder()
+                    .user_agent("retrono/0.1")
+                    .timeout(Duration::from_secs(30))
+                    .build()?;
+                let body = client.get(OPRA_DATABASE_URL).send().await?.error_for_status()?.text().await?;
+                Ok::<String, reqwest::Error>(body)
+            }
+            .await;
+
+            match res {
+                Ok(text) => {
+                    let parsed = parse_opra_jsonl(&text);
+                    if !parsed.is_empty() {
+                        let tmp = cache_path.with_extension("jsonl.tmp");
+                        if std::fs::write(&tmp, text.as_bytes()).is_ok() {
+                            let _ = std::fs::rename(&tmp, &cache_path);
+                        }
+                        *cat_arc.lock().unwrap() = parsed;
+                    }
+                }
+                Err(err) => {
+                    let _ = tx.send(CoreEvent::Error(format!("OPRA sync failed: {err}")));
+                }
+            }
+            syncing.store(false, Ordering::Release);
+            let cat = cat_arc.lock().unwrap();
+            let _ = tx.send(CoreEvent::OpraCatalogUpdated {
+                syncing: false,
+                total: cat.len(),
+                results: search_opra(&cat, "", 40),
+            });
+        });
     }
 
     fn on_track_active(&mut self, state: &PlaybackState) {
@@ -805,7 +927,64 @@ impl CoreRuntime {
             }
             CoreCommand::SetVolume(vol) => self.audio.set_volume(vol),
             CoreCommand::ToggleMute => self.audio.toggle_mute(),
-            CoreCommand::SelectDevice(cfg) => self.audio.set_output_config(cfg),
+            CoreCommand::SelectDevice(cfg) => {
+                if let Ok(json) = serde_json::to_string(&cfg) {
+                    let _ = self.library.db().set_pref("output_config_json".into(), json);
+                }
+                self.audio.set_output_config(cfg);
+            }
+            CoreCommand::SetDspConfig(cfg) => {
+                self.dsp_config = cfg.clone();
+                self.audio.set_dsp_config(cfg);
+                self.persist_dsp();
+                self.emit_dsp();
+            }
+            CoreCommand::SaveDspPreset { name, config } => {
+                let id = name
+                    .trim()
+                    .to_ascii_lowercase()
+                    .replace(' ', "-");
+                if let Some(existing) = self.dsp_presets.iter_mut().find(|p| p.id == id) {
+                    existing.name = name;
+                    existing.config = config;
+                } else {
+                    self.dsp_presets.push(DspPreset { id, name, config });
+                }
+                self.persist_presets();
+                self.emit_dsp();
+            }
+            CoreCommand::DeleteDspPreset(id) => {
+                self.dsp_presets.retain(|p| p.id != id);
+                self.persist_presets();
+                self.emit_dsp();
+            }
+            CoreCommand::SyncOpraCatalog => self.spawn_opra_sync(),
+            CoreCommand::SearchOpra(q) => self.emit_opra(&q),
+            CoreCommand::ApplyOpraProfile(id) => {
+                let found = self
+                    .opra_catalog
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|p| p.id == id)
+                    .cloned();
+                if let Some(prof) = found {
+                    self.dsp_config.enabled = true;
+                    self.dsp_config.opra_eq.enabled = true;
+                    self.dsp_config.opra_eq.selected_profile_id = Some(prof.id.clone());
+                    self.dsp_config.opra_eq.profile_name = Some(prof.display_name());
+                    self.dsp_config.opra_eq.gain_db = prof.gain_db;
+                    self.dsp_config.opra_eq.bands = prof.bands;
+                    self.audio.set_dsp_config(self.dsp_config.clone());
+                    self.persist_dsp();
+                    self.emit_dsp();
+                }
+            }
+            CoreCommand::OpenAsioControlPanel(dev_id) => {
+                if let Err(e) = self.audio.open_control_panel(dev_id.as_deref()) {
+                    let _ = self.evt_tx.send(CoreEvent::Error(e.to_string()));
+                }
+            }
             CoreCommand::RefreshDevices => self.emit_devices(),
             CoreCommand::AddWatchedFolder(path) => match self.library.db().add_root(path) {
                 Ok(_) => {
@@ -931,6 +1110,8 @@ pub fn start_embedded_in(data_dir: PathBuf) -> CoreHandle {
                 core.emit_library();
                 core.emit_queue();
                 core.emit_user_state();
+                core.emit_dsp();
+                core.emit_opra("");
                 let mut init_state = core.audio.state();
                 core.meta_resolver.enrich(&mut init_state);
                 let _ = evt_tx.send(CoreEvent::PlaybackUpdated(init_state));
@@ -1246,6 +1427,71 @@ mod tests {
             }
         }
         assert!(saw_queue);
+
+        drop(handle);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn dsp_config_presets_and_opra_apply_roundtrip() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("retrono_m4_srv_{nanos}"));
+        let handle = start_embedded_in(dir.clone());
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut first_opra_id = None;
+        while Instant::now() < deadline {
+            if let Ok(CoreEvent::OpraCatalogUpdated { results, .. }) =
+                handle.evt_rx.recv_timeout(Duration::from_millis(100))
+            {
+                if let Some(p) = results.first() {
+                    first_opra_id = Some(p.id.clone());
+                    break;
+                }
+            }
+        }
+        let opra_id = first_opra_id.expect("builtin OPRA catalog should emit on startup");
+        handle
+            .cmd_tx
+            .send(CoreCommand::ApplyOpraProfile(opra_id.clone()))
+            .unwrap();
+
+        let mut applied_cfg = None;
+        while Instant::now() < deadline {
+            if let Ok(CoreEvent::DspConfigUpdated { config, .. }) =
+                handle.evt_rx.recv_timeout(Duration::from_millis(100))
+            {
+                if config.opra_eq.selected_profile_id.as_deref() == Some(opra_id.as_str()) {
+                    applied_cfg = Some(config);
+                    break;
+                }
+            }
+        }
+        let cfg = applied_cfg.expect("OPRA profile should apply into DspConfig");
+        assert!(cfg.enabled && cfg.opra_eq.enabled);
+
+        handle
+            .cmd_tx
+            .send(CoreCommand::SaveDspPreset {
+                name: "Headphones".into(),
+                config: cfg,
+            })
+            .unwrap();
+        let mut saw_preset = false;
+        while Instant::now() < deadline {
+            if let Ok(CoreEvent::DspConfigUpdated { presets, .. }) =
+                handle.evt_rx.recv_timeout(Duration::from_millis(100))
+            {
+                if presets.iter().any(|p| p.name == "Headphones") {
+                    saw_preset = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_preset);
 
         drop(handle);
         let _ = std::fs::remove_dir_all(dir);
