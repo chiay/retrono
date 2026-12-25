@@ -1,5 +1,5 @@
 use crate::{
-    device_picker::render_device_picker,
+    device_picker::{DeviceBackendFilter, render_device_picker},
     icons::icon,
     media_controls::OsMediaControls,
     playbar::render_playbar,
@@ -204,6 +204,7 @@ pub struct ShellView {
     theme_mode: ThemeMode,
     playback: PlaybackState,
     devices: Vec<DeviceInfo>,
+    device_filter: DeviceBackendFilter,
     library: LibrarySnapshot,
     tracks_arc: Arc<[TrackRow]>,
     track_paths_arc: Arc<[PathBuf]>,
@@ -422,6 +423,7 @@ impl ShellView {
             theme_mode,
             playback: PlaybackState::default(),
             devices: Vec::new(),
+            device_filter: DeviceBackendFilter::All,
             library: LibrarySnapshot::default(),
             tracks_arc: Arc::from([]),
             track_paths_arc: Arc::from([]),
@@ -1045,6 +1047,7 @@ impl Render for ShellView {
         let view_dev_close = view.clone();
         let view_backdrop_close = view.clone();
         let view_dev_sel = view.clone();
+        let view_dev_filter = view.clone();
         let view_asio_panel = view.clone();
         let view_q_jump = view.clone();
         let view_q_rm = view.clone();
@@ -1078,29 +1081,41 @@ impl Render for ShellView {
                 })
                 .into_any_element(),
             ),
-            ActivePopover::Devices => Some(
-                render_device_picker(
-                    &self.devices,
-                    &self.playback.output_config,
-                    palette,
-                    move |cfg, _, cx| {
-                        let _ = view_dev_sel.update(cx, |this, _| {
-                            this.send_cmd(CoreCommand::SelectDevice(cfg));
-                        });
-                    },
-                    move |dev_id, _, cx| {
-                        let _ = view_asio_panel.update(cx, |this, _| {
-                            this.send_cmd(CoreCommand::OpenAsioControlPanel(dev_id));
-                        });
-                    },
-                    move |_, cx| {
-                        let _ = view_dev_close.update(cx, |this, cx| {
-                            this.toggle_popover(ActivePopover::None, cx);
-                        });
-                    },
+            ActivePopover::Devices => {
+                let max_popover_h =
+                    (f32::from(window.viewport_size().height) - 130.0).clamp(260.0, 520.0);
+                Some(
+                    render_device_picker(
+                        &self.devices,
+                        &self.playback.output_config,
+                        self.device_filter,
+                        max_popover_h,
+                        palette,
+                        move |filter, _, cx| {
+                            let _ = view_dev_filter.update(cx, |this, cx| {
+                                this.device_filter = filter;
+                                cx.notify();
+                            });
+                        },
+                        move |cfg, _, cx| {
+                            let _ = view_dev_sel.update(cx, |this, _| {
+                                this.send_cmd(CoreCommand::SelectDevice(cfg));
+                            });
+                        },
+                        move |dev_id, _, cx| {
+                            let _ = view_asio_panel.update(cx, |this, _| {
+                                this.send_cmd(CoreCommand::OpenAsioControlPanel(dev_id));
+                            });
+                        },
+                        move |_, cx| {
+                            let _ = view_dev_close.update(cx, |this, cx| {
+                                this.toggle_popover(ActivePopover::None, cx);
+                            });
+                        },
+                    )
+                    .into_any_element(),
                 )
-                .into_any_element(),
-            ),
+            }
             ActivePopover::Queue => Some(
                 render_queue_panel(
                     &self.queue,
