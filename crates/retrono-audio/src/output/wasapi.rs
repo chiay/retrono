@@ -463,8 +463,14 @@ impl retrono_core::OutputBackend for WasapiBackend {
             let take = in_frames.min(self.buf_frames - self.pending_frames);
             let base_frame = self.pending_frames;
             for f in 0..take {
+                if self.is_dop {
+                    let top = ((samples[f * in_ch] as u32) >> 24) as u8;
+                    if top == 0x05 || top == 0xFA {
+                        self.dop_pad_toggle = top == 0x05;
+                    }
+                }
                 for c in 0..self.channels {
-                    let s = samples[f * in_ch + c.min(in_ch - 1)];
+                    let s = if c < in_ch { samples[f * in_ch + c] } else { 0 };
                     let offset = ((base_frame + f) * self.channels + c) * self.bytes_per_sample;
                     self.pack_sample_into(s, offset);
                 }
@@ -515,7 +521,7 @@ impl retrono_core::OutputBackend for WasapiBackend {
 
         for f in 0..frames {
             for c in 0..self.channels {
-                let s = samples[f * in_ch + c.min(in_ch - 1)];
+                let s = if c < in_ch { samples[f * in_ch + c] } else { 0 };
                 let offset = (f * self.channels + c) * self.bytes_per_sample;
                 self.pack_sample_into(s, offset);
             }

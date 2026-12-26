@@ -14,6 +14,7 @@ pub struct AlsaBackend {
     valid_bits: u16,
     actual_rate: u32,
     can_pause: bool,
+    is_dop: bool,
     i32_staging: Vec<i32>,
     i16_staging: Vec<i16>,
     byte_staging: Vec<u8>,
@@ -33,6 +34,7 @@ impl AlsaBackend {
             valid_bits: 32,
             actual_rate: 48_000,
             can_pause: false,
+            is_dop: false,
             i32_staging: Vec::new(),
             i16_staging: Vec::new(),
             byte_staging: Vec::new(),
@@ -93,7 +95,11 @@ fn alsa_format_candidates(bit_depth: u8) -> [(Format, u16); 4] {
     }
 }
 
-fn try_open_pcm(device_id: &str, format: AudioFormat) -> CoreResult<(PCM, Format, u16, u32, bool)> {
+fn try_open_pcm(
+    device_id: &str,
+    format: AudioFormat,
+    is_dop: bool,
+) -> CoreResult<(PCM, Format, u16, u32, bool)> {
     let pcm = PCM::new(device_id, Direction::Playback, false)
         .map_err(|e| CoreError::Backend(format!("ALSA open {device_id}: {e}")))?;
     let (chosen_fmt, valid_bits, actual_rate, can_pause) = {
@@ -106,14 +112,17 @@ fn try_open_pcm(device_id: &str, format: AudioFormat) -> CoreResult<(PCM, Format
         let actual_rate = hwp
             .get_rate()
             .map_err(|e| CoreError::Backend(format!("ALSA get_rate ({device_id}): {e}")))?;
-        if device_id.starts_with("hw:") && actual_rate != format.sample_rate {
+        if (device_id.starts_with("hw:") || is_dop) && actual_rate != format.sample_rate {
             return Err(CoreError::Backend(format!(
-                "ALSA hw device {device_id} rate {actual_rate} Hz != requested {} Hz",
+                "ALSA device {device_id} rate {actual_rate} Hz != requested {} Hz",
                 format.sample_rate
             )));
         }
         let mut negotiated = None;
         for (cand, bits) in alsa_format_candidates(format.bit_depth) {
+            if is_dop && bits < 24 {
+                continue;
+            }
             if hwp.set_format(cand).is_ok() {
                 negotiated = Some((cand, bits));
                 break;
@@ -159,6 +168,10 @@ impl OutputBackend for AlsaBackend {
         "ALSA"
     }
 
+    fn set_dop_mode(&mut self, is_dop: bool) {
+        self.is_dop = is_dop;
+    }
+
     fn negotiated_valid_bits(&self) -> Option<u8> {
         Some(self.valid_bits.min(u8::MAX as u16) as u8)
     }
@@ -175,7 +188,7 @@ impl OutputBackend for AlsaBackend {
         let mut opened: Option<((PCM, Format, u16, u32, bool), String)> = None;
 
         for id in candidates {
-            match try_open_pcm(&id, format) {
+            match try_open_pcm(&id, format, self.is_dop) {
                 Ok(res) => {
                     opened = Some((res, id));
                     break;

@@ -65,10 +65,12 @@ impl TpdfDither {
             let c = idx % ch;
             let scaled = (x * scale).clamp(min_q, max_q);
             let shaped = if enable_dither && effective_bits < 32 {
+                let err_fb = self.prev_err[c] * 0.5;
                 let dither = self.next_tpdf();
-                let v = scaled - self.prev_err[c] * 0.5 + dither;
+                let v = scaled - err_fb + dither;
                 let q = v.round().clamp(min_q, max_q);
-                self.prev_err[c] = q - scaled;
+                // Exact 1st-order FIR error-feedback noise shaping: H(z) = 1 - 0.5 * z^-1.
+                self.prev_err[c] = q - (scaled - err_fb);
                 q
             } else {
                 scaled.round().clamp(min_q, max_q)

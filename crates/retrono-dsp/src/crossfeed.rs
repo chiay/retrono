@@ -50,6 +50,9 @@ impl CrossfeedStage {
             preset => preset.params(),
         };
         let sr = sample_rate.max(8_000);
+        if self.sample_rate != sr && self.sample_rate != 0 {
+            self.reset();
+        }
         if self.sample_rate == sr
             && (self.cutoff_hz - fc).abs() < 1e-6
             && (self.feed_db - feed).abs() < 1e-6

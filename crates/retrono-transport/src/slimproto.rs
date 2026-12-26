@@ -164,6 +164,7 @@ impl SlimProtoServer {
             stream_tx: None,
             bit_depth: 24,
             is_dsd: false,
+            dsf_header_sent: false,
             active_format: None,
         })
     }
@@ -239,8 +240,8 @@ pub fn encode_audg_cmd(gain: u32, muted: bool) -> Vec<u8> {
     encode_slim_frame(b"audg", &payload)
 }
 
-fn rate_to_slim_code(rate: u32) -> u8 {
-    match rate {
+fn rate_to_slim_code_checked(rate: u32) -> CoreResult<u8> {
+    let code = match rate {
         11_025 => b'0',
         22_050 => b'1',
         32_000 => b'2',
@@ -256,8 +257,36 @@ fn rate_to_slim_code(rate: u32) -> u8 {
         192_000 => b';',
         352_800 => b'<',
         384_000 => b'=',
-        _ => b'3',
-    }
+        _ => {
+            return Err(CoreError::Unsupported(format!(
+                "SlimProto does not support sample rate {rate} Hz"
+            )));
+        }
+    };
+    Ok(code)
+}
+
+fn build_streaming_dsf_header(sample_rate: u32, channels: u16) -> Vec<u8> {
+    let ch = channels.max(1) as u32;
+    let mut h = Vec::with_capacity(92);
+    h.extend_from_slice(b"DSD ");
+    h.extend_from_slice(&28u64.to_le_bytes());
+    h.extend_from_slice(&0u64.to_le_bytes()); // unknown streaming file size
+    h.extend_from_slice(&0u64.to_le_bytes()); // no metadata pointer
+    h.extend_from_slice(b"fmt ");
+    h.extend_from_slice(&52u64.to_le_bytes());
+    h.extend_from_slice(&1u32.to_le_bytes()); // format version
+    h.extend_from_slice(&0u32.to_le_bytes()); // format ID (DSD raw)
+    h.extend_from_slice(&ch.to_le_bytes()); // channel type
+    h.extend_from_slice(&ch.to_le_bytes()); // channel count
+    h.extend_from_slice(&sample_rate.to_le_bytes());
+    h.extend_from_slice(&1u32.to_le_bytes()); // bits per sample
+    h.extend_from_slice(&0u64.to_le_bytes()); // unknown streaming sample count
+    h.extend_from_slice(&4096u32.to_le_bytes()); // block size per channel
+    h.extend_from_slice(&0u32.to_le_bytes()); // reserved
+    h.extend_from_slice(b"data");
+    h.extend_from_slice(&0u64.to_le_bytes()); // unknown streaming data size
+    h
 }
 
 fn depth_to_slim_code(bits: u8) -> u8 {
@@ -460,6 +489,7 @@ pub struct SlimProtoOutputBackend {
     stream_tx: Option<flume::Sender<Vec<u8>>>,
     bit_depth: u8,
     is_dsd: bool,
+    dsf_header_sent: bool,
     active_format: Option<AudioFormat>,
 }
 
@@ -506,8 +536,27 @@ impl OutputBackend for SlimProtoOutputBackend {
     }
 
     fn open(&mut self, format: AudioFormat, _config: &OutputConfig) -> CoreResult<SignalStage> {
+        if format.channels > 2 {
+            return Err(CoreError::Unsupported(format!(
+                "SlimProto supports up to 2 channels (got {})",
+                format.channels
+            )));
+        }
+        let is_dsd = matches!(format.encoding, SampleEncoding::Dsd { .. });
+        let rate_code = if is_dsd {
+            b'3'
+        } else {
+            rate_to_slim_code_checked(format.sample_rate)?
+        };
+        let player_max_rate = {
+            let map = self.players.lock().unwrap();
+            map.get(&self.mac)
+                .map(|s| s.info.max_sample_rate)
+                .unwrap_or(192_000)
+        };
         self.active_format = Some(format);
-        self.is_dsd = matches!(format.encoding, SampleEncoding::Dsd { .. });
+        self.is_dsd = is_dsd;
+        self.dsf_header_sent = false;
         self.bit_depth = match format.bit_depth {
             16 => 16,
             24 => 24,
@@ -532,7 +581,7 @@ impl OutputBackend for SlimProtoOutputBackend {
             b's',
             fmt_byte,
             depth_to_slim_code(self.bit_depth),
-            rate_to_slim_code(format.sample_rate),
+            rate_code,
             if format.channels == 1 { b'1' } else { b'2' },
             b'1', // little-endian PCM
             self.http_port,
@@ -540,6 +589,11 @@ impl OutputBackend for SlimProtoOutputBackend {
         );
         self.send_cmd(start)?;
 
+        let quality = if !is_dsd && format.sample_rate > player_max_rate {
+            SignalQuality::HighQuality
+        } else {
+            SignalQuality::Lossless
+        };
         let detail = if self.is_dsd {
             format!("SlimProto · {} · Native DSD", format.display_badge())
         } else {
@@ -548,7 +602,7 @@ impl OutputBackend for SlimProtoOutputBackend {
         Ok(SignalStage {
             name: self.name.clone(),
             detail,
-            quality: SignalQuality::Lossless,
+            quality,
         })
     }
 
@@ -585,8 +639,13 @@ impl OutputBackend for SlimProtoOutputBackend {
                 }
             }
         }
-        let _ = tx.send(bytes);
-        Ok(samples.len() / channels.max(1))
+        match tx.send_timeout(bytes, Duration::from_millis(200)) {
+            Ok(()) => Ok(samples.len() / channels.max(1)),
+            Err(flume::SendTimeoutError::Timeout(_)) => Ok(0),
+            Err(flume::SendTimeoutError::Disconnected(_)) => {
+                Err(CoreError::Backend("SlimProto stream disconnected".into()))
+            }
+        }
     }
 
     fn supports_native_dsd(&self) -> bool {
@@ -612,8 +671,25 @@ impl OutputBackend for SlimProtoOutputBackend {
             std::thread::sleep(Duration::from_millis(5));
             waited += 1;
         };
-        let _ = tx.send(bytes.to_vec());
-        Ok(bytes.len())
+        if !self.dsf_header_sent {
+            if let Some(fmt) = self.active_format {
+                let hdr = build_streaming_dsf_header(fmt.sample_rate, fmt.channels);
+                match tx.send_timeout(hdr, Duration::from_millis(200)) {
+                    Ok(()) => self.dsf_header_sent = true,
+                    Err(flume::SendTimeoutError::Timeout(_)) => return Ok(0),
+                    Err(flume::SendTimeoutError::Disconnected(_)) => {
+                        return Err(CoreError::Backend("SlimProto stream disconnected".into()));
+                    }
+                }
+            }
+        }
+        match tx.send_timeout(bytes.to_vec(), Duration::from_millis(200)) {
+            Ok(()) => Ok(bytes.len()),
+            Err(flume::SendTimeoutError::Timeout(_)) => Ok(0),
+            Err(flume::SendTimeoutError::Disconnected(_)) => {
+                Err(CoreError::Backend("SlimProto stream disconnected".into()))
+            }
+        }
     }
 
     fn pause(&mut self) {

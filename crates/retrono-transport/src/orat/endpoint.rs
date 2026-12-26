@@ -356,8 +356,9 @@ fn run_endpoint_audio_out(
                 let consumed = (frames * ch).min(take);
                 chunk.commit(consumed);
                 if frames > 0 {
-                    let prev = rf.load(Ordering::Relaxed);
-                    rf.store(prev.saturating_sub(frames as u64), Ordering::Relaxed);
+                    let _ = rf.try_update(Ordering::AcqRel, Ordering::Relaxed, |v| {
+                        Some(v.saturating_sub(frames as u64))
+                    });
                 }
                 Some(frames)
             }
@@ -393,8 +394,9 @@ fn run_endpoint_audio_out(
                 let consumed = bytes.min(take);
                 chunk.commit(consumed);
                 if consumed > 0 {
-                    let prev = rf.load(Ordering::Relaxed);
-                    rf.store(prev.saturating_sub((consumed / pair_stride) as u64), Ordering::Relaxed);
+                    let _ = rf.try_update(Ordering::AcqRel, Ordering::Relaxed, |v| {
+                        Some(v.saturating_sub((consumed / pair_stride) as u64))
+                    });
                 }
                 Some(consumed)
             }
@@ -503,6 +505,8 @@ struct ActiveStream {
     drift: DriftCompensator,
     pcm_scratch: Vec<i32>,
     drift_scratch: Vec<i32>,
+    pending_drift: Vec<i32>,
+    pending_drift_pos: usize,
     last_nack_seq: Option<u32>,
     last_nack_ns: u64,
     nack_retries: u32,
@@ -521,8 +525,8 @@ impl ActiveStream {
             if let Some(target_ns) = self.play_at_ns {
                 if now < target_ns {
                     let wait = target_ns - now;
-                    // Windows' default timer tick is ~15.6 ms, so spin the final <=20 ms for sub-ms alignment.
-                    if wait > 20_000_000 {
+                    // Never busy-spin the Tokio control task for long windows; only tighten the final <=1.5 ms.
+                    if wait > 1_500_000 {
                         return Vec::new();
                     }
                     while monotonic_ns() < target_ns {
@@ -547,6 +551,20 @@ impl ActiveStream {
 
         let ch = self.format.channels.max(1) as usize;
         let sr = self.format.sample_rate.max(1) as u128;
+
+        // First flush any previously resampled drift output so packets are never double-fed into DriftCompensator.
+        if self.pending_drift_pos < self.pending_drift.len() {
+            if self
+                .audio_out
+                .try_push_pcm(&self.pending_drift[self.pending_drift_pos..])
+            {
+                self.pending_drift.clear();
+                self.pending_drift_pos = 0;
+            } else {
+                return Vec::new();
+            }
+        }
+
         while let Some(pkt) = self.reorder.get(&self.next_seq) {
             let (pushed, frames) = if pkt.is_dsd() {
                 let f = (pkt.payload.len() / (ch * 2)) as u64;
@@ -560,15 +578,31 @@ impl ActiveStream {
                 }
                 let f = (self.pcm_scratch.len() / ch) as u64;
                 if self.is_group_slave && !pkt.is_dop() {
+                    let played_frames = self
+                        .consumed_frames
+                        .saturating_sub(self.audio_out.buffered_frames());
                     let expected_ns = self.playout_origin_ns.saturating_add(
-                        (self.consumed_frames as u128 * 1_000_000_000u128 / sr) as u64,
+                        (played_frames as u128 * 1_000_000_000u128 / sr) as u64,
                     );
                     let err_us = (monotonic_ns() as i128 - expected_ns as i128) as i64 / 1_000;
                     stats.last_drift_us.store(err_us, Ordering::Relaxed);
                     self.drift
                         .process_i32(&self.pcm_scratch, err_us as f64, &mut self.drift_scratch);
-                    let ok = self.audio_out.try_push_pcm(&self.drift_scratch);
-                    (ok, f)
+                    if !self.audio_out.try_push_pcm(&self.drift_scratch) {
+                        // Consume the packet from reorder now and stash resampled output in pending_drift.
+                        self.pending_drift.clear();
+                        self.pending_drift.extend_from_slice(&self.drift_scratch);
+                        self.pending_drift_pos = 0;
+                        self.reorder.remove(&self.next_seq);
+                        self.next_seq = self.next_seq.wrapping_add(1);
+                        self.last_nack_seq = None;
+                        self.nack_retries = 0;
+                        self.buffered_frames = self.buffered_frames.saturating_sub(f);
+                        self.consumed_frames += f;
+                        stats.played_frames.fetch_add(f, Ordering::Relaxed);
+                        break;
+                    }
+                    (true, f)
                 } else {
                     (self.audio_out.try_push_pcm(&self.pcm_scratch), f)
                 }
@@ -704,6 +738,7 @@ async fn handle_client(
                         stream_id,
                         format,
                         is_dsd,
+                        is_dop,
                         play_at_ns,
                         is_group_slave,
                         jitter_target_ms,
@@ -714,6 +749,7 @@ async fn handle_client(
                             prev.audio_out.close_immediate();
                         }
                         let mut backend = (backend_factory)();
+                        backend.set_dop_mode(is_dop);
                         let chosen_device =
                             resolve_endpoint_device(device_id.as_deref(), cfg.device_id.as_deref());
                         let effective_mode = if device_id
@@ -767,6 +803,8 @@ async fn handle_client(
                                     drift: DriftCompensator::new(format.channels as usize),
                                     pcm_scratch: Vec::with_capacity(512),
                                     drift_scratch: Vec::with_capacity(512),
+                                    pending_drift: Vec::new(),
+                                    pending_drift_pos: 0,
                                     last_nack_seq: None,
                                     last_nack_ns: 0,
                                     nack_retries: 0,
@@ -920,4 +958,119 @@ async fn handle_client(
 
 pub fn make_orat_error(msg: impl Into<String>) -> CoreError {
     CoreError::Backend(msg.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use retrono_core::{Codec, SampleEncoding, SignalStage};
+
+    struct BlockingSink {
+        allow_writes: Arc<AtomicBool>,
+        captured: Arc<std::sync::Mutex<Vec<i32>>>,
+    }
+
+    impl OutputBackend for BlockingSink {
+        fn name(&self) -> &'static str {
+            "BlockingSink"
+        }
+        fn list_devices(&self) -> CoreResult<Vec<retrono_core::DeviceInfo>> {
+            Ok(Vec::new())
+        }
+        fn open(&mut self, format: AudioFormat, _config: &OutputConfig) -> CoreResult<SignalStage> {
+            Ok(SignalStage {
+                name: "Blocking".into(),
+                detail: format.display_badge(),
+                quality: retrono_core::SignalQuality::Lossless,
+            })
+        }
+        fn write_i32(&mut self, samples: &[i32], channels: usize) -> CoreResult<usize> {
+            if !self.allow_writes.load(Ordering::Acquire) {
+                return Ok(0);
+            }
+            self.captured.lock().unwrap().extend_from_slice(samples);
+            Ok(samples.len() / channels.max(1))
+        }
+        fn drain(&mut self) {}
+        fn close(&mut self) {}
+    }
+
+    #[test]
+    fn active_stream_stashes_pending_drift_without_double_feeding() {
+        let allow = Arc::new(AtomicBool::new(false));
+        let cap = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let fmt = AudioFormat {
+            codec: Codec::Flac,
+            encoding: SampleEncoding::PcmInt,
+            sample_rate: 48_000,
+            bit_depth: 24,
+            channels: 2,
+        };
+        let backend = Box::new(BlockingSink {
+            allow_writes: allow.clone(),
+            captured: cap.clone(),
+        });
+        let audio_out = EndpointAudioOut::spawn(backend, 2);
+        let mut s = ActiveStream {
+            stream_id: 1,
+            format: fmt,
+            is_dsd: false,
+            play_at_ns: None,
+            playout_origin_ns: monotonic_ns(),
+            is_group_slave: true,
+            jitter_target_frames: 0,
+            audio_out,
+            next_seq: 0,
+            started_playout: true,
+            paused: false,
+            buffered_frames: 0,
+            consumed_frames: 0,
+            reorder: BTreeMap::new(),
+            drift: DriftCompensator::new(2),
+            pcm_scratch: Vec::new(),
+            drift_scratch: Vec::new(),
+            pending_drift: Vec::new(),
+            pending_drift_pos: 0,
+            last_nack_seq: None,
+            last_nack_ns: 0,
+            nack_retries: 0,
+            last_feedback_ns: monotonic_ns(),
+            drain_wait: None,
+            drain_started: false,
+        };
+        // Use >= DRIFT_CHUNK (256) frames so DriftCompensator emits resampled samples.
+        let mut payload = Vec::with_capacity(512 * 2 * 4);
+        for i in 0..(512 * 2i32) {
+            payload.extend_from_slice(&(i * 1000).to_le_bytes());
+        }
+        s.reorder.insert(
+            0,
+            OratAudioPacket {
+                flags: crate::orat::protocol::FLAG_PCM_I32,
+                channels: 2,
+                stream_id: 1,
+                seq: 0,
+                frame_offset: 0,
+                payload,
+            },
+        );
+        s.buffered_frames = 512;
+        let stats = EndpointSyncStats::default();
+        // Force ring buffer full so try_push_pcm returns false inside slave drift path.
+        let filler = vec![0i32; EP_PCM_RING_SAMPLES];
+        assert!(s.audio_out.try_push_pcm(&filler));
+        let _ = s.drain_ready(&stats);
+        assert_eq!(s.next_seq, 1, "packet must be consumed once into pending_drift");
+        assert!(s.reorder.is_empty(), "packet must not remain in reorder queue");
+        assert!(!s.pending_drift.is_empty(), "resampled output must be stashed");
+        assert_eq!(s.consumed_frames, 512);
+        assert!(s.audio_out.buffered_frames() >= 512);
+
+        // Unblock sink and ensure pending_drift drains cleanly.
+        allow.store(true, Ordering::Release);
+        std::thread::sleep(Duration::from_millis(20));
+        let _ = s.drain_ready(&stats);
+        assert!(s.pending_drift.is_empty(), "pending_drift should flush once ring frees");
+        s.audio_out.close_immediate();
+    }
 }

@@ -29,6 +29,8 @@ pub enum OratControlMsg {
         stream_id: u32,
         format: AudioFormat,
         is_dsd: bool,
+        #[serde(default)]
+        is_dop: bool,
         play_at_ns: Option<u64>,
         is_group_slave: bool,
         jitter_target_ms: u32,

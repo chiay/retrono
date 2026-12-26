@@ -79,6 +79,7 @@ impl OutputBackend for WindowsMultiBackend {
 
     fn set_dop_mode(&mut self, is_dop: bool) {
         self.wasapi.set_dop_mode(is_dop);
+        self.asio.set_dop_mode(is_dop);
     }
 
     fn negotiated_valid_bits(&self) -> Option<u8> {

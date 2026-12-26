@@ -87,6 +87,8 @@ fn load_ir_wav_file(path: &Path, target_rate: u32, true_stereo: bool) -> CoreRes
     load_ir_wav_bytes(&bytes, target_rate, true_stereo)
 }
 
+const MAX_IR_ZIP_BYTES: u64 = 64 * 1024 * 1024;
+
 fn load_ir_cfg(path: &Path, target_rate: u32, true_stereo: bool) -> CoreResult<ImpulseResponse> {
     let text = std::fs::read_to_string(path)?;
     let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
@@ -117,12 +119,37 @@ fn load_ir_cfg(path: &Path, target_rate: u32, true_stereo: bool) -> CoreResult<I
             }
         }
     }
-    let first = wav_paths
-        .first()
-        .ok_or_else(|| CoreError::Unsupported("REW .cfg contains no .wav IR reference".into()))?;
-    let mut ir = load_ir_wav_file(first, target_rate, true_stereo)?;
-    ir.gain_db = gain_db;
-    Ok(ir)
+    if wav_paths.is_empty() {
+        return Err(CoreError::Unsupported(
+            "REW .cfg contains no .wav IR reference".into(),
+        ));
+    }
+    let mut combined_taps: Vec<Vec<f64>> = Vec::new();
+    let mut out_sr = target_rate;
+    for wp in &wav_paths {
+        let ir = load_ir_wav_file(wp, target_rate, true_stereo)?;
+        if out_sr == 0 {
+            out_sr = ir.sample_rate;
+        }
+        if combined_taps.len() + ir.taps.len() <= 4 {
+            combined_taps.extend(ir.taps);
+        } else {
+            break;
+        }
+    }
+    let taps = if combined_taps.len() >= 4 && true_stereo {
+        combined_taps.into_iter().take(4).collect()
+    } else if combined_taps.len() >= 2 {
+        combined_taps.into_iter().take(2).collect()
+    } else {
+        combined_taps
+    };
+    Ok(ImpulseResponse {
+        sample_rate: out_sr,
+        channels: taps.len(),
+        taps,
+        gain_db,
+    })
 }
 
 fn load_ir_zip(path: &Path, target_rate: u32, true_stereo: bool) -> CoreResult<ImpulseResponse> {
@@ -164,8 +191,21 @@ fn load_ir_zip(path: &Path, target_rate: u32, true_stereo: bool) -> CoreResult<I
     let mut entry = archive
         .by_index(idx)
         .map_err(|e| CoreError::Backend(format!("IR zip entry: {e}")))?;
-    let mut bytes = Vec::with_capacity(entry.size() as usize);
-    entry.read_to_end(&mut bytes)?;
+    if entry.size() > MAX_IR_ZIP_BYTES {
+        return Err(CoreError::Unsupported(
+            "IR zip entry exceeds 64 MB safety limit".into(),
+        ));
+    }
+    let mut bytes = Vec::with_capacity(entry.size().min(MAX_IR_ZIP_BYTES) as usize);
+    entry
+        .by_ref()
+        .take(MAX_IR_ZIP_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_IR_ZIP_BYTES {
+        return Err(CoreError::Unsupported(
+            "IR zip entry exceeds 64 MB safety limit".into(),
+        ));
+    }
     load_ir_wav_bytes(&bytes, target_rate, true_stereo)
 }
 
@@ -432,9 +472,22 @@ impl PartitionedConvolver {
     }
 
     pub fn flush_remaining(&mut self, channels: usize, out: &mut Vec<f64>) {
-        let zeros = vec![0.0f64; BLOCK_SIZE * channels.max(1)];
-        let mut tmp = zeros;
-        self.process(&mut tmp, channels);
-        out.extend_from_slice(&tmp);
+        let n_parts = self
+            .filters
+            .iter()
+            .map(|f| f.ir_parts.len())
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        let ch = channels.max(1);
+        let total_frames = n_parts * BLOCK_SIZE;
+        let mut block = vec![0.0f64; BLOCK_SIZE * ch];
+        let mut flushed = 0usize;
+        while flushed < total_frames {
+            block.fill(0.0);
+            self.process(&mut block, ch);
+            out.extend_from_slice(&block);
+            flushed += BLOCK_SIZE;
+        }
     }
 }

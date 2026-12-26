@@ -249,7 +249,11 @@ struct CoreRuntime {
     zones_meta: Vec<ZoneMeta>,
     zone_engines: HashMap<String, AudioEngine>,
     playback_tx: flume::Sender<PlaybackState>,
-    radio_stream_tx: flume::Sender<(PathBuf, Box<dyn retrono_core::AudioDecoder>)>,
+    radio_stream_tx: flume::Sender<(u64, PathBuf, Box<dyn retrono_core::AudioDecoder>)>,
+    radio_http: reqwest::Client,
+    radio_gen: Arc<AtomicU64>,
+    radio_cancel: Option<Arc<AtomicBool>>,
+    active_radio: Option<RadioStation>,
     library: LibraryManager,
     meta_resolver: TrackMetaResolver,
     active_profile_id: i64,
@@ -284,7 +288,7 @@ impl CoreRuntime {
         mode_label: String,
         evt_tx: flume::Sender<CoreEvent>,
         playback_tx: flume::Sender<PlaybackState>,
-        radio_stream_tx: flume::Sender<(PathBuf, Box<dyn retrono_core::AudioDecoder>)>,
+        radio_stream_tx: flume::Sender<(u64, PathBuf, Box<dyn retrono_core::AudioDecoder>)>,
         evt_bcast: broadcast::Sender<CoreEvent>,
     ) -> Self {
         let _ = std::fs::create_dir_all(&data_dir);
@@ -399,6 +403,18 @@ impl CoreRuntime {
 
         let mut audio = AudioEngine::new(on_update);
         {
+            let err_tx = evt_tx.clone();
+            audio.set_on_error(Arc::new(move |msg| {
+                let _ = err_tx.send(CoreEvent::Error(format!("Playback error: {msg}")));
+            }));
+        }
+        let radio_http = reqwest::Client::builder()
+            .user_agent("retrono/0.1 (https://github.com/chiay/retrono)")
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(15))
+            .build()
+            .unwrap_or_default();
+        {
             let lvl_resolver_meta = meta_resolver.clone();
             let lvl_resolver_cfg = volume_leveling_shared.clone();
             audio.set_leveling_resolver(Arc::new(move |path| {
@@ -460,6 +476,10 @@ impl CoreRuntime {
             zone_engines: HashMap::new(),
             playback_tx,
             radio_stream_tx,
+            radio_http,
+            radio_gen: Arc::new(AtomicU64::new(0)),
+            radio_cancel: None,
+            active_radio: None,
             library,
             meta_resolver,
             active_profile_id,
@@ -525,6 +545,21 @@ impl CoreRuntime {
         })
     }
 
+    fn make_error_cb(&self) -> Arc<dyn Fn(String) + Send + Sync> {
+        let err_tx = self.evt_tx.clone();
+        Arc::new(move |msg| {
+            let _ = err_tx.send(CoreEvent::Error(format!("Playback error: {msg}")));
+        })
+    }
+
+    fn cancel_radio(&mut self) {
+        self.radio_gen.fetch_add(1, Ordering::AcqRel);
+        if let Some(cancel) = self.radio_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+        self.active_radio = None;
+    }
+
     fn sync_discovered_zones(&mut self) {
         let endpoints = self.transport.lock().unwrap().discovered_endpoints();
         for ep in &endpoints {
@@ -540,8 +575,9 @@ impl CoreRuntime {
                     sync_drift_us: None,
                 });
                 let factory = self.backend_factory_for_zone(&ep.id);
-                self.zone_engines
-                    .insert(ep.id.clone(), AudioEngine::with_backend_factory(factory, self.make_playback_cb()));
+                let mut eng = AudioEngine::with_backend_factory(factory, self.make_playback_cb());
+                eng.set_on_error(self.make_error_cb());
+                self.zone_engines.insert(ep.id.clone(), eng);
             }
         }
         // Keep local and currently active zone; drop offline endpoints that disappeared.
@@ -610,7 +646,9 @@ impl CoreRuntime {
         }
         let target_engine = self.zone_engines.remove(zone_id).unwrap_or_else(|| {
             let factory = self.backend_factory_for_zone(zone_id);
-            AudioEngine::with_backend_factory(factory, self.make_playback_cb())
+            let mut eng = AudioEngine::with_backend_factory(factory, self.make_playback_cb());
+            eng.set_on_error(self.make_error_cb());
+            eng
         });
         let prev_id = std::mem::replace(&mut self.active_zone_id, zone_id.to_string());
         let prev_engine = std::mem::replace(&mut self.audio, target_engine);
@@ -1289,6 +1327,7 @@ impl CoreRuntime {
     fn handle(&mut self, cmd: CoreCommand) {
         match cmd {
             CoreCommand::OpenFiles(paths) => {
+                self.cancel_radio();
                 self.audio.open_files(paths);
                 self.emit_queue();
             }
@@ -1298,9 +1337,11 @@ impl CoreRuntime {
             }
             CoreCommand::PlayTracks { paths, start_index } => {
                 if start_index == 0 && !paths.is_empty() {
+                    self.cancel_radio();
                     self.audio.open_files(paths);
                     self.emit_queue();
                 } else if start_index < paths.len() {
+                    self.cancel_radio();
                     self.audio.open_files(paths[start_index..].to_vec());
                     self.emit_queue();
                 }
@@ -1370,6 +1411,7 @@ impl CoreRuntime {
             CoreCommand::PlayPlaylist(id) => {
                 if let Ok(paths) = self.library.db().playlist_paths(id) {
                     if !paths.is_empty() {
+                        self.cancel_radio();
                         self.audio.open_files(paths);
                         self.emit_queue();
                     }
@@ -1468,6 +1510,7 @@ impl CoreRuntime {
                 let _ = self.evt_tx.send(CoreEvent::PlaybackUpdated(state));
             }
             CoreCommand::Stop => {
+                self.cancel_radio();
                 self.audio.stop();
                 self.emit_queue();
             }
@@ -1486,7 +1529,11 @@ impl CoreRuntime {
                 if let Ok(json) = serde_json::to_string(&cfg) {
                     let _ = self.library.db().set_pref("output_config_json".into(), json);
                 }
+                let active_radio = self.active_radio.clone();
                 self.audio.set_output_config(cfg);
+                if let Some(station) = active_radio {
+                    self.handle(CoreCommand::PlayRadioStation(station));
+                }
             }
             CoreCommand::SetDspConfig(cfg) => {
                 self.dsp_config = cfg.clone();
@@ -1765,11 +1812,21 @@ impl CoreRuntime {
                     )));
                     return;
                 }
+                self.cancel_radio();
+                let stream_gen = self.radio_gen.fetch_add(1, Ordering::AcqRel) + 1;
+                let cancel = Arc::new(AtomicBool::new(false));
+                self.radio_cancel = Some(cancel.clone());
+                self.active_radio = Some(station.clone());
+                *self.last_logged_path.lock().unwrap() = None;
+                let client = self.radio_http.clone();
                 let evt_tx = self.evt_tx.clone();
                 let stream_tx = self.radio_stream_tx.clone();
+                let radio_gen = self.radio_gen.clone();
                 tokio::spawn(async move {
-                    if let Err(err) = start_radio_stream(station, stream_tx).await {
-                        let _ = evt_tx.send(CoreEvent::Error(format!("Radio stream failed: {err}")));
+                    if let Err(err) = start_radio_stream(client, stream_gen, cancel, station, stream_tx).await {
+                        if stream_gen == radio_gen.load(Ordering::Acquire) {
+                            let _ = evt_tx.send(CoreEvent::Error(format!("Radio stream failed: {err}")));
+                        }
                     }
                 });
             }
@@ -2202,7 +2259,7 @@ fn start_with_config(cfg: ServerConfig) -> CoreResult<HeadlessServer> {
             rt.block_on(async move {
                 let (playback_tx, playback_rx) = flume::bounded::<PlaybackState>(64);
                 let (radio_stream_tx, radio_stream_rx) =
-                    flume::bounded::<(PathBuf, Box<dyn retrono_core::AudioDecoder>)>(4);
+                    flume::bounded::<(u64, PathBuf, Box<dyn retrono_core::AudioDecoder>)>(4);
                 let (evt_bcast, _) = broadcast::channel::<CoreEvent>(256);
                 let mut core = CoreRuntime::new(
                     cfg.data_dir,
@@ -2333,9 +2390,11 @@ fn start_with_config(cfg: ServerConfig) -> CoreResult<HeadlessServer> {
                             }
                         }
                         rs = radio_stream_rx.recv_async() => {
-                            if let Ok((display_path, dec)) = rs {
-                                core.audio.open_stream(display_path, dec);
-                                core.emit_queue();
+                            if let Ok((stream_gen, display_path, dec)) = rs {
+                                if stream_gen == core.radio_gen.load(Ordering::Acquire) {
+                                    core.audio.open_stream(display_path, dec);
+                                    core.emit_queue();
+                                }
                             }
                         }
                         _ = tick.tick() => {
@@ -2390,8 +2449,12 @@ fn start_with_config(cfg: ServerConfig) -> CoreResult<HeadlessServer> {
     })
 }
 
+const MAX_RADIO_BUF_BYTES: usize = 4 * 1024 * 1024;
+
 struct ChannelReader {
-    rx: flume::Receiver<Vec<u8>>,
+    rx: flume::Receiver<Result<Vec<u8>, String>>,
+    buf_bytes: Arc<std::sync::atomic::AtomicUsize>,
+    cancel: Arc<AtomicBool>,
     buf: Vec<u8>,
     pos: usize,
 }
@@ -2399,12 +2462,28 @@ struct ChannelReader {
 impl std::io::Read for ChannelReader {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
         if self.pos >= self.buf.len() {
-            match self.rx.recv() {
-                Ok(chunk) => {
-                    self.buf = chunk;
-                    self.pos = 0;
+            loop {
+                if self.cancel.load(Ordering::Acquire) {
+                    return Ok(0);
                 }
-                Err(_) => return Ok(0),
+                match self.rx.recv_timeout(Duration::from_millis(100)) {
+                    Ok(Ok(chunk)) => {
+                        let len = chunk.len();
+                        let _ = self.buf_bytes.try_update(
+                            Ordering::AcqRel,
+                            Ordering::Relaxed,
+                            |v| Some(v.saturating_sub(len)),
+                        );
+                        self.buf = chunk;
+                        self.pos = 0;
+                        break;
+                    }
+                    Ok(Err(err)) => {
+                        return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, err));
+                    }
+                    Err(flume::RecvTimeoutError::Timeout) => continue,
+                    Err(flume::RecvTimeoutError::Disconnected) => return Ok(0),
+                }
             }
         }
         let n = (self.buf.len() - self.pos).min(out.len());
@@ -2462,14 +2541,15 @@ fn ext_hint_from_codec(codec: &str, ct: &str) -> Option<&'static str> {
 }
 
 async fn start_radio_stream(
+    client: reqwest::Client,
+    stream_gen: u64,
+    cancel: Arc<AtomicBool>,
     station: RadioStation,
-    stream_tx: flume::Sender<(PathBuf, Box<dyn retrono_core::AudioDecoder>)>,
+    stream_tx: flume::Sender<(u64, PathBuf, Box<dyn retrono_core::AudioDecoder>)>,
 ) -> Result<(), String> {
-    let client = reqwest::Client::builder()
-        .user_agent("retrono/0.1 (https://github.com/chiay/retrono)")
-        .connect_timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|e| e.to_string())?;
+    if cancel.load(Ordering::Acquire) {
+        return Ok(());
+    }
 
     let mut url = station.stream_url.trim().to_string();
     let mut resp = client
@@ -2479,6 +2559,10 @@ async fn start_radio_stream(
         .map_err(|e| e.to_string())?
         .error_for_status()
         .map_err(|e| e.to_string())?;
+
+    if cancel.load(Ordering::Acquire) {
+        return Ok(());
+    }
 
     let ct = resp
         .headers()
@@ -2490,6 +2574,9 @@ async fn start_radio_stream(
     if is_playlist_url(&url) || is_playlist_content_type(&ct) {
         let mut body = Vec::new();
         while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+            if cancel.load(Ordering::Acquire) {
+                return Ok(());
+            }
             body.extend_from_slice(&chunk);
             if body.len() >= 64 * 1024 {
                 break;
@@ -2515,24 +2602,50 @@ async fn start_radio_stream(
         .filter(|s| !s.is_empty());
     let ext_hint = ext_hint_from_codec(&station.codec, final_ct.as_deref().unwrap_or(""));
 
-    let (chunk_tx, chunk_rx) = flume::bounded::<Vec<u8>>(64);
+    let (chunk_tx, chunk_rx) = flume::bounded::<Result<Vec<u8>, String>>(64);
+    let buf_bytes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let buf_bytes_prod = buf_bytes.clone();
+    let cancel_prod = cancel.clone();
     tokio::spawn(async move {
-        while let Ok(Some(bytes)) = resp.chunk().await {
-            if bytes.is_empty() {
-                continue;
-            }
-            if chunk_tx.send_async(bytes.to_vec()).await.is_err() {
+        loop {
+            if cancel_prod.load(Ordering::Acquire) {
                 break;
+            }
+            while buf_bytes_prod.load(Ordering::Acquire) >= MAX_RADIO_BUF_BYTES {
+                if cancel_prod.load(Ordering::Acquire) || chunk_tx.is_disconnected() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            match resp.chunk().await {
+                Ok(Some(bytes)) => {
+                    if bytes.is_empty() {
+                        continue;
+                    }
+                    let len = bytes.len();
+                    buf_bytes_prod.fetch_add(len, Ordering::AcqRel);
+                    if chunk_tx.send_async(Ok(bytes.to_vec())).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    let _ = chunk_tx.send_async(Err(err.to_string())).await;
+                    break;
+                }
             }
         }
     });
 
     let display_path = PathBuf::from(format!("radio://{}", station.name));
     let probe_path = display_path.clone();
+    let cancel_reader = cancel.clone();
     let dec = tokio::task::spawn_blocking(move || {
         retrono_audio::decoder::symphonia_dec::SymphoniaDecoder::open_reader(
             Box::new(ChannelReader {
                 rx: chunk_rx,
+                buf_bytes,
+                cancel: cancel_reader,
                 buf: Vec::new(),
                 pos: 0,
             }),
@@ -2545,8 +2658,12 @@ async fn start_radio_stream(
     .map_err(|e| e.to_string())?
     .map_err(|e| e.to_string())?;
 
+    if cancel.load(Ordering::Acquire) {
+        return Ok(());
+    }
+
     stream_tx
-        .send_async((display_path, Box::new(dec)))
+        .send_async((stream_gen, display_path, Box::new(dec)))
         .await
         .map_err(|_| "core runtime closed".to_string())
 }
@@ -2961,7 +3078,7 @@ mod tests {
 
         let (playback_tx, _playback_rx) = flume::bounded::<PlaybackState>(64);
         let (radio_stream_tx, _radio_stream_rx) =
-            flume::bounded::<(PathBuf, Box<dyn retrono_core::AudioDecoder>)>(4);
+            flume::bounded::<(u64, PathBuf, Box<dyn retrono_core::AudioDecoder>)>(4);
         let (evt_tx, _evt_rx) = flume::unbounded::<CoreEvent>();
         let (evt_bcast, _) = broadcast::channel::<CoreEvent>(64);
         let mut core = CoreRuntime::new(

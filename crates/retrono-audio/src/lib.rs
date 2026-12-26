@@ -44,6 +44,7 @@ pub struct AudioEngine {
     muted: bool,
     backend_factory: BackendFactory,
     on_update: Arc<dyn Fn(PlaybackState) + Send + Sync>,
+    on_error: Option<Arc<dyn Fn(String) + Send + Sync>>,
 }
 
 impl Default for AudioEngine {
@@ -78,7 +79,12 @@ impl AudioEngine {
             muted: false,
             backend_factory,
             on_update,
+            on_error: None,
         }
+    }
+
+    pub fn set_on_error(&mut self, cb: Arc<dyn Fn(String) + Send + Sync>) {
+        self.on_error = Some(cb);
     }
 
     pub fn dsp_handle(&self) -> DspHandle {
@@ -308,6 +314,7 @@ impl AudioEngine {
             None,
             0.0,
             false,
+            self.on_error.clone(),
         ));
     }
 
@@ -318,7 +325,9 @@ impl AudioEngine {
         self.queue.clear();
         self.unshuffled_queue = None;
         self.current_path = Some(display_path.clone());
-        self.history.push(display_path.clone());
+        if !display_path.to_str().is_some_and(|s| s.starts_with("radio://")) {
+            self.history.push(display_path.clone());
+        }
         let backend = (self.backend_factory)();
         self.pipeline = Some(ActivePipeline::spawn_full(
             display_path,
@@ -337,6 +346,7 @@ impl AudioEngine {
             Some(decoder),
             0.0,
             false,
+            self.on_error.clone(),
         ));
     }
 
@@ -414,9 +424,12 @@ impl AudioEngine {
     pub fn set_output_config(&mut self, config: OutputConfig) {
         self.config = config;
         if let Some(current) = self.current_path.clone() {
-            let snap = self.capture_transfer();
-            self.restore_transfer(snap);
-            let _ = current;
+            if current.to_str().is_some_and(|s| s.starts_with("radio://")) {
+                self.stop();
+            } else {
+                let snap = self.capture_transfer();
+                self.restore_transfer(snap);
+            }
         } else {
             (self.on_update)(self.state());
         }
@@ -424,17 +437,25 @@ impl AudioEngine {
 
     pub fn set_backend_factory(&mut self, factory: BackendFactory) {
         self.backend_factory = factory;
-        if self.current_path.is_some() {
-            let snap = self.capture_transfer();
-            self.restore_transfer(snap);
+        if let Some(current) = self.current_path.as_ref() {
+            if current.to_str().is_some_and(|s| s.starts_with("radio://")) {
+                self.stop();
+            } else {
+                let snap = self.capture_transfer();
+                self.restore_transfer(snap);
+            }
         }
     }
 
     pub fn capture_transfer(&mut self) -> TransferSnapshot {
         self.sync_from_pipeline();
         let st = self.state();
+        let current_path = self
+            .current_path
+            .clone()
+            .filter(|p| !p.to_str().is_some_and(|s| s.starts_with("radio://")));
         TransferSnapshot {
-            current_path: self.current_path.clone(),
+            current_path,
             position_secs: st.position_secs,
             playing: st.playing,
             history: self.history.clone(),
@@ -455,8 +476,11 @@ impl AudioEngine {
         self.shuffle = snap.shuffle;
         self.repeat = snap.repeat;
         self.crossfade_secs = snap.crossfade_secs.clamp(0.0, 12.0);
-        self.current_path = snap.current_path.clone();
-        if let Some(path) = snap.current_path {
+        let target = snap
+            .current_path
+            .filter(|p| !p.to_str().is_some_and(|s| s.starts_with("radio://")));
+        self.current_path = target.clone();
+        if let Some(path) = target {
             let backend = (self.backend_factory)();
             self.pipeline = Some(ActivePipeline::spawn_full(
                 path,
@@ -475,6 +499,7 @@ impl AudioEngine {
                 None,
                 snap.position_secs,
                 !snap.playing,
+                self.on_error.clone(),
             ));
         } else {
             (self.on_update)(self.state());

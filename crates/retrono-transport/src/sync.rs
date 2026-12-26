@@ -11,6 +11,7 @@ pub struct GroupOutputBackend {
     members: Vec<(String, Box<dyn OutputBackend>)>,
     pending_pcm: Vec<(Vec<i32>, usize)>,
     pending_dsd: Vec<(Vec<u8>, usize)>,
+    failed: Vec<bool>,
     channels: usize,
     shared_play_at_ns: Arc<AtomicU64>,
     lead_in_ns: u64,
@@ -30,6 +31,7 @@ impl GroupOutputBackend {
             members,
             pending_pcm: (0..count).map(|_| (Vec::new(), 0)).collect(),
             pending_dsd: (0..count).map(|_| (Vec::new(), 0)).collect(),
+            failed: vec![false; count],
             channels: 2,
             shared_play_at_ns,
             lead_in_ns: 120_000_000,
@@ -78,6 +80,7 @@ impl OutputBackend for GroupOutputBackend {
             self.pending_pcm[idx].1 = 0;
             self.pending_dsd[idx].0.clear();
             self.pending_dsd[idx].1 = 0;
+            self.failed[idx] = false;
             match backend.open(format, config) {
                 Ok(stage) => {
                     if stage.quality > worst_quality {
@@ -86,6 +89,7 @@ impl OutputBackend for GroupOutputBackend {
                     opened += 1;
                 }
                 Err(e) => {
+                    self.failed[idx] = true;
                     last_err = Some(format!("{name}: {e}"));
                 }
             }
@@ -112,17 +116,49 @@ impl OutputBackend for GroupOutputBackend {
         }
     }
 
+    fn negotiated_valid_bits(&self) -> Option<u8> {
+        self.members
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !self.failed[*i])
+            .filter_map(|(_, (_, b))| b.negotiated_valid_bits())
+            .min()
+    }
+
+    fn max_sample_rate(&self) -> u32 {
+        self.members
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !self.failed[*i])
+            .map(|(_, (_, b))| b.max_sample_rate())
+            .min()
+            .unwrap_or(384_000)
+    }
+
     fn write_i32(&mut self, samples: &[i32], channels: usize) -> CoreResult<usize> {
         let ch = channels.max(1);
         let in_frames = samples.len() / ch;
         let mut any_pending = false;
+        let mut alive = 0usize;
 
         // First drain any per-member remainder buffers so faster zones never receive duplicate frames.
         for (idx, (_, backend)) in self.members.iter_mut().enumerate() {
+            if self.failed[idx] {
+                continue;
+            }
             let (buf, pos) = &mut self.pending_pcm[idx];
             if *pos < buf.len() {
-                if let Ok(written) = backend.write_i32(&buf[*pos..], ch) {
-                    *pos = (*pos + written * ch).min(buf.len());
+                match backend.write_i32(&buf[*pos..], ch) {
+                    Ok(written) => {
+                        *pos = (*pos + written * ch).min(buf.len());
+                    }
+                    Err(_) => {
+                        // Detach failed zone so it cannot permanently freeze healthy siblings.
+                        self.failed[idx] = true;
+                        buf.clear();
+                        *pos = 0;
+                        continue;
+                    }
                 }
                 if *pos < buf.len() {
                     any_pending = true;
@@ -131,35 +167,74 @@ impl OutputBackend for GroupOutputBackend {
                     *pos = 0;
                 }
             }
+            alive += 1;
+        }
+        if alive == 0 {
+            return Err(CoreError::Backend("all zone group members failed".into()));
         }
         if any_pending || in_frames == 0 {
             return Ok(0);
         }
 
-        // Accept the full incoming slice exactly once across all members, stashing any partial tails.
+        // Accept the full incoming slice exactly once across all active members, stashing any partial tails.
+        let mut post_alive = 0usize;
         for (idx, (_, backend)) in self.members.iter_mut().enumerate() {
-            let written = backend.write_i32(samples, ch).unwrap_or(0).min(in_frames);
-            if written < in_frames {
-                let (buf, pos) = &mut self.pending_pcm[idx];
-                buf.clear();
-                buf.extend_from_slice(&samples[written * ch..in_frames * ch]);
-                *pos = 0;
+            if self.failed[idx] {
+                continue;
             }
+            match backend.write_i32(samples, ch) {
+                Ok(w) => {
+                    let written = w.min(in_frames);
+                    if written < in_frames {
+                        let (buf, pos) = &mut self.pending_pcm[idx];
+                        buf.clear();
+                        buf.extend_from_slice(&samples[written * ch..in_frames * ch]);
+                        *pos = 0;
+                    }
+                    post_alive += 1;
+                }
+                Err(_) => {
+                    self.failed[idx] = true;
+                    self.pending_pcm[idx].0.clear();
+                    self.pending_pcm[idx].1 = 0;
+                }
+            }
+        }
+        if post_alive == 0 {
+            return Err(CoreError::Backend("all zone group members failed".into()));
         }
         Ok(in_frames)
     }
 
     fn supports_native_dsd(&self) -> bool {
-        self.members.iter().all(|(_, b)| b.supports_native_dsd())
+        let active: Vec<_> = self
+            .members
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !self.failed[*i])
+            .collect();
+        !active.is_empty() && active.iter().all(|(_, (_, b))| b.supports_native_dsd())
     }
 
     fn write_dsd_bytes(&mut self, bytes: &[u8], channels: usize) -> CoreResult<usize> {
         let mut any_pending = false;
+        let mut alive = 0usize;
         for (idx, (_, backend)) in self.members.iter_mut().enumerate() {
+            if self.failed[idx] {
+                continue;
+            }
             let (buf, pos) = &mut self.pending_dsd[idx];
             if *pos < buf.len() {
-                if let Ok(written) = backend.write_dsd_bytes(&buf[*pos..], channels) {
-                    *pos = (*pos + written).min(buf.len());
+                match backend.write_dsd_bytes(&buf[*pos..], channels) {
+                    Ok(written) => {
+                        *pos = (*pos + written).min(buf.len());
+                    }
+                    Err(_) => {
+                        self.failed[idx] = true;
+                        buf.clear();
+                        *pos = 0;
+                        continue;
+                    }
                 }
                 if *pos < buf.len() {
                     any_pending = true;
@@ -168,19 +243,40 @@ impl OutputBackend for GroupOutputBackend {
                     *pos = 0;
                 }
             }
+            alive += 1;
+        }
+        if alive == 0 {
+            return Err(CoreError::Backend("all zone group members failed".into()));
         }
         if any_pending || bytes.is_empty() {
             return Ok(0);
         }
 
+        let mut post_alive = 0usize;
         for (idx, (_, backend)) in self.members.iter_mut().enumerate() {
-            let written = backend.write_dsd_bytes(bytes, channels).unwrap_or(0).min(bytes.len());
-            if written < bytes.len() {
-                let (buf, pos) = &mut self.pending_dsd[idx];
-                buf.clear();
-                buf.extend_from_slice(&bytes[written..]);
-                *pos = 0;
+            if self.failed[idx] {
+                continue;
             }
+            match backend.write_dsd_bytes(bytes, channels) {
+                Ok(w) => {
+                    let written = w.min(bytes.len());
+                    if written < bytes.len() {
+                        let (buf, pos) = &mut self.pending_dsd[idx];
+                        buf.clear();
+                        buf.extend_from_slice(&bytes[written..]);
+                        *pos = 0;
+                    }
+                    post_alive += 1;
+                }
+                Err(_) => {
+                    self.failed[idx] = true;
+                    self.pending_dsd[idx].0.clear();
+                    self.pending_dsd[idx].1 = 0;
+                }
+            }
+        }
+        if post_alive == 0 {
+            return Err(CoreError::Backend("all zone group members failed".into()));
         }
         Ok(bytes.len())
     }

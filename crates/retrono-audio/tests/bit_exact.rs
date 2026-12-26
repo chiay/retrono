@@ -1261,3 +1261,132 @@ fn audio_engine_syncs_queue_and_current_path_after_gapless_advance() {
     assert_eq!(transfer.current_path.as_ref(), Some(&pb));
     assert!(transfer.queue.is_empty());
 }
+
+#[test]
+fn native_dsd_fallback_uses_32bit_pcm_and_clamps_dsd256_rate() {
+    use std::sync::Mutex;
+
+    struct PcmOnlyCappedSink {
+        is_dop: bool,
+        opened_formats: Arc<Mutex<Vec<retrono_core::AudioFormat>>>,
+    }
+
+    impl retrono_core::OutputBackend for PcmOnlyCappedSink {
+        fn name(&self) -> &'static str {
+            "PcmOnlyCapped"
+        }
+        fn list_devices(&self) -> retrono_core::CoreResult<Vec<retrono_core::DeviceInfo>> {
+            Ok(Vec::new())
+        }
+        fn set_dop_mode(&mut self, is_dop: bool) {
+            self.is_dop = is_dop;
+        }
+        fn max_sample_rate(&self) -> u32 {
+            192_000
+        }
+        fn supports_native_dsd(&self) -> bool {
+            false
+        }
+        fn open(
+            &mut self,
+            format: retrono_core::AudioFormat,
+            _config: &OutputConfig,
+        ) -> retrono_core::CoreResult<retrono_core::SignalStage> {
+            if matches!(format.encoding, retrono_core::SampleEncoding::Dsd { .. }) || self.is_dop {
+                return Err(retrono_core::CoreError::Unsupported("DSD/DoP unsupported".into()));
+            }
+            self.opened_formats.lock().unwrap().push(format);
+            Ok(retrono_core::SignalStage {
+                name: "PcmOnlyCapped".into(),
+                detail: format.display_badge(),
+                quality: SignalQuality::HighQuality,
+            })
+        }
+        fn write_i32(&mut self, samples: &[i32], channels: usize) -> retrono_core::CoreResult<usize> {
+            Ok(samples.len() / channels.max(1))
+        }
+        fn drain(&mut self) {}
+        fn close(&mut self) {}
+    }
+
+    let block_size = 64usize;
+    let left = vec![0x69u8; block_size];
+    let right = vec![0x69u8; block_size];
+    let mut dsf = build_test_dsf(block_size, (block_size * 8) as u64, &left, &right);
+    // Patch sample_rate in fmt chunk (28 DSD + 28 fmt prefix = offset 56) to DSD256 (11_289_600 Hz).
+    dsf[56..60].copy_from_slice(&11_289_600u32.to_le_bytes());
+
+    let path = temp_path("dsd256_fallback.dsf");
+    fs::write(&path, dsf).unwrap();
+
+    let opened_formats = Arc::new(Mutex::new(Vec::new()));
+    let sink = PcmOnlyCappedSink {
+        is_dop: false,
+        opened_formats: opened_formats.clone(),
+    };
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let d = done.clone();
+    let p = ActivePipeline::spawn(
+        path.clone(),
+        VecDeque::new(),
+        OutputConfig {
+            dsd_strategy: retrono_core::DsdStrategy::Native,
+            ..Default::default()
+        },
+        Box::new(sink),
+        1.0,
+        false,
+        0.0,
+        0.0,
+        false,
+        DspHandle::default(),
+        Arc::new(move |st| {
+            if !st.playing && st.current_track.is_some() {
+                d.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }),
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !done.load(std::sync::atomic::Ordering::Acquire) {
+        assert!(std::time::Instant::now() < deadline, "DSD256 fallback test timed out");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    p.stop();
+    let _ = fs::remove_file(&path);
+
+    let fmts = opened_formats.lock().unwrap();
+    assert_eq!(fmts.len(), 1);
+    assert!(fmts[0].bit_depth >= 24, "expected >=24-bit PCM fallback, got {}", fmts[0].bit_depth);
+    assert_eq!(fmts[0].bit_depth, 32);
+    assert_eq!(fmts[0].sample_rate, 176_400, "DSD256->PCM should clamp to 44.1k family <= 192 kHz");
+}
+
+#[test]
+fn bypassed_lossless_float_pcm_reports_float_to_int_conversion() {
+    use retrono_audio::signal_path::build_signal_path_full;
+    let wav_f32 = retrono_core::AudioFormat {
+        codec: retrono_core::Codec::Wav,
+        encoding: retrono_core::SampleEncoding::PcmFloat,
+        sample_rate: 48_000,
+        bit_depth: 32,
+        channels: 2,
+    };
+    let out = retrono_core::SignalStage {
+        name: "DAC".into(),
+        detail: "32-bit/48 kHz".into(),
+        quality: SignalQuality::Lossless,
+    };
+    let sp = build_signal_path_full(
+        wav_f32,
+        retrono_core::DsdStrategy::DoP,
+        &[],
+        None,
+        1.0,
+        0.0,
+        out,
+        None,
+        false,
+    );
+    let decode = sp.stages.iter().find(|s| s.name == "Decode").unwrap();
+    assert_eq!(decode.detail, "Float to Int PCM");
+}

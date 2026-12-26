@@ -106,6 +106,8 @@ pub fn build_signal_path_full(
             name: "Decode".into(),
             detail: if source.is_lossy() {
                 "Lossy decode".into()
+            } else if source.encoding == SampleEncoding::PcmFloat {
+                "Float to Int PCM".into()
             } else {
                 "Bit-exact PCM decode".into()
             },

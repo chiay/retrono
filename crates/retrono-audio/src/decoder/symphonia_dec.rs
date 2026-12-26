@@ -316,7 +316,7 @@ impl AudioDecoder for SymphoniaDecoder {
         let req_ts = seeked.required_ts.get().max(0) as u64;
         let act_ts = seeked.actual_ts.get().max(0) as u64;
         let delta_ticks = req_ts.saturating_sub(act_ts);
-        self.skip_frames = if let Some(tb_hz) = self.time_base_hz {
+        let raw_skip = if let Some(tb_hz) = self.time_base_hz {
             if (tb_hz - self.format.sample_rate as f64).abs() < 1.0 {
                 delta_ticks
             } else {
@@ -325,6 +325,7 @@ impl AudioDecoder for SymphoniaDecoder {
         } else {
             delta_ticks
         };
+        self.skip_frames = raw_skip.min((self.format.sample_rate as u64 * 10).max(1));
         Ok(())
     }
 }

@@ -23,6 +23,7 @@ pub struct CoreAudioBackend {
     sample_rate: u32,
     channels: usize,
     paused: Arc<AtomicBool>,
+    is_dop: bool,
     hogged_device: Option<u32>,
 }
 
@@ -41,34 +42,57 @@ impl CoreAudioBackend {
             sample_rate: 48_000,
             channels: 2,
             paused: Arc::new(AtomicBool::new(false)),
+            is_dop: false,
             hogged_device: None,
         }
     }
 }
 
-fn fill_i32_from_ring(cons: &mut Consumer<i32>, dst: &mut [i32], channels: usize) -> usize {
+fn fill_i32_from_ring(
+    cons: &mut Consumer<i32>,
+    dst: &mut [i32],
+    channels: usize,
+    is_dop: bool,
+    dop_toggle: &mut bool,
+) -> usize {
     let ch = channels.max(1);
     let avail = (cons.slots().min(dst.len()) / ch) * ch;
-    if avail == 0 {
-        dst.fill(0);
-        return 0;
-    }
     let mut written = 0;
-    if let Ok(chunk) = cons.read_chunk(avail) {
-        let (s1, s2) = chunk.as_slices();
-        let n1 = s1.len().min(dst.len());
-        dst[..n1].copy_from_slice(&s1[..n1]);
-        written += n1;
-        let rem = dst.len() - written;
-        let n2 = s2.len().min(rem);
-        if n2 > 0 {
-            dst[written..written + n2].copy_from_slice(&s2[..n2]);
-            written += n2;
+    if avail > 0 {
+        if let Ok(chunk) = cons.read_chunk(avail) {
+            let (s1, s2) = chunk.as_slices();
+            let n1 = s1.len().min(dst.len());
+            dst[..n1].copy_from_slice(&s1[..n1]);
+            written += n1;
+            let rem = dst.len() - written;
+            let n2 = s2.len().min(rem);
+            if n2 > 0 {
+                dst[written..written + n2].copy_from_slice(&s2[..n2]);
+                written += n2;
+            }
+            chunk.commit_all();
         }
-        chunk.commit_all();
+        if is_dop && written >= ch {
+            let top = ((dst[written - ch] as u32) >> 24) as u8;
+            if top == 0x05 || top == 0xFA {
+                *dop_toggle = top == 0x05;
+            }
+        }
     }
     if written < dst.len() {
-        dst[written..].fill(0);
+        if is_dop {
+            let start_f = written / ch;
+            let end_f = dst.len() / ch;
+            for f in start_f..end_f {
+                let marker: u32 = if *dop_toggle { 0xFA } else { 0x05 };
+                *dop_toggle = !*dop_toggle;
+                let word = (((marker << 16) | 0x6969) << 8) as i32;
+                let base = f * ch;
+                dst[base..base + ch].fill(word);
+            }
+        } else {
+            dst[written..].fill(0);
+        }
     }
     written
 }
@@ -110,6 +134,7 @@ fn try_configure_i32(
     format: AudioFormat,
     cons: Consumer<i32>,
     paused: Arc<AtomicBool>,
+    is_dop: bool,
 ) -> Result<(), Consumer<i32>> {
     let stream_fmt = StreamFormat {
         sample_rate: format.sample_rate as f64,
@@ -125,17 +150,29 @@ fn try_configure_i32(
     }
     let ch = format.channels.max(1) as usize;
     let mut cons_opt = Some(cons);
+    let mut dop_toggle = false;
     let res = {
         let mut cons_cb = cons_opt.take().unwrap();
         unit.set_render_callback(move |args: render_callback::Args<data::Interleaved<i32>>| {
             let mut flags = args.flags;
             if paused.load(Ordering::Acquire) {
-                args.data.buffer.fill(0);
-                flags.insert(ActionFlags::OUTPUT_IS_SILENCE);
+                if is_dop {
+                    let end_f = args.data.buffer.len() / ch;
+                    for f in 0..end_f {
+                        let marker: u32 = if dop_toggle { 0xFA } else { 0x05 };
+                        dop_toggle = !dop_toggle;
+                        let word = (((marker << 16) | 0x6969) << 8) as i32;
+                        let base = f * ch;
+                        args.data.buffer[base..base + ch].fill(word);
+                    }
+                } else {
+                    args.data.buffer.fill(0);
+                    flags.insert(ActionFlags::OUTPUT_IS_SILENCE);
+                }
                 return Ok(());
             }
-            let read = fill_i32_from_ring(&mut cons_cb, args.data.buffer, ch);
-            if read == 0 {
+            let read = fill_i32_from_ring(&mut cons_cb, args.data.buffer, ch, is_dop, &mut dop_toggle);
+            if read == 0 && !is_dop {
                 flags.insert(ActionFlags::OUTPUT_IS_SILENCE);
             }
             Ok(())
@@ -173,6 +210,10 @@ impl OutputBackend for CoreAudioBackend {
         Ok(build_coreaudio_device_list(&entries))
     }
 
+    fn set_dop_mode(&mut self, is_dop: bool) {
+        self.is_dop = is_dop;
+    }
+
     fn open(&mut self, format: AudioFormat, config: &OutputConfig) -> CoreResult<SignalStage> {
         self.close();
 
@@ -181,7 +222,7 @@ impl OutputBackend for CoreAudioBackend {
         let dev_id = requested_id
             .filter(|id| available_ids.contains(id))
             .or_else(|| get_default_device_id(false));
-        let dev_name = dev_id
+        let mut dev_name = dev_id
             .and_then(|id| get_device_name(id).ok())
             .unwrap_or_else(|| "System Default Output".into());
 
@@ -220,9 +261,33 @@ impl OutputBackend for CoreAudioBackend {
         }
 
         let mut unit = match dev_id {
-            Some(id) => audio_unit_from_device_id_uninitialized(id, false)
-                .or_else(|_| AudioUnit::new_uninitialized(IOType::DefaultOutput))
-                .map_err(|e| CoreError::Backend(format!("CoreAudio AudioUnit: {e}")))?,
+            Some(id) => match audio_unit_from_device_id_uninitialized(id, false) {
+                Ok(u) => u,
+                Err(e) => {
+                    if config.mode == OutputMode::Exclusive || self.is_dop {
+                        if let Some(hid) = self.hogged_device.take() {
+                            if get_hogging_pid(hid).ok() == Some(std::process::id() as i32) {
+                                let _ = toggle_hog_mode(hid);
+                            }
+                        }
+                        return Err(CoreError::Backend(format!(
+                            "CoreAudio Exclusive open failed ({dev_name}): {e}"
+                        )));
+                    }
+                    // Fell back to System Default Output: clear flags from the requested device.
+                    if let Some(hid) = self.hogged_device.take() {
+                        if get_hogging_pid(hid).ok() == Some(std::process::id() as i32) {
+                            let _ = toggle_hog_mode(hid);
+                        }
+                    }
+                    hogged = false;
+                    rate_matched = false;
+                    phys_matched = false;
+                    dev_name = "System Default Output".into();
+                    AudioUnit::new_uninitialized(IOType::DefaultOutput)
+                        .map_err(|e2| CoreError::Backend(format!("CoreAudio AudioUnit: {e2}")))?
+                }
+            },
             None => AudioUnit::new_uninitialized(IOType::DefaultOutput)
                 .map_err(|e| CoreError::Backend(format!("CoreAudio AudioUnit: {e}")))?,
         };
@@ -233,8 +298,13 @@ impl OutputBackend for CoreAudioBackend {
         self.paused.store(false, Ordering::Release);
 
         let (active_prod, is_integer_stream) =
-            match try_configure_i32(&mut unit, format, cons_i32, self.paused.clone()) {
+            match try_configure_i32(&mut unit, format, cons_i32, self.paused.clone(), self.is_dop) {
                 Ok(()) => (prod_i32, true),
+                Err(_) if self.is_dop => {
+                    return Err(CoreError::Backend(
+                        "CoreAudio DoP requires integer PCM AudioUnit format (float fallback forbidden)".into(),
+                    ));
+                }
                 Err(_) => {
                     let (prod_f32, mut cons_f32) = RingBuffer::<i32>::new(ring_capacity);
                     let f32_fmt = StreamFormat {

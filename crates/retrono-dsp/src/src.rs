@@ -302,7 +302,8 @@ impl DsdToPcmDecimator {
             for c in 0..ch {
                 let mut acc = 0.0;
                 for k in 0..DSD_BYTES {
-                    let idx = (self.pos + DSD_BYTES - 1 - k) % DSD_BYTES;
+                    // `lut[k]` iterates MSB (oldest bit) -> LSB (newest bit), so iterate bytes oldest -> newest.
+                    let idx = (self.pos + k) % DSD_BYTES;
                     acc += self.lut[k][self.history[c][idx] as usize];
                 }
                 out.push(acc);

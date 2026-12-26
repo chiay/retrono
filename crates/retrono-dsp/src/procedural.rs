@@ -1,12 +1,15 @@
 use crate::biquad::{BiquadCoeffs, RampedBiquad};
 use retrono_core::{PeQChannel, ProceduralNode};
 
+const PROC_RAMP_SAMPLES: f64 = 256.0;
+
 #[derive(Debug, Default)]
 pub struct ProceduralStage {
     sample_rate: u32,
     channels: usize,
     biquads: Vec<RampedBiquad>,
-    delays: Vec<(Vec<Vec<f64>>, usize)>,
+    delays: Vec<(Vec<Vec<f64>>, usize, f64)>,
+    gains: Vec<f64>,
     config_sig: Vec<ProceduralNode>,
 }
 
@@ -44,7 +47,7 @@ impl ProceduralStage {
         for bq in &mut self.biquads {
             bq.reset_state();
         }
-        for (rings, pos) in &mut self.delays {
+        for (rings, pos, _) in &mut self.delays {
             for r in rings {
                 r.fill(0.0);
             }
@@ -99,9 +102,13 @@ impl ProceduralStage {
         self.config_sig = nodes.to_vec();
         self.biquads.clear();
         self.delays.clear();
+        self.gains.clear();
 
         for node in nodes {
             match node {
+                ProceduralNode::Gain { db, .. } => {
+                    self.gains.push(10_f64.powf(db.clamp(-36.0, 24.0) / 20.0));
+                }
                 ProceduralNode::ParametricEq(band) => {
                     let coeffs = BiquadCoeffs::from_band(band, sr as f64);
                     self.biquads.push(RampedBiquad::new(coeffs, ch));
@@ -118,9 +125,10 @@ impl ProceduralStage {
                         self.biquads.push(RampedBiquad::new(c, ch));
                     }
                 }
-                ProceduralNode::Delay { .. } => {
-                    let max_len = (sr as f64 * 0.2).ceil() as usize;
-                    self.delays.push((vec![vec![0.0; max_len]; ch], 0));
+                ProceduralNode::Delay { ms, .. } => {
+                    let max_len = ((sr as f64 * 0.2).ceil() as usize).max(2);
+                    let init_d = (ms.max(0.0) * 0.001 * sr as f64).clamp(0.0, (max_len - 2) as f64);
+                    self.delays.push((vec![vec![0.0; max_len]; ch], 0, init_d));
                 }
                 _ => {}
             }
@@ -138,18 +146,31 @@ impl ProceduralStage {
         let ch_count = channels.max(1);
         let mut bq_idx = 0usize;
         let mut dl_idx = 0usize;
+        let mut g_idx = 0usize;
 
         for node in nodes {
             match node {
                 ProceduralNode::Gain { db, channel } => {
-                    let g = 10_f64.powf(db.clamp(-36.0, 24.0) / 20.0);
+                    let target_g = 10_f64.powf(db.clamp(-36.0, 24.0) / 20.0);
+                    let cur = self.gains.get_mut(g_idx);
+                    let mut g = cur.as_deref().copied().unwrap_or(target_g);
+                    let step = (target_g - g) / PROC_RAMP_SAMPLES;
                     for frame in samples.chunks_exact_mut(ch_count) {
+                        if (target_g - g).abs() <= step.abs() || step == 0.0 {
+                            g = target_g;
+                        } else {
+                            g += step;
+                        }
                         for (c, s) in frame.iter_mut().enumerate() {
                             if ch_matches(*channel, c) {
                                 *s *= g;
                             }
                         }
                     }
+                    if let Some(slot) = cur {
+                        *slot = g;
+                    }
+                    g_idx += 1;
                 }
                 ProceduralNode::Mute { channel } => {
                     for frame in samples.chunks_exact_mut(ch_count) {
@@ -170,17 +191,26 @@ impl ProceduralStage {
                     }
                 }
                 ProceduralNode::Delay { ms, channel } => {
-                    if let Some((rings, pos)) = self.delays.get_mut(dl_idx) {
-                        let len = rings.first().map(|r| r.len()).unwrap_or(1).max(1);
-                        let d_samples = ((ms.max(0.0) * 0.001 * self.sample_rate as f64)
-                            .round() as usize)
-                            .min(len - 1);
+                    if let Some((rings, pos, cur_d)) = self.delays.get_mut(dl_idx) {
+                        let len = rings.first().map(|r| r.len()).unwrap_or(2).max(2);
+                        let target_d = (ms.max(0.0) * 0.001 * self.sample_rate as f64)
+                            .clamp(0.0, (len - 2) as f64);
+                        let step_d = (target_d - *cur_d) / PROC_RAMP_SAMPLES;
                         for frame in samples.chunks_exact_mut(ch_count) {
+                            if (target_d - *cur_d).abs() <= step_d.abs() || step_d == 0.0 {
+                                *cur_d = target_d;
+                            } else {
+                                *cur_d += step_d;
+                            }
+                            let d0 = cur_d.floor() as usize;
+                            let frac = *cur_d - d0 as f64;
                             for (c, s) in frame.iter_mut().enumerate() {
                                 if ch_matches(*channel, c) {
                                     if let Some(ring) = rings.get_mut(c) {
                                         ring[*pos] = *s;
-                                        *s = ring[(*pos + len - d_samples) % len];
+                                        let i0 = (*pos + len - d0) % len;
+                                        let i1 = (*pos + len - d0 - 1) % len;
+                                        *s = ring[i0] * (1.0 - frac) + ring[i1] * frac;
                                     }
                                 }
                             }

@@ -7,7 +7,6 @@ use retrono_core::{
     AudioFormat, CoreError, CoreResult, DeviceInfo, NetworkTransport, OutputBackend, OutputConfig,
     SignalQuality, SignalStage,
 };
-use std::collections::VecDeque;
 use std::net::{SocketAddr, UdpSocket as StdUdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -34,7 +33,7 @@ struct SharedClientState {
     running: AtomicBool,
     drain_done: AtomicBool,
     opened_stage: Mutex<Option<SignalStage>>,
-    retx_ring: Mutex<VecDeque<(u32, Vec<u8>)>>,
+    retx_ring: Mutex<Vec<Option<(u32, Vec<u8>)>>>,
 }
 
 pub struct OratOutputBackend {
@@ -91,7 +90,7 @@ impl OratOutputBackend {
                 running: AtomicBool::new(false),
                 drain_done: AtomicBool::new(false),
                 opened_stage: Mutex::new(None),
-                retx_ring: Mutex::new(VecDeque::with_capacity(RETX_RING_CAP)),
+                retx_ring: Mutex::new(vec![None; RETX_RING_CAP]),
             }),
             pkt_scratch: Vec::with_capacity(ORAT_MAX_PAYLOAD + 32),
             worker: None,
@@ -135,13 +134,10 @@ impl OratOutputBackend {
         };
         self.frame_offset += frames;
         pkt.encode_into(&mut self.pkt_scratch);
-        let wire = self.pkt_scratch.clone();
         {
             let mut ring = self.shared.retx_ring.lock().unwrap();
-            if ring.len() == RETX_RING_CAP {
-                ring.pop_front();
-            }
-            ring.push_back((seq, wire.clone()));
+            let slot = (seq as usize) % RETX_RING_CAP;
+            ring[slot] = Some((seq, self.pkt_scratch.clone()));
         }
 
         let drop_n = self.shared.drop_every_n.load(Ordering::Relaxed);
@@ -149,7 +145,7 @@ impl OratOutputBackend {
             return Ok(());
         }
 
-        udp.send_to(&wire, target)
+        udp.send_to(&self.pkt_scratch, target)
             .map_err(|e| CoreError::Backend(format!("ORAT udp send failed: {e}")))?;
         Ok(())
     }
@@ -241,7 +237,7 @@ impl OutputBackend for OratOutputBackend {
         self.shared.drain_done.store(false, Ordering::Release);
         *self.shared.opened_stage.lock().unwrap() = None;
         self.shared.drop_every_n.store(self.drop_every_n, Ordering::Relaxed);
-        self.shared.retx_ring.lock().unwrap().clear();
+        self.shared.retx_ring.lock().unwrap().fill(None);
         let req_device_id = config
             .device_id
             .clone()
@@ -281,6 +277,7 @@ impl OutputBackend for OratOutputBackend {
         let stream_id = self.stream_id;
         let is_group_slave = self.is_group_slave;
         let is_dsd = matches!(format.encoding, retrono_core::SampleEncoding::Dsd { .. });
+        let is_dop = self.is_dop;
         self.is_dsd = is_dsd;
         let audio_port_hint = self.audio_port_hint;
 
@@ -350,6 +347,7 @@ impl OutputBackend for OratOutputBackend {
                             stream_id,
                             format,
                             is_dsd,
+                            is_dop,
                             play_at_ns: mapped_play_at,
                             is_group_slave,
                             jitter_target_ms: 80,
@@ -418,16 +416,19 @@ impl OutputBackend for OratOutputBackend {
                                             let ring = shared.retx_ring.lock().unwrap();
                                             missing_seqs
                                                 .iter()
-                                                .filter_map(|ms| {
-                                                    ring.iter()
-                                                        .find(|(s, _)| s == ms)
-                                                        .map(|(_, bytes)| {
+                                                .filter_map(|&ms| {
+                                                    let slot = (ms as usize) % RETX_RING_CAP;
+                                                    ring.get(slot).and_then(|opt| opt.as_ref()).and_then(|(s, bytes)| {
+                                                        if *s == ms {
                                                             let mut copy = bytes.clone();
                                                             if copy.len() >= 3 {
                                                                 copy[2] |= FLAG_RETX;
                                                             }
-                                                            copy
-                                                        })
+                                                            Some(copy)
+                                                        } else {
+                                                            None
+                                                        }
+                                                    })
                                                 })
                                                 .collect()
                                         };
@@ -550,10 +551,12 @@ impl OutputBackend for OratOutputBackend {
         if buffered >= high_water || in_flight >= high_water {
             return Ok(0);
         }
+        let budget = high_water.saturating_sub(in_flight.max(buffered)) as usize;
         let max_chunk = (ORAT_MAX_PAYLOAD / pair_bytes).max(1) * pair_bytes;
+        let limit_bytes = (bytes.len() / pair_bytes).min(budget.max(1)) * pair_bytes;
         let mut pos = 0usize;
-        while pos < bytes.len() {
-            let end = (pos + max_chunk).min(bytes.len());
+        while pos < limit_bytes {
+            let end = (pos + max_chunk).min(limit_bytes);
             let frames = ((end - pos) / pair_bytes) as u64;
             self.send_packet(FLAG_DSD, bytes[pos..end].to_vec(), frames)?;
             self.sent_frames += frames;

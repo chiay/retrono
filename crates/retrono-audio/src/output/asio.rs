@@ -7,8 +7,9 @@ use retrono_core::{
     SampleEncoding, SignalQuality, SignalStage,
 };
 use rtrb::{Consumer, Producer, RingBuffer};
+use std::cell::UnsafeCell;
 use std::ffi::{c_long, c_void};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -19,6 +20,8 @@ const SCRATCH_SAMPLES: usize = 16_384;
 
 static ACTIVE_CB: AtomicPtr<AsioCallbackCtx> = AtomicPtr::new(std::ptr::null_mut());
 static CB_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+// If a stalled driver fails to drain within close()'s grace window, retain the Arc here rather than causing UAF.
+static RETIRED_CBS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
 struct InFlightGuard;
 impl Drop for InFlightGuard {
@@ -27,24 +30,31 @@ impl Drop for InFlightGuard {
     }
 }
 
-struct AsioCallbackCtx {
+struct AsioRtState {
     pcm_cons: Consumer<i32>,
     dsd_cons: Consumer<u8>,
+    scratch_i32: Vec<i32>,
+    scratch_u8: Vec<u8>,
+    dop_silence_toggle: bool,
+}
+
+struct AsioCallbackCtx {
+    rt: UnsafeCell<AsioRtState>,
     buf_ptrs: Vec<[*mut c_void; 2]>,
     sample_type: SampleType,
     buffer_size: usize,
     channels: usize,
     is_native_dsd: bool,
+    is_dop: bool,
     paused: AtomicBool,
     reset_requested: AtomicBool,
     resync_requested: AtomicBool,
     dropped_buffers: AtomicU64,
-    scratch_i32: Vec<i32>,
-    scratch_u8: Vec<u8>,
 }
 
-// SAFETY: accessed solely inside ASIO's serialized real-time callback once installed in ACTIVE_CB.
+// SAFETY: `rt` is accessed solely inside ASIO's serialized `on_buffer_switch` callback; all other fields are immutable or atomic.
 unsafe impl Send for AsioCallbackCtx {}
+unsafe impl Sync for AsioCallbackCtx {}
 
 /// Pure-Rust COM-based Windows ASIO output backend via `azo` (no Steinberg SDK required).
 pub struct AsioBackend {
@@ -56,12 +66,13 @@ pub struct AsioBackend {
     active_config: Option<OutputConfig>,
     pcm_prod: Option<Producer<i32>>,
     dsd_prod: Option<Producer<u8>>,
-    cb_box: Option<Box<AsioCallbackCtx>>,
+    cb_ctx: Option<Arc<AsioCallbackCtx>>,
     sample_rate: u32,
     sample_type: SampleType,
     buffer_size: usize,
     channels: usize,
     is_native_dsd: bool,
+    is_dop: bool,
     write_scratch: Vec<i32>,
 }
 
@@ -82,12 +93,13 @@ impl AsioBackend {
             active_config: None,
             pcm_prod: None,
             dsd_prod: None,
-            cb_box: None,
+            cb_ctx: None,
             sample_rate: 48_000,
             sample_type: SampleType::PCM_I32_LSB,
             buffer_size: 512,
             channels: 2,
             is_native_dsd: false,
+            is_dop: false,
             write_scratch: Vec::new(),
         }
     }
@@ -126,17 +138,17 @@ impl AsioBackend {
         )))
     }
 
-    fn check_and_recover_reset(&mut self) {
+    fn check_and_recover_reset(&mut self) -> CoreResult<()> {
         let need_reset = self
-            .cb_box
+            .cb_ctx
             .as_ref()
             .is_some_and(|ctx| ctx.reset_requested.swap(false, Ordering::AcqRel));
-        if !need_reset {
-            return;
+        if need_reset {
+            return Err(CoreError::Backend(
+                "ASIO driver reset or sample-rate change requested".into(),
+            ));
         }
-        if let (Some(fmt), Some(cfg)) = (self.active_format, self.active_config.clone()) {
-            let _ = self.open(fmt, &cfg);
-        }
+        Ok(())
     }
 }
 
@@ -224,7 +236,14 @@ impl OutputBackend for AsioBackend {
         let counts = driver
             .channel_counts()
             .map_err(|e| CoreError::Backend(format!("ASIO channel_counts: {e}")))?;
-        let out_count = (counts.out.max(0) as usize).min(format.channels.max(1) as usize);
+        let driver_out = counts.out.max(0) as usize;
+        let req_ch = format.channels.max(1) as usize;
+        if (native_dsd || self.is_dop) && driver_out < req_ch {
+            return Err(CoreError::Backend(format!(
+                "ASIO driver exposes {driver_out} output channels, need {req_ch} for DSD/DoP"
+            )));
+        }
+        let out_count = driver_out.min(req_ch);
         if out_count == 0 {
             return Err(CoreError::Backend("ASIO driver exposes zero output channels".into()));
         }
@@ -239,6 +258,20 @@ impl OutputBackend for AsioBackend {
             .channel_info(chan_ids[0])
             .map_err(|e| CoreError::Backend(format!("ASIO channel_info: {e}")))?;
         let sample_type = ch_info.sample_type;
+        if self.is_dop {
+            let is_float = matches!(
+                sample_type,
+                SampleType::PCM_F32_LSB
+                    | SampleType::PCM_F32_MSB
+                    | SampleType::PCM_F64_LSB
+                    | SampleType::PCM_F64_MSB
+            );
+            if is_float || asio_valid_bits(sample_type) < 24 {
+                return Err(CoreError::Backend(format!(
+                    "ASIO DoP requires >=24-bit integer PCM (got {sample_type:?})"
+                )));
+            }
+        }
         if native_dsd
             && !matches!(
                 sample_type,
@@ -278,25 +311,31 @@ impl OutputBackend for AsioBackend {
 
         let pcm_scratch_len = (chosen_bs * out_count).max(SCRATCH_SAMPLES);
         let dsd_scratch_len = ((chosen_bs / 8).max(1) * out_count).max(SCRATCH_SAMPLES);
-        let mut cb_box = Box::new(AsioCallbackCtx {
-            pcm_cons,
-            dsd_cons,
+        let cb_ctx = Arc::new(AsioCallbackCtx {
+            rt: UnsafeCell::new(AsioRtState {
+                pcm_cons,
+                dsd_cons,
+                scratch_i32: vec![0i32; pcm_scratch_len],
+                scratch_u8: vec![0u8; dsd_scratch_len],
+                dop_silence_toggle: false,
+            }),
             buf_ptrs,
             sample_type,
             buffer_size: chosen_bs,
             channels: out_count,
             is_native_dsd: native_dsd,
+            is_dop: self.is_dop && !native_dsd,
             paused: AtomicBool::new(false),
             reset_requested: AtomicBool::new(false),
             resync_requested: AtomicBool::new(false),
             dropped_buffers: AtomicU64::new(0),
-            scratch_i32: vec![0i32; pcm_scratch_len],
-            scratch_u8: vec![0u8; dsd_scratch_len],
         });
-        ACTIVE_CB.store(&mut *cb_box, Ordering::Release);
+        let raw_cb = Arc::into_raw(cb_ctx.clone()).cast_mut();
+        ACTIVE_CB.store(raw_cb, Ordering::Release);
 
         if let Err(e) = driver.start() {
             ACTIVE_CB.store(std::ptr::null_mut(), Ordering::Release);
+            unsafe { drop(Arc::from_raw(raw_cb)) };
             let _ = driver.dispose_buffers();
             return Err(CoreError::Backend(format!("ASIO start failed: {e}")));
         }
@@ -308,7 +347,7 @@ impl OutputBackend for AsioBackend {
         self.active_config = Some(config.clone());
         self.pcm_prod = Some(pcm_prod);
         self.dsd_prod = Some(dsd_prod);
-        self.cb_box = Some(cb_box);
+        self.cb_ctx = Some(cb_ctx);
         self.sample_rate = active_sr as u32;
         self.sample_type = sample_type;
         self.buffer_size = chosen_bs;
@@ -335,8 +374,12 @@ impl OutputBackend for AsioBackend {
         })
     }
 
+    fn set_dop_mode(&mut self, is_dop: bool) {
+        self.is_dop = is_dop;
+    }
+
     fn write_i32(&mut self, samples: &[i32], channels: usize) -> CoreResult<usize> {
-        self.check_and_recover_reset();
+        self.check_and_recover_reset()?;
         let Some(ref mut prod) = self.pcm_prod else {
             return Ok(0);
         };
@@ -357,8 +400,11 @@ impl OutputBackend for AsioBackend {
             }
             for f in 0..frames {
                 for c in 0..out_ch {
-                    self.write_scratch[f * out_ch + c] =
-                        samples[f * in_ch + c.min(in_ch - 1)];
+                    self.write_scratch[f * out_ch + c] = if c < in_ch {
+                        samples[f * in_ch + c]
+                    } else {
+                        0
+                    };
                 }
             }
             &self.write_scratch[..take]
@@ -385,14 +431,16 @@ impl OutputBackend for AsioBackend {
     }
 
     fn write_dsd_bytes(&mut self, bytes: &[u8], channels: usize) -> CoreResult<usize> {
-        self.check_and_recover_reset();
+        self.check_and_recover_reset()?;
         let Some(ref mut prod) = self.dsd_prod else {
             return Ok(0);
         };
-        let ch = channels.max(1).min(self.channels.max(1));
+        let ch = channels.max(1);
         let out_ch = self.channels.max(1);
         if ch != out_ch {
-            return Ok(0);
+            return Err(CoreError::Backend(format!(
+                "ASIO DSD channel mismatch: stream {ch} ch != driver {out_ch} ch"
+            )));
         }
         let slots = (prod.slots() / out_ch) * out_ch;
         let take = slots.min((bytes.len() / out_ch) * out_ch);
@@ -440,20 +488,20 @@ impl OutputBackend for AsioBackend {
     }
 
     fn pause(&mut self) {
-        if let Some(ref ctx) = self.cb_box {
+        if let Some(ref ctx) = self.cb_ctx {
             ctx.paused.store(true, Ordering::Release);
         }
     }
 
     fn resume(&mut self) {
-        if let Some(ref ctx) = self.cb_box {
+        if let Some(ref ctx) = self.cb_ctx {
             ctx.paused.store(false, Ordering::Release);
         }
     }
 
     fn drain(&mut self) {
         if self
-            .cb_box
+            .cb_ctx
             .as_ref()
             .is_some_and(|ctx| ctx.paused.load(Ordering::Acquire))
         {
@@ -491,7 +539,7 @@ impl OutputBackend for AsioBackend {
         if let Some(ref drv) = self.driver {
             let _ = drv.stop();
         }
-        ACTIVE_CB.store(std::ptr::null_mut(), Ordering::Release);
+        let prev_ptr = ACTIVE_CB.swap(std::ptr::null_mut(), Ordering::AcqRel);
         let wait_start = Instant::now();
         let mut spins = 0u32;
         while CB_IN_FLIGHT.load(Ordering::Acquire) > 0
@@ -504,12 +552,20 @@ impl OutputBackend for AsioBackend {
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
+        if !prev_ptr.is_null() {
+            if CB_IN_FLIGHT.load(Ordering::Acquire) == 0 {
+                // SAFETY: no callback is in flight and ACTIVE_CB no longer points here.
+                unsafe { drop(Arc::from_raw(prev_ptr)) };
+            } else if let Ok(mut retired) = RETIRED_CBS.lock() {
+                retired.push(prev_ptr as usize);
+            }
+        }
         if let Some(drv) = self.driver.take() {
             let _ = drv.dispose_buffers();
         }
         self.pcm_prod = None;
         self.dsd_prod = None;
-        self.cb_box = None;
+        self.cb_ctx = None;
         self.is_native_dsd = false;
     }
 }
@@ -535,7 +591,9 @@ unsafe extern "system" fn on_buffer_switch(double_buffer_index: c_long, _direct_
     if ptr.is_null() {
         return;
     }
-    let ctx = unsafe { &mut *ptr };
+    let ctx = unsafe { &*ptr };
+    // SAFETY: ASIO serializes `buffer_switch` calls; no other thread mutates `ctx.rt`.
+    let rt = unsafe { &mut *ctx.rt.get() };
     let buf_idx = (double_buffer_index.clamp(0, 1)) as usize;
     let frames = ctx.buffer_size;
     let ch = ctx.channels.max(1);
@@ -548,27 +606,27 @@ unsafe extern "system" fn on_buffer_switch(double_buffer_index: c_long, _direct_
             return;
         }
         let need_bytes = bytes_per_ch * ch;
-        let avail = ctx.dsd_cons.slots();
+        let avail = rt.dsd_cons.slots();
         let copy_bytes = if paused {
             0
         } else {
-            (avail.min(need_bytes).min(ctx.scratch_u8.len()) / ch) * ch
+            (avail.min(need_bytes).min(rt.scratch_u8.len()) / ch) * ch
         };
         if copy_bytes > 0 {
-            if let Ok(chunk) = ctx.dsd_cons.read_chunk(copy_bytes) {
+            if let Ok(chunk) = rt.dsd_cons.read_chunk(copy_bytes) {
                 let (a, b) = chunk.as_slices();
-                ctx.scratch_u8[..a.len()].copy_from_slice(a);
+                rt.scratch_u8[..a.len()].copy_from_slice(a);
                 if !b.is_empty() {
-                    ctx.scratch_u8[a.len()..copy_bytes].copy_from_slice(b);
+                    rt.scratch_u8[a.len()..copy_bytes].copy_from_slice(b);
                 }
                 chunk.commit_all();
             }
         } else if !paused && avail < need_bytes {
             ctx.dropped_buffers.fetch_add(1, Ordering::Relaxed);
         }
-        let cap_u8 = need_bytes.min(ctx.scratch_u8.len());
+        let cap_u8 = need_bytes.min(rt.scratch_u8.len());
         if copy_bytes < cap_u8 {
-            ctx.scratch_u8[copy_bytes..cap_u8].fill(0x69);
+            rt.scratch_u8[copy_bytes..cap_u8].fill(0x69);
         }
         for c in 0..ch {
             let dst_ptr = ctx.buf_ptrs[c][buf_idx].cast::<u8>();
@@ -579,7 +637,7 @@ unsafe extern "system" fn on_buffer_switch(double_buffer_index: c_long, _direct_
             pack_asio_dsd_channel(
                 ctx.sample_type,
                 dst,
-                &ctx.scratch_u8[..cap_u8],
+                &rt.scratch_u8[..cap_u8],
                 c,
                 ch,
                 bytes_per_ch,
@@ -589,27 +647,45 @@ unsafe extern "system" fn on_buffer_switch(double_buffer_index: c_long, _direct_
     }
 
     let need_samples = frames * ch;
-    let clamped_need = need_samples.min(ctx.scratch_i32.len());
-    let avail = ctx.pcm_cons.slots();
+    let clamped_need = need_samples.min(rt.scratch_i32.len());
+    let avail = rt.pcm_cons.slots();
     let copy_n = if paused {
         0
     } else {
         (avail.min(clamped_need) / ch) * ch
     };
     if copy_n > 0 {
-        if let Ok(chunk) = ctx.pcm_cons.read_chunk(copy_n) {
+        if let Ok(chunk) = rt.pcm_cons.read_chunk(copy_n) {
             let (a, b) = chunk.as_slices();
-            ctx.scratch_i32[..a.len()].copy_from_slice(a);
+            rt.scratch_i32[..a.len()].copy_from_slice(a);
             if !b.is_empty() {
-                ctx.scratch_i32[a.len()..copy_n].copy_from_slice(b);
+                rt.scratch_i32[a.len()..copy_n].copy_from_slice(b);
             }
             chunk.commit_all();
+        }
+        if ctx.is_dop {
+            let top = ((rt.scratch_i32[copy_n - ch] as u32) >> 24) as u8;
+            if top == 0x05 || top == 0xFA {
+                rt.dop_silence_toggle = top == 0x05;
+            }
         }
     } else if !paused && avail < ch {
         ctx.dropped_buffers.fetch_add(1, Ordering::Relaxed);
     }
     if copy_n < clamped_need {
-        ctx.scratch_i32[copy_n..clamped_need].fill(0);
+        if ctx.is_dop {
+            let start_f = copy_n / ch;
+            let end_f = clamped_need / ch;
+            for f in start_f..end_f {
+                let marker: u32 = if rt.dop_silence_toggle { 0xFA } else { 0x05 };
+                rt.dop_silence_toggle = !rt.dop_silence_toggle;
+                let word = (((marker << 16) | 0x6969) << 8) as i32;
+                let base = f * ch;
+                rt.scratch_i32[base..base + ch].fill(word);
+            }
+        } else {
+            rt.scratch_i32[copy_n..clamped_need].fill(0);
+        }
     }
 
     let sample_bytes = asio_sample_bytes(ctx.sample_type);
@@ -622,7 +698,7 @@ unsafe extern "system" fn on_buffer_switch(double_buffer_index: c_long, _direct_
         pack_asio_pcm_channel(
             ctx.sample_type,
             dst,
-            &ctx.scratch_i32[..clamped_need],
+            &rt.scratch_i32[..clamped_need],
             c,
             ch,
             frames,

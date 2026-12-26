@@ -419,7 +419,15 @@ async fn slimproto_bit_exact_pcm_and_dsd() {
     let mut resp2 = Vec::new();
     http_cli2.read_to_end(&mut resp2).await.unwrap();
     let h2 = resp2.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
-    assert_eq!(sha256_bytes(&resp2[h2..]), expected_dsd_sha, "SlimProto native DSD mismatch");
+    assert!(resp2.len() >= h2 + 92, "expected 92-byte streaming DSF header");
+    assert_eq!(&resp2[h2..h2 + 4], b"DSD ");
+    assert_eq!(&resp2[h2 + 28..h2 + 32], b"fmt ");
+    assert_eq!(&resp2[h2 + 80..h2 + 84], b"data");
+    assert_eq!(
+        sha256_bytes(&resp2[h2 + 92..]),
+        expected_dsd_sha,
+        "SlimProto native DSD payload mismatch"
+    );
     let mut stmu2 = b"STMu".to_vec();
     stmu2.resize(53, 0);
     client.write_all(b"STAT").await.unwrap();
@@ -807,4 +815,104 @@ async fn orat_long_stream_flow_control_and_partial_dac_writes_are_bit_exact() {
     assert_eq!(got.len(), samples.len(), "ORAT dropped samples on long partial-write stream");
     assert_eq!(sha256_i32(&got), expected_sha, "ORAT bit-exact SHA mismatch on long stream");
     ep.shutdown();
+}
+
+#[test]
+fn group_output_backend_isolates_failing_member_and_negotiates_min_caps() {
+    use std::sync::Mutex;
+
+    struct CapSink {
+        captured: Arc<Mutex<Vec<i32>>>,
+        bits: u8,
+        max_rate: u32,
+        fail_after: Option<usize>,
+        writes: usize,
+        partial: bool,
+    }
+
+    impl OutputBackend for CapSink {
+        fn name(&self) -> &'static str {
+            "CapSink"
+        }
+        fn list_devices(&self) -> retrono_core::CoreResult<Vec<retrono_core::DeviceInfo>> {
+            Ok(Vec::new())
+        }
+        fn open(
+            &mut self,
+            format: AudioFormat,
+            _config: &OutputConfig,
+        ) -> retrono_core::CoreResult<retrono_core::SignalStage> {
+            Ok(retrono_core::SignalStage {
+                name: "Cap".into(),
+                detail: format.display_badge(),
+                quality: retrono_core::SignalQuality::Lossless,
+            })
+        }
+        fn negotiated_valid_bits(&self) -> Option<u8> {
+            Some(self.bits)
+        }
+        fn max_sample_rate(&self) -> u32 {
+            self.max_rate
+        }
+        fn write_i32(&mut self, samples: &[i32], channels: usize) -> retrono_core::CoreResult<usize> {
+            self.writes += 1;
+            if self.fail_after == Some(self.writes) {
+                return Err(retrono_core::CoreError::Backend("member disconnected".into()));
+            }
+            let ch = channels.max(1);
+            let frames = samples.len() / ch;
+            let take = if self.partial { frames / 2 } else { frames };
+            self.captured
+                .lock()
+                .unwrap()
+                .extend_from_slice(&samples[..take * ch]);
+            Ok(take)
+        }
+        fn drain(&mut self) {}
+        fn close(&mut self) {}
+    }
+
+    let cap_a = Arc::new(Mutex::new(Vec::new()));
+    let cap_b = Arc::new(Mutex::new(Vec::new()));
+    let sink_a = CapSink {
+        captured: cap_a.clone(),
+        bits: 32,
+        max_rate: 384_000,
+        fail_after: None,
+        writes: 0,
+        partial: false,
+    };
+    let sink_b = CapSink {
+        captured: cap_b,
+        bits: 16,
+        max_rate: 96_000,
+        fail_after: Some(2),
+        writes: 0,
+        partial: true,
+    };
+
+    let play_at = Arc::new(AtomicU64::new(0));
+    let mut group = GroupOutputBackend::new(
+        "Fault Group".into(),
+        vec![("A".into(), Box::new(sink_a)), ("B".into(), Box::new(sink_b))],
+        play_at,
+        false,
+    );
+    group.open(pcm_format(48_000, 24), &OutputConfig::default()).unwrap();
+    // Before B fails, group caps are the minimum across A and B.
+    assert_eq!(group.negotiated_valid_bits(), Some(16));
+    assert_eq!(group.max_sample_rate(), 96_000);
+
+    let chunk1: Vec<i32> = (0..64).map(|i| i * 1000).collect();
+    let chunk2: Vec<i32> = (64..128).map(|i| i * 1000).collect();
+    assert_eq!(group.write_i32(&chunk1, 2).unwrap(), 32);
+    // Second write drains B's pending tail -> B fails and is detached; healthy A receives chunk2 immediately.
+    assert_eq!(group.write_i32(&chunk2, 2).unwrap(), 32);
+    // After B is detached, only A's capabilities govern.
+    assert_eq!(group.negotiated_valid_bits(), Some(32));
+    assert_eq!(group.max_sample_rate(), 384_000);
+
+    let mut expected = chunk1;
+    expected.extend_from_slice(&chunk2);
+    assert_eq!(*cap_a.lock().unwrap(), expected);
 }

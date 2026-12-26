@@ -190,17 +190,70 @@ impl DspProcessor {
         self.procedural.reset();
     }
 
-    pub fn flush_tail(&mut self, channels: usize, out: &mut Vec<f64>) {
+    pub fn flush_tail(
+        &mut self,
+        channels: usize,
+        active_rate: u32,
+        leveling_gain_db: Option<f32>,
+        out: &mut Vec<f64>,
+    ) {
         out.clear();
+        let ch = channels.max(1);
+        let cfg = self.handle.load();
         self.src_stage.flush_all(out);
         if let Some(ref mut conv) = self.convolver {
             if out.is_empty() {
-                conv.flush_remaining(channels, out);
+                conv.flush_remaining(ch, out);
             } else {
-                conv.process(out, channels);
+                conv.process(out, ch);
                 let mut conv_tail = Vec::new();
-                conv.flush_remaining(channels, &mut conv_tail);
+                conv.flush_remaining(ch, &mut conv_tail);
                 out.extend_from_slice(&conv_tail);
+            }
+        }
+        if out.is_empty() {
+            return;
+        }
+        // Route flushed tail through downstream active DSP stages and leveling gain.
+        let mut past_src = false;
+        for &stage in &cfg.stage_order {
+            if stage == DspStageKind::SampleRateConversion || stage == DspStageKind::Convolution {
+                past_src = true;
+                continue;
+            }
+            if !past_src || !cfg.enabled {
+                continue;
+            }
+            match stage {
+                DspStageKind::ParametricEq if cfg.parametric_eq.enabled => {
+                    for (bq, mask, _) in &mut self.peq_filters {
+                        bq.process_interleaved(out, ch, *mask);
+                    }
+                }
+                DspStageKind::OpraEq if cfg.opra_eq.enabled => {
+                    for s in out.iter_mut() {
+                        *s *= self.opra_preamp_lin;
+                    }
+                    for (bq, mask, _) in &mut self.opra_filters {
+                        bq.process_interleaved(out, ch, *mask);
+                    }
+                }
+                DspStageKind::SpeakerSetup if cfg.speaker_setup.enabled => {
+                    self.speaker.process(out, ch, active_rate, &cfg.speaker_setup);
+                }
+                DspStageKind::Crossfeed if cfg.crossfeed.enabled => {
+                    self.crossfeed.process(out, ch, active_rate, &cfg.crossfeed);
+                }
+                DspStageKind::ProceduralEq if cfg.procedural_eq.enabled => {
+                    self.procedural.process(out, ch, active_rate, &cfg.procedural_eq.nodes);
+                }
+                _ => {}
+            }
+        }
+        if let Some(db) = leveling_gain_db.filter(|g| g.is_finite() && g.abs() > 0.01) {
+            let lin = 10_f64.powf(db as f64 / 20.0);
+            for s in out.iter_mut() {
+                *s *= lin;
             }
         }
     }
@@ -815,6 +868,78 @@ mod tests {
         let tail_u = &out_ultra[out_ultra.len() / 2..];
         let rms_u = (tail_u.iter().map(|v| v * v).sum::<f64>() / tail_u.len() as f64).sqrt();
         assert!(rms_u < 0.01, "ultrasonic DSD noise aliased strongly: rms={rms_u}");
+
+        // Alternating 1-bit Nyquist pattern (0xAA) must be strongly attenuated (>60 dB).
+        dec.reset();
+        let nyq = vec![0xAAu8; 4096 * 2];
+        let mut out_nyq = Vec::new();
+        dec.decimate_to_f64(&nyq, 2, &mut out_nyq);
+        let tail_n = &out_nyq[out_nyq.len() / 2..];
+        let rms_n = (tail_n.iter().map(|v| v * v).sum::<f64>() / tail_n.len() as f64).sqrt();
+        assert!(rms_n < 0.001, "DSD Nyquist 0xAA leaked: rms={rms_n}");
+
+        // Cross-byte chronological continuity check: proves oldest-to-newest byte order matches MSB-to-LSB bit order.
+        let mut peak_for_pair = |b0: u8, b1: u8| -> f64 {
+            dec.reset();
+            let mut flush = vec![0x00u8; 48 * 2];
+            let mut tmp = Vec::new();
+            dec.decimate_to_f64(&flush, 2, &mut tmp);
+            let mut mono = vec![0x00u8; 64];
+            mono[24] = b0;
+            mono[25] = b1;
+            let mut stereo = Vec::with_capacity(mono.len() * 2);
+            for b in mono {
+                stereo.push(b);
+                stereo.push(b);
+            }
+            flush.clear();
+            dec.decimate_to_f64(&stereo, 2, &mut tmp);
+            tmp.chunks_exact(2)
+                .map(|c| c[0])
+                .fold(f64::NEG_INFINITY, f64::max)
+        };
+        let peak_adjacent = peak_for_pair(0x01, 0x80); // 00000001_10000000 (adjacent across byte boundary)
+        let peak_apart = peak_for_pair(0x80, 0x01);    // 10000000_00000001 (15 bits apart)
+        assert!(
+            peak_adjacent > peak_apart + 1e-4,
+            "DSD cross-byte order mismatch: adjacent={peak_adjacent:.6}, apart={peak_apart:.6}"
+        );
+
+        // Unity DC step check: exact settled value and strict monotonicity across the main transition lobe.
+        dec.reset();
+        let step = vec![0xFFu8; 128 * 2];
+        let mut out_step = Vec::new();
+        dec.decimate_to_f64(&step, 2, &mut out_step);
+        let mono_step: Vec<f64> = out_step.chunks_exact(2).map(|c| c[0]).collect();
+        let final_val = *mono_step.last().unwrap();
+        assert!(
+            (final_val - 1.0).abs() < 1e-3,
+            "expected unity DC step output (~1.0), got {final_val}"
+        );
+        for w in mono_step.windows(2) {
+            if w[0] > 0.05 && w[1] < 0.95 {
+                assert!(
+                    w[1] > w[0],
+                    "DSD step main lobe must be strictly monotonic: {} -> {}",
+                    w[0],
+                    w[1]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tpdf_dither_uses_fir_high_pass_noise_shaping() {
+        let mut d = dither::TpdfDither::new();
+        let n = 8192usize;
+        let src = vec![0.0f64; n];
+        let mut out = Vec::new();
+        d.quantize_to_i32(&src, 1, 16, true, &mut out);
+        // Compute quantization error in LSBs and compare difference power (HF) vs sum power (LF).
+        let err: Vec<f64> = out.iter().map(|&s| (s >> 16) as f64).collect();
+        let diff_pow: f64 = err.windows(2).map(|w| (w[1] - w[0]).powi(2)).sum::<f64>() / (n - 1) as f64;
+        let sum_pow: f64 = err.windows(2).map(|w| (w[1] + w[0]).powi(2)).sum::<f64>() / (n - 1) as f64;
+        assert!(diff_pow > sum_pow * 1.5, "expected high-pass shaped dither (diff={diff_pow:.3}, sum={sum_pow:.3})");
     }
 
     #[test]
