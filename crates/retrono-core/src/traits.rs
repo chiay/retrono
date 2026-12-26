@@ -37,6 +37,8 @@ pub trait OutputBackend: Send {
     fn supports_native_dsd(&self) -> bool {
         false
     }
+    /// Optional hint from the pipeline before `open()` indicating whether PCM `i32` frames carry DoP markers.
+    fn set_dop_mode(&mut self, _is_dop: bool) {}
     fn write_dsd_bytes(&mut self, _bytes: &[u8], _channels: usize) -> CoreResult<usize> {
         Ok(0)
     }

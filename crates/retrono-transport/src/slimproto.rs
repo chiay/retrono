@@ -38,6 +38,7 @@ struct PlayerSession {
     cmd_tx: mpsc::Sender<Vec<u8>>,
     stream_tx: Option<flume::Sender<Vec<u8>>>,
     active_ext: String,
+    underrun_notify: Arc<AtomicBool>,
 }
 
 pub struct SlimProtoServer {
@@ -360,6 +361,7 @@ async fn handle_slim_player(
                             cmd_tx: cmd_tx.clone(),
                             stream_tx: None,
                             active_ext: "pcm".into(),
+                            underrun_notify: Arc::new(AtomicBool::new(false)),
                         },
                     );
                     registered_mac = Some(mac);
@@ -367,9 +369,21 @@ async fn handle_slim_player(
                 }
             }
             b"STAT" => {
-                if payload.len() >= 4 && &payload[0..4] == b"STMt" {
-                    let keep = encode_strm_cmd(b't', b'p', b'0', b'0', b'2', b'1', 0, "");
-                    let _ = cmd_tx.try_send(keep);
+                if payload.len() >= 4 {
+                    match &payload[0..4] {
+                        b"STMt" => {
+                            let keep = encode_strm_cmd(b't', b'p', b'0', b'0', b'2', b'1', 0, "");
+                            let _ = cmd_tx.try_send(keep);
+                        }
+                        b"STMu" => {
+                            if let Some(ref mac) = registered_mac {
+                                if let Some(sess) = players.lock().unwrap().get(mac) {
+                                    sess.underrun_notify.store(true, Ordering::Release);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
                 }
             }
             b"BYE!" => break,
@@ -507,6 +521,7 @@ impl OutputBackend for SlimProtoOutputBackend {
                 .ok_or_else(|| CoreError::Backend("SlimProto player not connected".into()))?;
             sess.stream_tx = None;
             sess.active_ext = ext.into();
+            sess.underrun_notify.store(false, Ordering::Release);
         }
         self.stream_tx = None;
 
@@ -575,6 +590,9 @@ impl OutputBackend for SlimProtoOutputBackend {
     }
 
     fn supports_native_dsd(&self) -> bool {
+        if self.active_format.is_some() {
+            return self.is_dsd;
+        }
         self.players
             .lock()
             .unwrap()
@@ -608,13 +626,29 @@ impl OutputBackend for SlimProtoOutputBackend {
 
     fn drain(&mut self) {
         self.stream_tx = None;
-        if let Some(sess) = self.players.lock().unwrap().get_mut(&self.mac) {
-            sess.stream_tx = None;
+        let notify = {
+            let mut map = self.players.lock().unwrap();
+            map.get_mut(&self.mac).map(|sess| {
+                sess.stream_tx = None;
+                sess.underrun_notify.clone()
+            })
+        };
+        if let Some(flag) = notify {
+            let deadline = std::time::Instant::now() + Duration::from_millis(2000);
+            while !flag.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                if !self.players.lock().unwrap().contains_key(&self.mac) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
         }
     }
 
     fn close(&mut self) {
-        self.drain();
+        self.stream_tx = None;
+        if let Some(sess) = self.players.lock().unwrap().get_mut(&self.mac) {
+            sess.stream_tx = None;
+        }
         let _ = self.send_cmd(encode_strm_cmd(b'q', b'p', b'0', b'0', b'2', b'1', 0, ""));
     }
 }

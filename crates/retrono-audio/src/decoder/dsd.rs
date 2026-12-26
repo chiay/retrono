@@ -22,6 +22,8 @@ pub struct DsdDecoder {
     data_offset: u64,
     data_len: u64,
     bytes_read: u64,
+    total_samples: u64,
+    samples_remaining: u64,
     duration_secs: f64,
 }
 
@@ -71,6 +73,11 @@ impl DsdDecoder {
         let data_len = data_chunk_size.saturating_sub(12);
         let data_offset = file.stream_position()?;
         let rate_multiplier = (sample_rate / BASE_DSD_RATE).max(1) as u16;
+        let total_samples = if sample_count > 0 {
+            sample_count
+        } else {
+            (data_len / channels as u64) * 8
+        };
 
         Ok(Self {
             file,
@@ -89,7 +96,9 @@ impl DsdDecoder {
             data_offset,
             data_len,
             bytes_read: 0,
-            duration_secs: sample_count as f64 / sample_rate as f64,
+            total_samples,
+            samples_remaining: total_samples,
+            duration_secs: total_samples as f64 / sample_rate as f64,
         })
     }
 
@@ -145,16 +154,27 @@ impl DsdDecoder {
             } else if id == b"DSD " {
                 data_offset = body_start;
                 data_len = size;
-                break;
+                if sample_rate > 0 && channels > 0 {
+                    break;
+                }
             }
             file.seek(SeekFrom::Start(body_end + (size & 1)))?;
+            if sample_rate > 0 && channels > 0 && data_len > 0 {
+                break;
+            }
         }
 
         if channels == 0 || sample_rate == 0 || data_len == 0 {
             return Err(CoreError::Unsupported("incomplete DFF metadata or missing DSD chunk".into()));
         }
+        // Ensure data_len is aligned to channel count so EOF/seek cannot slip channel order.
+        let ch_u64 = channels as u64;
+        data_len -= data_len % ch_u64;
+        if data_len == 0 {
+            return Err(CoreError::Unsupported("empty aligned DFF DSD chunk".into()));
+        }
         let rate_multiplier = (sample_rate / BASE_DSD_RATE).max(1) as u16;
-        let bits_per_ch = (data_len / channels as u64) * 8;
+        let total_samples = (data_len / ch_u64) * 8;
         file.seek(SeekFrom::Start(data_offset))?;
 
         Ok(Self {
@@ -170,7 +190,9 @@ impl DsdDecoder {
             data_offset,
             data_len,
             bytes_read: 0,
-            duration_secs: bits_per_ch as f64 / sample_rate as f64,
+            total_samples,
+            samples_remaining: total_samples,
+            duration_secs: total_samples as f64 / sample_rate as f64,
         })
     }
 }
@@ -186,7 +208,7 @@ impl AudioDecoder for DsdDecoder {
 
     fn next_chunk(&mut self) -> CoreResult<Option<DecodedChunk>> {
         let remaining = self.data_len.saturating_sub(self.bytes_read);
-        if remaining == 0 {
+        if remaining == 0 || self.samples_remaining == 0 {
             return Ok(None);
         }
         let ch = self.format.channels as usize;
@@ -214,19 +236,49 @@ impl AudioDecoder for DsdDecoder {
                 if per_ch == 0 {
                     return Ok(None);
                 }
-                let mut interleaved = Vec::with_capacity(per_ch * ch);
-                for i in 0..per_ch {
+                // Trim Sony DSF trailing 0x00 block padding using `sample_count` (0x00 is full-scale -1.0 DC in DSD).
+                let full_valid_bytes = (self.samples_remaining / 8) as usize;
+                let rem_bits = (self.samples_remaining % 8) as u32;
+                let needed_bytes = full_valid_bytes + usize::from(rem_bits > 0);
+                let valid_per_ch = per_ch.min(needed_bytes);
+                if valid_per_ch == 0 {
+                    self.samples_remaining = 0;
+                    return Ok(None);
+                }
+                let mut interleaved = Vec::with_capacity(valid_per_ch * ch);
+                for i in 0..valid_per_ch {
                     for c in 0..ch {
-                        let byte = block[c * stride + i];
-                        interleaved.push(if lsb_first { byte.reverse_bits() } else { byte });
+                        let mut byte = block[c * stride + i];
+                        if lsb_first {
+                            byte = byte.reverse_bits();
+                        }
+                        if rem_bits > 0 && i == full_valid_bytes {
+                            // Mask unused trailing bits with DSD silence pattern (0x69) in MSB-first order.
+                            let valid_mask: u8 = !((1u8 << (8 - rem_bits)) - 1);
+                            byte = (byte & valid_mask) | (0x69u8 & !valid_mask);
+                        }
+                        interleaved.push(byte);
                     }
+                }
+                if valid_per_ch == needed_bytes && rem_bits > 0 {
+                    self.samples_remaining = 0;
+                } else {
+                    self.samples_remaining = self
+                        .samples_remaining
+                        .saturating_sub(valid_per_ch as u64 * 8);
                 }
                 Ok(Some(DecodedChunk::DsdBytes(interleaved)))
             }
             DsdContainer::Dff => {
+                let pair_stride = ch * 2;
+                let align = if remaining >= pair_stride as u64 {
+                    pair_stride
+                } else {
+                    ch
+                };
                 let want = (CHUNK_FRAMES_PER_CHANNEL * ch) as u64;
                 let to_read = want.min(remaining) as usize;
-                let aligned = to_read - (to_read % ch);
+                let aligned = to_read - (to_read % align);
                 if aligned == 0 {
                     return Ok(None);
                 }
@@ -235,7 +287,7 @@ impl AudioDecoder for DsdDecoder {
                 if n == 0 {
                     return Ok(None);
                 }
-                let rem = n % ch;
+                let rem = n % align;
                 if rem != 0 {
                     let _ = self.file.seek(SeekFrom::Current(-(rem as i64)));
                 }
@@ -244,13 +296,16 @@ impl AudioDecoder for DsdDecoder {
                     return Ok(None);
                 }
                 self.bytes_read += buf.len() as u64;
+                self.samples_remaining = self
+                    .samples_remaining
+                    .saturating_sub((buf.len() as u64 / ch as u64) * 8);
                 Ok(Some(DecodedChunk::DsdBytes(buf)))
             }
         }
     }
 
     fn seek(&mut self, position_secs: f64) -> CoreResult<()> {
-        let clamped = position_secs.clamp(0.0, self.duration_secs);
+        let clamped = position_secs.clamp(0.0, self.duration_secs.max(0.0));
         let ch = self.format.channels as u64;
         let target_byte = ((clamped * self.format.sample_rate as f64) / 8.0) as u64 * ch;
         let aligned = match self.container {
@@ -263,9 +318,10 @@ impl AudioDecoder for DsdDecoder {
             }
             DsdContainer::Dff => (target_byte / ch) * ch,
         }
-        .min(self.data_len);
+        .min(self.data_len - (self.data_len % ch));
         self.file.seek(SeekFrom::Start(self.data_offset + aligned))?;
         self.bytes_read = aligned;
+        self.samples_remaining = self.total_samples.saturating_sub((aligned / ch) * 8);
         Ok(())
     }
 }

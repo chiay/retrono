@@ -20,6 +20,8 @@ pub struct CoreAudioBackend {
     unit: Option<AudioUnit>,
     prod: Option<Producer<i32>>,
     ring_capacity: usize,
+    sample_rate: u32,
+    channels: usize,
     paused: Arc<AtomicBool>,
     hogged_device: Option<u32>,
 }
@@ -36,14 +38,17 @@ impl CoreAudioBackend {
             unit: None,
             prod: None,
             ring_capacity: 0,
+            sample_rate: 48_000,
+            channels: 2,
             paused: Arc::new(AtomicBool::new(false)),
             hogged_device: None,
         }
     }
 }
 
-fn fill_i32_from_ring(cons: &mut Consumer<i32>, dst: &mut [i32]) -> usize {
-    let avail = cons.slots().min(dst.len());
+fn fill_i32_from_ring(cons: &mut Consumer<i32>, dst: &mut [i32], channels: usize) -> usize {
+    let ch = channels.max(1);
+    let avail = (cons.slots().min(dst.len()) / ch) * ch;
     if avail == 0 {
         dst.fill(0);
         return 0;
@@ -68,9 +73,10 @@ fn fill_i32_from_ring(cons: &mut Consumer<i32>, dst: &mut [i32]) -> usize {
     written
 }
 
-fn fill_f32_from_ring(cons: &mut Consumer<i32>, dst: &mut [f32]) -> usize {
-    const INV_I32_MAX: f32 = 1.0 / (i32::MAX as f32);
-    let avail = cons.slots().min(dst.len());
+fn fill_f32_from_ring(cons: &mut Consumer<i32>, dst: &mut [f32], channels: usize) -> usize {
+    const INV_I32_MAX: f32 = 1.0 / (i32::MAX as f32 + 1.0);
+    let ch = channels.max(1);
+    let avail = (cons.slots().min(dst.len()) / ch) * ch;
     if avail == 0 {
         dst.fill(0.0);
         return 0;
@@ -117,6 +123,7 @@ fn try_configure_i32(
     {
         return Err(cons);
     }
+    let ch = format.channels.max(1) as usize;
     let mut cons_opt = Some(cons);
     let res = {
         let mut cons_cb = cons_opt.take().unwrap();
@@ -127,7 +134,7 @@ fn try_configure_i32(
                 flags.insert(ActionFlags::OUTPUT_IS_SILENCE);
                 return Ok(());
             }
-            let read = fill_i32_from_ring(&mut cons_cb, args.data.buffer);
+            let read = fill_i32_from_ring(&mut cons_cb, args.data.buffer, ch);
             if read == 0 {
                 flags.insert(ActionFlags::OUTPUT_IS_SILENCE);
             }
@@ -180,6 +187,7 @@ impl OutputBackend for CoreAudioBackend {
 
         let mut hogged = false;
         let mut rate_matched = false;
+        let mut phys_matched = false;
         if config.mode == OutputMode::Exclusive {
             if let Some(id) = dev_id {
                 if get_hogging_pid(id).ok() == Some(-1) {
@@ -191,6 +199,10 @@ impl OutputBackend for CoreAudioBackend {
                     }
                 }
                 rate_matched = set_device_sample_rate(id, format.sample_rate as f64).is_ok();
+                if rate_matched {
+                    // Allow async macOS USB DAC clock switch to settle before initializing AudioUnit.
+                    std::thread::sleep(Duration::from_millis(50));
+                }
                 let target_phys = StreamFormat {
                     sample_rate: format.sample_rate as f64,
                     sample_format: if format.bit_depth <= 16 {
@@ -202,7 +214,7 @@ impl OutputBackend for CoreAudioBackend {
                     channels: format.channels as u32,
                 };
                 if let Some(asbd) = find_matching_physical_format(id, target_phys) {
-                    let _ = set_device_physical_stream_format(id, asbd);
+                    phys_matched = set_device_physical_stream_format(id, asbd).is_ok();
                 }
             }
         }
@@ -242,7 +254,7 @@ impl OutputBackend for CoreAudioBackend {
                                 flags.insert(ActionFlags::OUTPUT_IS_SILENCE);
                                 return Ok(());
                             }
-                            let read = fill_f32_from_ring(&mut cons_f32, args.data.buffer);
+                            let read = fill_f32_from_ring(&mut cons_f32, args.data.buffer, ch);
                             if read == 0 {
                                 flags.insert(ActionFlags::OUTPUT_IS_SILENCE);
                             }
@@ -262,8 +274,10 @@ impl OutputBackend for CoreAudioBackend {
         self.unit = Some(unit);
         self.prod = Some(active_prod);
         self.ring_capacity = ring_capacity;
+        self.sample_rate = format.sample_rate.max(1);
+        self.channels = ch;
 
-        let is_lossless = hogged && rate_matched && is_integer_stream;
+        let is_lossless = hogged && rate_matched && is_integer_stream && phys_matched;
         let fmt_label = if is_integer_stream { "Int32" } else { "Float32" };
         Ok(SignalStage {
             name: if hogged {
@@ -323,12 +337,23 @@ impl OutputBackend for CoreAudioBackend {
     }
 
     fn drain(&mut self) {
+        if self.paused.load(Ordering::Acquire) {
+            if let Some(unit) = self.unit.as_mut() {
+                let _ = unit.stop();
+            }
+            return;
+        }
         if let Some(prod) = self.prod.as_ref() {
-            let deadline = Instant::now() + Duration::from_millis(500);
+            let sr = self.sample_rate.max(1) as u64;
+            let ch = self.channels.max(1) as u64;
+            let ring_ms = ((self.ring_capacity as u64 * 1000) / (sr * ch)).saturating_add(500);
+            let deadline = Instant::now() + Duration::from_millis(ring_ms);
             while prod.slots() < self.ring_capacity && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
+        // Allow the final CoreAudio HAL IOProc buffer to finish playing out before stopping.
+        std::thread::sleep(Duration::from_millis(60));
         if let Some(unit) = self.unit.as_mut() {
             let _ = unit.stop();
         }

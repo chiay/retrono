@@ -1,7 +1,7 @@
 use crate::framing::{read_frame, read_frame_sync, write_frame, write_frame_sync};
 use crate::orat::clock::{ClockSyncEstimator, monotonic_ns};
 use crate::orat::protocol::{
-    FLAG_DSD, FLAG_PCM_I32, FLAG_RETX, ORAT_MAX_PAYLOAD, OratAudioPacket, OratControlMsg,
+    FLAG_DOP, FLAG_DSD, FLAG_PCM_I32, FLAG_RETX, ORAT_MAX_PAYLOAD, OratAudioPacket, OratControlMsg,
 };
 use retrono_core::{
     AudioFormat, CoreError, CoreResult, DeviceInfo, NetworkTransport, OutputBackend, OutputConfig,
@@ -46,6 +46,8 @@ pub struct OratOutputBackend {
     seq: u32,
     frame_offset: u64,
     channels: usize,
+    is_dsd: bool,
+    is_dop: bool,
     rt: Option<tokio::runtime::Runtime>,
     ctrl_tx: Option<mpsc::Sender<OratControlMsg>>,
     udp: Option<Arc<StdUdpSocket>>,
@@ -69,6 +71,8 @@ impl OratOutputBackend {
             seq: 0,
             frame_offset: 0,
             channels: 2,
+            is_dsd: false,
+            is_dop: false,
             rt: None,
             ctrl_tx: None,
             udp: None,
@@ -264,6 +268,7 @@ impl OutputBackend for OratOutputBackend {
         let stream_id = self.stream_id;
         let is_group_slave = self.is_group_slave;
         let is_dsd = matches!(format.encoding, retrono_core::SampleEncoding::Dsd { .. });
+        self.is_dsd = is_dsd;
         let audio_port_hint = self.audio_port_hint;
 
         let worker = std::thread::Builder::new()
@@ -465,6 +470,11 @@ impl OutputBackend for OratOutputBackend {
         let total_frames = samples.len() / ch;
         let mut written = 0usize;
 
+        let flags = if self.is_dop {
+            FLAG_PCM_I32 | FLAG_DOP
+        } else {
+            FLAG_PCM_I32
+        };
         while written < total_frames {
             let take_frames = (total_frames - written).min(max_frames);
             let start = written * ch;
@@ -473,14 +483,18 @@ impl OutputBackend for OratOutputBackend {
             for &s in &samples[start..end] {
                 payload.extend_from_slice(&s.to_le_bytes());
             }
-            self.send_packet(FLAG_PCM_I32, payload, take_frames as u64)?;
+            self.send_packet(flags, payload, take_frames as u64)?;
             written += take_frames;
         }
         Ok(written)
     }
 
+    fn set_dop_mode(&mut self, is_dop: bool) {
+        self.is_dop = is_dop;
+    }
+
     fn supports_native_dsd(&self) -> bool {
-        true
+        self.is_dsd
     }
 
     fn write_dsd_bytes(&mut self, bytes: &[u8], channels: usize) -> CoreResult<usize> {

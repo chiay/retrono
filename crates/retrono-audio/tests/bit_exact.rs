@@ -649,3 +649,465 @@ fn dsd_with_active_dsp_inserts_pcm_stage_and_reports_processing_speed() {
     assert!(dsp_handle.processing_speed().is_some());
     assert!(!cap.samples().is_empty());
 }
+
+fn build_test_dsf(block_size: usize, sample_count: u64, left: &[u8], right: &[u8]) -> Vec<u8> {
+    let data_bytes = (block_size * 2) as u64;
+    let mut dsf = Vec::new();
+    dsf.extend_from_slice(b"DSD ");
+    dsf.extend_from_slice(&28u64.to_le_bytes());
+    dsf.extend_from_slice(&(28 + 52 + 12 + data_bytes).to_le_bytes());
+    dsf.extend_from_slice(&0u64.to_le_bytes());
+    dsf.extend_from_slice(b"fmt ");
+    dsf.extend_from_slice(&52u64.to_le_bytes());
+    dsf.extend_from_slice(&1u32.to_le_bytes());
+    dsf.extend_from_slice(&0u32.to_le_bytes());
+    dsf.extend_from_slice(&2u32.to_le_bytes());
+    dsf.extend_from_slice(&2u32.to_le_bytes());
+    dsf.extend_from_slice(&2_822_400u32.to_le_bytes());
+    dsf.extend_from_slice(&1u32.to_le_bytes());
+    dsf.extend_from_slice(&sample_count.to_le_bytes());
+    dsf.extend_from_slice(&(block_size as u32).to_le_bytes());
+    dsf.extend_from_slice(&0u32.to_le_bytes());
+    dsf.extend_from_slice(b"data");
+    dsf.extend_from_slice(&(12 + data_bytes).to_le_bytes());
+    dsf.extend_from_slice(left);
+    dsf.extend_from_slice(right);
+    dsf
+}
+
+#[test]
+fn format_change_calls_backend_drain_before_reopen() {
+    use std::sync::Mutex;
+
+    struct EventLogSink {
+        log: Arc<Mutex<Vec<String>>>,
+        captured: Arc<Mutex<Vec<i32>>>,
+    }
+
+    impl retrono_core::OutputBackend for EventLogSink {
+        fn name(&self) -> &'static str {
+            "EventLog"
+        }
+        fn list_devices(&self) -> retrono_core::CoreResult<Vec<retrono_core::DeviceInfo>> {
+            Ok(Vec::new())
+        }
+        fn open(
+            &mut self,
+            format: retrono_core::AudioFormat,
+            _config: &OutputConfig,
+        ) -> retrono_core::CoreResult<retrono_core::SignalStage> {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("open:{}", format.sample_rate));
+            Ok(retrono_core::SignalStage {
+                name: "EventLog".into(),
+                detail: format.display_badge(),
+                quality: SignalQuality::Lossless,
+            })
+        }
+        fn write_i32(&mut self, samples: &[i32], channels: usize) -> retrono_core::CoreResult<usize> {
+            self.captured.lock().unwrap().extend_from_slice(samples);
+            Ok(samples.len() / channels.max(1))
+        }
+        fn drain(&mut self) {
+            self.log.lock().unwrap().push("drain".into());
+        }
+        fn close(&mut self) {}
+    }
+
+    let a: Vec<i32> = (0..1024).map(|i| (i * 50_000) & !0xFFFF).collect();
+    let b: Vec<i32> = (0..1024).map(|i| -(i * 40_000) & !0xFFFF).collect();
+    let pa = temp_path("fmt_a_44.wav");
+    let pb = temp_path("fmt_b_48.wav");
+    write_wav_pcm(&pa, 44_100, 2, 16, &a);
+    write_wav_pcm(&pb, 48_000, 2, 16, &b);
+
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let sink = EventLogSink {
+        log: log.clone(),
+        captured: captured.clone(),
+    };
+    let mut queue = VecDeque::new();
+    queue.push_back(pb.clone());
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let d = done.clone();
+    let p = ActivePipeline::spawn(
+        pa.clone(),
+        queue,
+        OutputConfig::default(),
+        Box::new(sink),
+        1.0,
+        false,
+        0.0,
+        0.0,
+        false,
+        DspHandle::default(),
+        Arc::new(move |st| {
+            if !st.playing && st.queue_len == 0 && st.current_track.is_some() {
+                d.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }),
+    );
+    while !done.load(std::sync::atomic::Ordering::Acquire) {
+        std::thread::yield_now();
+    }
+    p.stop();
+    let _ = fs::remove_file(&pa);
+    let _ = fs::remove_file(&pb);
+
+    let events = log.lock().unwrap().clone();
+    assert_eq!(events, vec!["open:44100", "drain", "open:48000", "drain"]);
+    let mut expected = a;
+    expected.extend_from_slice(&b);
+    let got = captured.lock().unwrap().clone();
+    assert_eq!(got.len(), expected.len());
+    assert_eq!(sha256_i32(&got), sha256_i32(&expected));
+}
+
+#[test]
+fn dsf_trailing_padding_uses_sample_count_and_no_dc_thump() {
+    let block_size = 32usize;
+    let sample_count = 13 * 8 + 3; // 13 full bytes + 3 valid bits per channel; rest padded with 0x00.
+    let mut left = vec![0x00u8; block_size];
+    let mut right = vec![0x00u8; block_size];
+    for i in 0..14 {
+        left[i] = (0xA1u8).wrapping_add(i as u8);
+        right[i] = (0x53u8).wrapping_add(i as u8);
+    }
+    let path = temp_path("dsf_pad.dsf");
+    fs::write(&path, build_test_dsf(block_size, sample_count, &left, &right)).unwrap();
+
+    let mut dec = DsdDecoder::open(&path).unwrap();
+    let chunk = dec.next_chunk().unwrap().unwrap();
+    let next = dec.next_chunk().unwrap();
+    let _ = fs::remove_file(&path);
+    assert!(next.is_none(), "expected EOF after trimmed DSF block");
+
+    let retrono_core::DecodedChunk::DsdBytes(bytes) = chunk else {
+        panic!("expected DSD bytes");
+    };
+    assert_eq!(bytes.len(), 14 * 2, "must not emit trailing 0x00 block padding");
+    for i in 0..13 {
+        assert_eq!(bytes[i * 2], left[i].reverse_bits());
+        assert_eq!(bytes[i * 2 + 1], right[i].reverse_bits());
+    }
+    // Partial final byte keeps top 3 valid bits and fills bottom 5 bits with 0x69.
+    let exp_l = (left[13].reverse_bits() & 0b1110_0000) | (0x69 & 0b0001_1111);
+    let exp_r = (right[13].reverse_bits() & 0b1110_0000) | (0x69 & 0b0001_1111);
+    assert_eq!(bytes[26], exp_l);
+    assert_eq!(bytes[27], exp_r);
+}
+
+#[test]
+fn dff_prop_after_dsd_parses_cleanly() {
+    let payload = [0xAAu8, 0x55, 0xCC, 0x33, 0x11, 0x22, 0x33, 0x44];
+    let mut prop_body = Vec::new();
+    prop_body.extend_from_slice(b"SND ");
+    // FS chunk
+    prop_body.extend_from_slice(b"FS  ");
+    prop_body.extend_from_slice(&4u64.to_be_bytes());
+    prop_body.extend_from_slice(&2_822_400u32.to_be_bytes());
+    // CHNL chunk
+    prop_body.extend_from_slice(b"CHNL");
+    prop_body.extend_from_slice(&6u64.to_be_bytes());
+    prop_body.extend_from_slice(&2u16.to_be_bytes());
+    prop_body.extend_from_slice(b"SLFT");
+    prop_body.extend_from_slice(b"SRGT");
+
+    let mut body = Vec::new();
+    // Place DSD chunk BEFORE PROP chunk intentionally.
+    body.extend_from_slice(b"DSD ");
+    body.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+    body.extend_from_slice(&payload);
+    body.extend_from_slice(b"PROP");
+    body.extend_from_slice(&(prop_body.len() as u64).to_be_bytes());
+    body.extend_from_slice(&prop_body);
+
+    let mut dff = Vec::new();
+    dff.extend_from_slice(b"FRM8");
+    dff.extend_from_slice(&((4 + body.len()) as u64).to_be_bytes());
+    dff.extend_from_slice(b"DSD ");
+    dff.extend_from_slice(&body);
+
+    let path = temp_path("prop_after_dsd.dff");
+    fs::write(&path, dff).unwrap();
+    let mut dec = DsdDecoder::open(&path).unwrap();
+    assert_eq!(dec.format().sample_rate, 2_822_400);
+    assert_eq!(dec.format().channels, 2);
+    let chunk = dec.next_chunk().unwrap().unwrap();
+    let _ = fs::remove_file(&path);
+    let retrono_core::DecodedChunk::DsdBytes(bytes) = chunk else {
+        panic!("expected DSD bytes");
+    };
+    assert_eq!(bytes, payload);
+}
+
+#[test]
+fn native_dsd_fallback_to_dop_and_pcm_when_unsupported() {
+    use std::sync::Mutex;
+
+    struct NativeDsdSink {
+        captured_dsd: Arc<Mutex<Vec<u8>>>,
+    }
+    impl retrono_core::OutputBackend for NativeDsdSink {
+        fn name(&self) -> &'static str { "NativeDsd" }
+        fn list_devices(&self) -> retrono_core::CoreResult<Vec<retrono_core::DeviceInfo>> { Ok(Vec::new()) }
+        fn open(
+            &mut self,
+            format: retrono_core::AudioFormat,
+            _config: &OutputConfig,
+        ) -> retrono_core::CoreResult<retrono_core::SignalStage> {
+            Ok(retrono_core::SignalStage {
+                name: "NativeDsd".into(),
+                detail: format.display_badge(),
+                quality: SignalQuality::Lossless,
+            })
+        }
+        fn write_i32(&mut self, _samples: &[i32], _channels: usize) -> retrono_core::CoreResult<usize> {
+            panic!("PCM write called on Native DSD backend");
+        }
+        fn supports_native_dsd(&self) -> bool { true }
+        fn write_dsd_bytes(&mut self, bytes: &[u8], _channels: usize) -> retrono_core::CoreResult<usize> {
+            self.captured_dsd.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn drain(&mut self) {}
+        fn close(&mut self) {}
+    }
+
+    struct RejectDopSink {
+        is_dop: bool,
+        saw_pcm_after_reject: Arc<std::sync::atomic::AtomicBool>,
+        pcm_frames: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl retrono_core::OutputBackend for RejectDopSink {
+        fn name(&self) -> &'static str { "RejectDop" }
+        fn list_devices(&self) -> retrono_core::CoreResult<Vec<retrono_core::DeviceInfo>> { Ok(Vec::new()) }
+        fn set_dop_mode(&mut self, is_dop: bool) { self.is_dop = is_dop; }
+        fn open(
+            &mut self,
+            format: retrono_core::AudioFormat,
+            _config: &OutputConfig,
+        ) -> retrono_core::CoreResult<retrono_core::SignalStage> {
+            if self.is_dop {
+                return Err(retrono_core::CoreError::Backend("exclusive required for DoP".into()));
+            }
+            if matches!(format.encoding, retrono_core::SampleEncoding::PcmInt) {
+                self.saw_pcm_after_reject.store(true, std::sync::atomic::Ordering::Release);
+            }
+            Ok(retrono_core::SignalStage {
+                name: "RejectDop".into(),
+                detail: format.display_badge(),
+                quality: SignalQuality::HighQuality,
+            })
+        }
+        fn write_i32(&mut self, samples: &[i32], channels: usize) -> retrono_core::CoreResult<usize> {
+            let f = samples.len() / channels.max(1);
+            self.pcm_frames.fetch_add(f, std::sync::atomic::Ordering::Relaxed);
+            Ok(f)
+        }
+        fn drain(&mut self) {}
+        fn close(&mut self) {}
+    }
+
+    let block_size = 32usize;
+    let left: Vec<u8> = (0..block_size).map(|i| (i * 13 + 7) as u8).collect();
+    let right: Vec<u8> = (0..block_size).map(|i| (i * 19 + 1) as u8).collect();
+    let path = temp_path("native_dsd_test.dsf");
+    fs::write(&path, build_test_dsf(block_size, (block_size * 8) as u64, &left, &right)).unwrap();
+
+    // 1. Native DSD backend receives exact MSB-first interleaved DSD bytes.
+    let cap_dsd = Arc::new(Mutex::new(Vec::new()));
+    let done1 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let d1 = done1.clone();
+    let p1 = ActivePipeline::spawn(
+        path.clone(),
+        VecDeque::new(),
+        OutputConfig {
+            dsd_strategy: retrono_core::DsdStrategy::Native,
+            ..Default::default()
+        },
+        Box::new(NativeDsdSink { captured_dsd: cap_dsd.clone() }),
+        1.0,
+        false,
+        0.0,
+        0.0,
+        false,
+        DspHandle::default(),
+        Arc::new(move |st| {
+            if !st.playing && st.current_track.is_some() {
+                d1.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }),
+    );
+    while !done1.load(std::sync::atomic::Ordering::Acquire) {
+        std::thread::yield_now();
+    }
+    p1.stop();
+    let got_dsd = cap_dsd.lock().unwrap().clone();
+    assert_eq!(got_dsd.len(), block_size * 2);
+    for i in 0..block_size {
+        assert_eq!(got_dsd[i * 2], left[i].reverse_bits());
+        assert_eq!(got_dsd[i * 2 + 1], right[i].reverse_bits());
+    }
+
+    // 2. Backend rejecting DoP cleanly falls back to DSD-to-PCM instead of erroring or corrupting DoP.
+    let saw_pcm = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let pcm_frames = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let done2 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let d2 = done2.clone();
+    let p2 = ActivePipeline::spawn(
+        path.clone(),
+        VecDeque::new(),
+        OutputConfig {
+            dsd_strategy: retrono_core::DsdStrategy::DoP,
+            ..Default::default()
+        },
+        Box::new(RejectDopSink {
+            is_dop: false,
+            saw_pcm_after_reject: saw_pcm.clone(),
+            pcm_frames: pcm_frames.clone(),
+        }),
+        1.0,
+        false,
+        0.0,
+        0.0,
+        false,
+        DspHandle::default(),
+        Arc::new(move |st| {
+            if !st.playing && st.current_track.is_some() {
+                d2.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }),
+    );
+    while !done2.load(std::sync::atomic::Ordering::Acquire) {
+        std::thread::yield_now();
+    }
+    p2.stop();
+    let _ = fs::remove_file(&path);
+    assert!(saw_pcm.load(std::sync::atomic::Ordering::Acquire));
+    assert!(pcm_frames.load(std::sync::atomic::Ordering::Relaxed) > 0);
+}
+
+#[test]
+fn drain_ring_survives_pause_and_slow_backend_backpressure() {
+    use std::sync::Mutex;
+
+    struct SlowThenAcceptSink {
+        captured: Arc<Mutex<Vec<i32>>>,
+        started: Option<std::time::Instant>,
+    }
+    impl retrono_core::OutputBackend for SlowThenAcceptSink {
+        fn name(&self) -> &'static str { "SlowThenAccept" }
+        fn list_devices(&self) -> retrono_core::CoreResult<Vec<retrono_core::DeviceInfo>> { Ok(Vec::new()) }
+        fn open(
+            &mut self,
+            format: retrono_core::AudioFormat,
+            _config: &OutputConfig,
+        ) -> retrono_core::CoreResult<retrono_core::SignalStage> {
+            self.started = Some(std::time::Instant::now());
+            Ok(retrono_core::SignalStage {
+                name: "SlowThenAccept".into(),
+                detail: format.display_badge(),
+                quality: SignalQuality::Lossless,
+            })
+        }
+        fn write_i32(&mut self, samples: &[i32], channels: usize) -> retrono_core::CoreResult<usize> {
+            // Stall >160 ms (would have tripped the old 100 ms drain cap).
+            if self.started.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(160)) {
+                return Ok(0);
+            }
+            self.captured.lock().unwrap().extend_from_slice(samples);
+            Ok(samples.len() / channels.max(1))
+        }
+        fn drain(&mut self) {}
+        fn close(&mut self) {}
+    }
+
+    struct FatalWriteSink;
+    impl retrono_core::OutputBackend for FatalWriteSink {
+        fn name(&self) -> &'static str { "FatalWrite" }
+        fn list_devices(&self) -> retrono_core::CoreResult<Vec<retrono_core::DeviceInfo>> { Ok(Vec::new()) }
+        fn open(
+            &mut self,
+            format: retrono_core::AudioFormat,
+            _config: &OutputConfig,
+        ) -> retrono_core::CoreResult<retrono_core::SignalStage> {
+            Ok(retrono_core::SignalStage {
+                name: "FatalWrite".into(),
+                detail: format.display_badge(),
+                quality: SignalQuality::Lossless,
+            })
+        }
+        fn write_i32(&mut self, _samples: &[i32], _channels: usize) -> retrono_core::CoreResult<usize> {
+            Err(retrono_core::CoreError::Backend("device invalidated".into()))
+        }
+        fn drain(&mut self) {}
+        fn close(&mut self) {}
+    }
+
+    let expected: Vec<i32> = (0..1024).map(|i| (i * 123_456) & !0xFFFF).collect();
+    let path = temp_path("slow_drain.wav");
+    write_wav_pcm(&path, 48_000, 2, 16, &expected);
+
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let d = done.clone();
+    let p = ActivePipeline::spawn(
+        path.clone(),
+        VecDeque::new(),
+        OutputConfig::default(),
+        Box::new(SlowThenAcceptSink {
+            captured: captured.clone(),
+            started: None,
+        }),
+        1.0,
+        false,
+        0.0,
+        0.0,
+        false,
+        DspHandle::default(),
+        Arc::new(move |st| {
+            if !st.playing && st.current_track.is_some() {
+                d.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }),
+    );
+    while !done.load(std::sync::atomic::Ordering::Acquire) {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    p.stop();
+    let got = captured.lock().unwrap().clone();
+    assert_eq!(got.len(), expected.len());
+    assert_eq!(sha256_i32(&got), sha256_i32(&expected));
+
+    // Fatal write error must terminate cleanly without hanging.
+    let done_err = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let de = done_err.clone();
+    let p_err = ActivePipeline::spawn(
+        path.clone(),
+        VecDeque::new(),
+        OutputConfig::default(),
+        Box::new(FatalWriteSink),
+        1.0,
+        false,
+        0.0,
+        0.0,
+        false,
+        DspHandle::default(),
+        Arc::new(move |st| {
+            if !st.playing && st.current_track.is_some() {
+                de.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }),
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !done_err.load(std::sync::atomic::Ordering::Acquire) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(done_err.load(std::sync::atomic::Ordering::Acquire), "pipeline hung on fatal write error");
+    p_err.stop();
+    let _ = fs::remove_file(&path);
+}

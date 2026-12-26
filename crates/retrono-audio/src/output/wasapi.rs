@@ -2,6 +2,7 @@ use retrono_core::{
     AudioFormat, CoreError, CoreResult, DeviceInfo, OutputBackend, OutputConfig, OutputMode,
     SampleEncoding, SignalQuality, SignalStage,
 };
+use std::time::{Duration, Instant};
 use wasapi::{
     BufferFlags, Device, DeviceCollection, DeviceEnumerator, Direction, Handle, SampleType,
     ShareMode, StreamMode, WaveFormat, calculate_period_100ns, initialize_mta,
@@ -23,6 +24,9 @@ pub struct WasapiBackend {
     sample_rate: u32,
     valid_bits: u16,
     channels: usize,
+    pending_frames: usize,
+    is_dop: bool,
+    dop_pad_toggle: bool,
     staging: Vec<u8>,
 }
 
@@ -48,6 +52,9 @@ impl WasapiBackend {
             sample_rate: 48_000,
             valid_bits: 24,
             channels: 2,
+            pending_frames: 0,
+            is_dop: false,
+            dop_pad_toggle: false,
             staging: Vec::new(),
         }
     }
@@ -207,10 +214,61 @@ impl WasapiBackend {
         let mix = fallback_client
             .get_mixformat()
             .map_err(|e| CoreError::Backend(format!("get_mixformat: {e}")))?;
-        fallback_client
+
+        // Retry with the OS mix bit depth/subformat/channel count but still requesting the track's sample rate.
+        let mix_sub = mix.get_subformat().unwrap_or(SampleType::Float);
+        let desired_mix_rate = WaveFormat::new(
+            mix.get_bitspersample() as usize,
+            mix.get_validbitspersample() as usize,
+            mix_sub,
+            format.sample_rate as usize,
+            mix.get_nchannels() as usize,
+            None,
+        );
+        if fallback_client
+            .initialize_client(&desired_mix_rate, Direction::Render, shared_mode, None)
+            .is_ok()
+        {
+            return Ok((fallback_client, desired_mix_rate));
+        }
+
+        if mix.get_samplespersec() != format.sample_rate {
+            return Err(CoreError::Backend(format!(
+                "WASAPI Shared mix rate {} Hz mismatches track {} Hz",
+                mix.get_samplespersec(),
+                format.sample_rate
+            )));
+        }
+
+        let mut last_client = device
+            .get_iaudioclient()
+            .map_err(|e| CoreError::Backend(format!("shared mix client: {e}")))?;
+        last_client
             .initialize_client(&mix, Direction::Render, shared_mode, None)
             .map_err(|e| CoreError::Backend(format!("shared init failed: {e}")))?;
-        Ok((fallback_client, mix))
+        Ok((last_client, mix))
+    }
+
+    fn pack_dop_silence_frame(&mut self, dst_frame: usize) {
+        let marker: u32 = if self.dop_pad_toggle { 0xFA } else { 0x05 };
+        self.dop_pad_toggle = !self.dop_pad_toggle;
+        let word = (((marker << 16) | 0x6969) << 8) as i32;
+        for c in 0..self.channels {
+            let offset = (dst_frame * self.channels + c) * self.bytes_per_sample;
+            self.pack_sample_into(word, offset);
+        }
+    }
+
+    fn fill_period_tail_silence(&mut self, from_frame: usize, total_frames: usize) {
+        if self.is_dop {
+            for f in from_frame..total_frames {
+                self.pack_dop_silence_frame(f);
+            }
+        } else {
+            let start = from_frame * self.channels * self.bytes_per_sample;
+            let end = total_frames * self.channels * self.bytes_per_sample;
+            self.staging[start..end].fill(0);
+        }
     }
 
     fn pack_sample_into(&mut self, sample: i32, out_offset: usize) {
@@ -275,12 +333,27 @@ impl retrono_core::OutputBackend for WasapiBackend {
         Ok(out)
     }
 
+    fn set_dop_mode(&mut self, is_dop: bool) {
+        self.is_dop = is_dop;
+        self.dop_pad_toggle = false;
+    }
+
     fn open(&mut self, format: AudioFormat, config: &OutputConfig) -> CoreResult<SignalStage> {
         self.close();
         Self::ensure_com()?;
+        self.pending_frames = 0;
+        self.dop_pad_toggle = false;
         let (device, dev_name) = Self::find_device(config.device_id.as_deref())?;
 
-        let (client, active_fmt, mode) = if config.mode == OutputMode::Exclusive {
+        let (client, active_fmt, mode) = if self.is_dop {
+            if config.mode != OutputMode::Exclusive {
+                return Err(CoreError::Backend(
+                    "WASAPI Exclusive mode required for DoP playback".into(),
+                ));
+            }
+            let (c, f) = Self::try_open_exclusive(&device, format)?;
+            (c, f, ShareMode::Exclusive)
+        } else if config.mode == OutputMode::Exclusive {
             match Self::try_open_exclusive(&device, format) {
                 Ok((c, f)) => (c, f, ShareMode::Exclusive),
                 Err(_) => {
@@ -334,6 +407,9 @@ impl retrono_core::OutputBackend for WasapiBackend {
         self.render = Some(render);
         self.event = Some(event);
 
+        let is_lossless = is_excl
+            && self.sample_rate == format.sample_rate
+            && self.valid_bits >= format.bit_depth as u16;
         Ok(SignalStage {
             name: if is_excl {
                 "WASAPI Exclusive".into()
@@ -341,7 +417,7 @@ impl retrono_core::OutputBackend for WasapiBackend {
                 "WASAPI Shared".into()
             },
             detail: format!("{dev_name} · {}-bit/{} Hz", self.valid_bits, self.sample_rate),
-            quality: if is_excl {
+            quality: if is_lossless {
                 SignalQuality::Lossless
             } else {
                 SignalQuality::HighQuality
@@ -350,12 +426,9 @@ impl retrono_core::OutputBackend for WasapiBackend {
     }
 
     fn write_i32(&mut self, samples: &[i32], channels: usize) -> CoreResult<usize> {
-        let Some(client) = self.client.as_ref() else {
+        if self.client.is_none() || self.event.is_none() {
             return Ok(0);
-        };
-        let Some(event) = self.event.as_ref() else {
-            return Ok(0);
-        };
+        }
         let in_ch = channels.max(1);
         let in_frames = samples.len() / in_ch;
         if in_frames == 0 || self.buf_frames == 0 {
@@ -363,41 +436,67 @@ impl retrono_core::OutputBackend for WasapiBackend {
         }
 
         if self.is_exclusive {
-            // In EventsExclusive mode, `get_available_space_in_frames()` always returns the full buffer size.
-            // Wait for the hardware clock event first, then submit one exact period buffer.
-            if event.wait_for_event(200).is_err() {
-                return Ok(0);
-            }
-            let copy_frames = in_frames.min(self.buf_frames);
             let byte_len = self.buf_frames * self.channels * self.bytes_per_sample;
             if byte_len > self.staging.len() {
                 return Ok(0);
             }
-            for f in 0..copy_frames {
+            // If a full period is already staged from a previous event timeout, flush it first.
+            if self.pending_frames == self.buf_frames {
+                let waited = self
+                    .event
+                    .as_ref()
+                    .is_some_and(|e| e.wait_for_event(200).is_ok());
+                if !waited {
+                    return Ok(0);
+                }
+                if let Some(render) = self.render.as_ref() {
+                    render
+                        .write_to_device(&self.staging[..byte_len], None)
+                        .map_err(|e| CoreError::Backend(format!("write_to_device: {e}")))?;
+                }
+                self.pending_frames = 0;
+            }
+            let take = in_frames.min(self.buf_frames - self.pending_frames);
+            let base_frame = self.pending_frames;
+            for f in 0..take {
                 for c in 0..self.channels {
                     let s = samples[f * in_ch + c.min(in_ch - 1)];
-                    let offset = (f * self.channels + c) * self.bytes_per_sample;
+                    let offset = ((base_frame + f) * self.channels + c) * self.bytes_per_sample;
                     self.pack_sample_into(s, offset);
                 }
             }
-            if copy_frames < self.buf_frames {
-                let start = copy_frames * self.channels * self.bytes_per_sample;
-                self.staging[start..byte_len].fill(0);
+            self.pending_frames += take;
+            if self.pending_frames == self.buf_frames {
+                let waited = self
+                    .event
+                    .as_ref()
+                    .is_some_and(|e| e.wait_for_event(200).is_ok());
+                if waited {
+                    if let Some(render) = self.render.as_ref() {
+                        render
+                            .write_to_device(&self.staging[..byte_len], None)
+                            .map_err(|e| CoreError::Backend(format!("write_to_device: {e}")))?;
+                    }
+                    self.pending_frames = 0;
+                }
             }
-            if let Some(render) = self.render.as_ref() {
-                render
-                    .write_to_device(&self.staging[..byte_len], None)
-                    .map_err(|e| CoreError::Backend(format!("write_to_device: {e}")))?;
-            }
-            return Ok(copy_frames);
+            return Ok(take);
         }
 
-        let mut avail = client
+        let mut avail = self
+            .client
+            .as_ref()
+            .unwrap()
             .get_available_space_in_frames()
             .map_err(|e| CoreError::Backend(format!("avail frames: {e}")))? as usize;
         if avail == 0 {
-            let _ = event.wait_for_event(200);
-            avail = client
+            if let Some(event) = self.event.as_ref() {
+                let _ = event.wait_for_event(200);
+            }
+            avail = self
+                .client
+                .as_ref()
+                .unwrap()
                 .get_available_space_in_frames()
                 .map_err(|e| CoreError::Backend(format!("avail frames: {e}")))? as usize;
             if avail == 0 {
@@ -438,9 +537,36 @@ impl retrono_core::OutputBackend for WasapiBackend {
     }
 
     fn drain(&mut self) {
-        let wait_ms = (self.buf_frames as u64 * 1000 / self.sample_rate.max(1) as u64).min(200);
-        if wait_ms > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+        if self.is_exclusive {
+            let byte_len = self.buf_frames * self.channels * self.bytes_per_sample;
+            if self.buf_frames > 0 && byte_len <= self.staging.len() {
+                if self.pending_frames > 0 {
+                    self.fill_period_tail_silence(self.pending_frames, self.buf_frames);
+                    if let (Some(event), Some(render)) = (self.event.as_ref(), self.render.as_ref()) {
+                        if event.wait_for_event(200).is_ok() {
+                            let _ = render.write_to_device(&self.staging[..byte_len], None);
+                        }
+                    }
+                    self.pending_frames = 0;
+                }
+                // Flush double-buffered exclusive DMA with two silent periods so the final audio period plays out.
+                for _ in 0..2 {
+                    self.fill_period_tail_silence(0, self.buf_frames);
+                    if let (Some(event), Some(render)) = (self.event.as_ref(), self.render.as_ref()) {
+                        if event.wait_for_event(200).is_ok() {
+                            let _ = render.write_to_device(&self.staging[..byte_len], None);
+                        }
+                    }
+                }
+            }
+        } else if let Some(client) = self.client.as_ref() {
+            let max_wait = Duration::from_millis(
+                ((self.buf_frames as u64 * 2000) / self.sample_rate.max(1) as u64).max(200) + 200,
+            );
+            let deadline = Instant::now() + max_wait;
+            while client.get_current_padding().unwrap_or(0) > 0 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
         if let Some(client) = self.client.as_ref() {
             let _ = client.stop_stream();
@@ -454,11 +580,59 @@ impl retrono_core::OutputBackend for WasapiBackend {
         }
         self.render = None;
         self.event = None;
+        self.pending_frames = 0;
     }
 }
 
 impl Drop for WasapiBackend {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exclusive_accumulator_and_dop_tail_padding_preserve_markers() {
+        let mut backend = WasapiBackend::new();
+        backend.is_exclusive = true;
+        backend.is_dop = true;
+        backend.channels = 2;
+        backend.bytes_per_sample = 4;
+        backend.valid_bits = 24;
+        backend.buf_frames = 4;
+        backend.staging = vec![0u8; 4 * 2 * 4];
+
+        // Stage 2 frames, then pad remaining 2 frames with DoP silence (0x056969 / 0xFA6969).
+        let s0 = ((0x051122u32) << 8) as i32;
+        let s1 = ((0xFA3344u32) << 8) as i32;
+        backend.pack_sample_into(s0, 0);
+        backend.pack_sample_into(s0, 4);
+        backend.pack_sample_into(s1, 8);
+        backend.pack_sample_into(s1, 12);
+        backend.fill_period_tail_silence(2, 4);
+
+        let f2 = i32::from_le_bytes(backend.staging[16..20].try_into().unwrap()) as u32;
+        let f3 = i32::from_le_bytes(backend.staging[24..28].try_into().unwrap()) as u32;
+        assert_eq!(f2, 0x0569_6900);
+        assert_eq!(f3, 0xFA69_6900);
+    }
+
+    #[test]
+    fn exclusive_pcm_tail_padding_zeroes_only_remaining_frames() {
+        let mut backend = WasapiBackend::new();
+        backend.is_exclusive = true;
+        backend.is_dop = false;
+        backend.channels = 2;
+        backend.bytes_per_sample = 4;
+        backend.valid_bits = 32;
+        backend.buf_frames = 4;
+        backend.staging = vec![0xAAu8; 4 * 2 * 4];
+
+        backend.fill_period_tail_silence(2, 4);
+        assert!(backend.staging[..16].iter().all(|&b| b == 0xAA));
+        assert!(backend.staging[16..32].iter().all(|&b| b == 0));
     }
 }

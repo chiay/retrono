@@ -15,9 +15,19 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-const RING_CAPACITY_SAMPLES: usize = 131_072;
+const RING_CAPACITY_SAMPLES: usize = 524_288;
+const DSD_RING_CAPACITY_BYTES: usize = 524_288;
 const CONSUME_BUF_SAMPLES: usize = 32_768;
+const CONSUME_DSD_BUF_BYTES: usize = 32_768;
 const FLUSH_MIN_FRAMES: usize = 2048;
+const DRAIN_MAX_STALL_ITERS: u32 = 2500; // ~5 s of zero progress while unpaused
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FlushResult {
+    Wrote(usize),
+    WouldBlock,
+    Fatal,
+}
 
 #[derive(Debug)]
 pub enum EngineCtrl {
@@ -41,15 +51,7 @@ enum OutCtrl {
         config: OutputConfig,
         is_dop: bool,
         resync_delay_ms: u32,
-        ack: flume::Sender<Option<(SignalStage, bool)>>,
-    },
-    SetDop {
-        is_dop: bool,
-        ack: flume::Sender<()>,
-    },
-    WriteDsd {
-        bytes: Vec<u8>,
-        channels: usize,
+        ack: flume::Sender<Option<(SignalStage, bool, bool)>>,
     },
     ClearRing(flume::Sender<()>),
     Pause,
@@ -243,16 +245,37 @@ fn title_from_path(path: &PathBuf) -> String {
         .to_string()
 }
 
-fn stream_format_for_output(source: AudioFormat, dsd_strategy: DsdStrategy) -> AudioFormat {
+fn stream_format_for_output(
+    source: AudioFormat,
+    dsd_strategy: DsdStrategy,
+    dsp_active: bool,
+) -> AudioFormat {
     if matches!(source.encoding, SampleEncoding::Dsd { .. }) {
+        if !dsp_active && dsd_strategy == DsdStrategy::Native {
+            return source;
+        }
         AudioFormat {
             encoding: SampleEncoding::PcmInt,
             sample_rate: (source.sample_rate / 16).max(44_100),
-            bit_depth: if dsd_strategy == DsdStrategy::DoP { 24 } else { 32 },
+            bit_depth: if !dsp_active && dsd_strategy == DsdStrategy::DoP {
+                24
+            } else {
+                32
+            },
             ..source
         }
     } else {
         source
+    }
+}
+
+fn effective_dsd_strategy(native_dsd: bool, is_dop: bool) -> DsdStrategy {
+    if native_dsd {
+        DsdStrategy::Native
+    } else if is_dop {
+        DsdStrategy::DoP
+    } else {
+        DsdStrategy::ConvertToPcm
     }
 }
 
@@ -269,6 +292,7 @@ fn leveling_opt(bits: &AtomicU32) -> Option<f32> {
 fn run_output_consumer(
     mut backend: Box<dyn OutputBackend>,
     mut cons: Consumer<i32>,
+    mut dsd_cons: Consumer<u8>,
     out_rx: flume::Receiver<OutCtrl>,
     paused: Arc<AtomicBool>,
     stopped: Arc<AtomicBool>,
@@ -277,8 +301,10 @@ fn run_output_consumer(
     muted: Arc<AtomicBool>,
 ) {
     let mut consume_buf = vec![0i32; CONSUME_BUF_SAMPLES];
+    let mut consume_dsd_buf = vec![0u8; CONSUME_DSD_BUF_BYTES];
     let mut channels = 2usize;
     let mut is_dop = false;
+    let mut is_native_dsd = false;
     let mut opened = false;
     let mut dop_mute_toggle = false;
 
@@ -295,42 +321,16 @@ fn run_output_consumer(
                 OutCtrl::Resume => {
                     backend.resume();
                 }
-                OutCtrl::SetDop {
-                    is_dop: dop,
-                    ack,
-                } => {
-                    is_dop = dop;
-                    let _ = ack.send(());
-                }
-                OutCtrl::WriteDsd { bytes, channels: ch } => {
-                    let mut pos = 0usize;
-                    let mut stalls = 0u32;
-                    while pos < bytes.len() && !stopped.load(Ordering::Acquire) {
-                        if paused.load(Ordering::Relaxed) {
-                            std::thread::sleep(Duration::from_millis(5));
-                            continue;
-                        }
-                        match backend.write_dsd_bytes(&bytes[pos..], ch) {
-                            Ok(n) if n > 0 => {
-                                pos += n;
-                                played_frames.fetch_add((n / (ch.max(1) * 2)) as u64, Ordering::Relaxed);
-                                stalls = 0;
-                            }
-                            Ok(_) => {
-                                stalls += 1;
-                                if stalls > 100 {
-                                    break;
-                                }
-                                std::thread::sleep(Duration::from_millis(2));
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                }
                 OutCtrl::ClearRing(ack) => {
                     let avail = cons.slots();
                     if avail > 0 {
                         if let Ok(chunk) = cons.read_chunk(avail) {
+                            chunk.commit_all();
+                        }
+                    }
+                    let dsd_avail = dsd_cons.slots();
+                    if dsd_avail > 0 {
+                        if let Ok(chunk) = dsd_cons.read_chunk(dsd_avail) {
                             chunk.commit_all();
                         }
                     }
@@ -344,18 +344,25 @@ fn run_output_consumer(
                     ack,
                 } => {
                     if opened {
-                        drain_ring(
+                        let ok = drain_ring(
                             &mut cons,
+                            &mut dsd_cons,
                             &mut *backend,
                             channels,
                             &mut consume_buf,
+                            &mut consume_dsd_buf,
                             &played_frames,
                             &volume_bits,
                             &muted,
                             is_dop,
+                            is_native_dsd,
                             &mut dop_mute_toggle,
+                            &paused,
                             &stopped,
                         );
+                        if ok {
+                            backend.drain();
+                        }
                         if resync_delay_ms > 0 && !stopped.load(Ordering::Acquire) {
                             std::thread::sleep(Duration::from_millis(resync_delay_ms as u64));
                         }
@@ -366,12 +373,61 @@ fn run_output_consumer(
                         return;
                     }
                     channels = out_fmt.channels.max(1) as usize;
-                    is_dop = dop;
-                    match backend.open(out_fmt, &config) {
-                        Ok(stage) => {
+                    let want_native = matches!(out_fmt.encoding, SampleEncoding::Dsd { .. });
+
+                    let open_res = if want_native {
+                        backend.set_dop_mode(false);
+                        match backend.open(out_fmt, &config) {
+                            Ok(stage) if backend.supports_native_dsd() => {
+                                Ok((stage, true, false))
+                            }
+                            _ => {
+                                // Native DSD unsupported or rejected: fall back to DoP, then safe PCM.
+                                let dop_fmt = AudioFormat {
+                                    encoding: SampleEncoding::PcmInt,
+                                    sample_rate: (out_fmt.sample_rate / 16).max(44_100),
+                                    bit_depth: 24,
+                                    ..out_fmt
+                                };
+                                backend.set_dop_mode(true);
+                                match backend.open(dop_fmt, &config) {
+                                    Ok(stage) => Ok((stage, false, true)),
+                                    Err(_) => {
+                                        let pcm_fmt = AudioFormat {
+                                            bit_depth: 32,
+                                            ..dop_fmt
+                                        };
+                                        backend.set_dop_mode(false);
+                                        backend.open(pcm_fmt, &config).map(|s| (s, false, false))
+                                    }
+                                }
+                            }
+                        }
+                    } else if dop {
+                        backend.set_dop_mode(true);
+                        match backend.open(out_fmt, &config) {
+                            Ok(stage) => Ok((stage, false, true)),
+                            Err(_) => {
+                                // Never fall back to Shared float for DoP; switch safely to DSD-to-PCM.
+                                let pcm_fmt = AudioFormat {
+                                    bit_depth: 32,
+                                    ..out_fmt
+                                };
+                                backend.set_dop_mode(false);
+                                backend.open(pcm_fmt, &config).map(|s| (s, false, false))
+                            }
+                        }
+                    } else {
+                        backend.set_dop_mode(false);
+                        backend.open(out_fmt, &config).map(|s| (s, false, false))
+                    };
+
+                    match open_res {
+                        Ok((stage, native_dsd, active_dop)) => {
                             opened = true;
-                            let native_dsd = backend.supports_native_dsd();
-                            let _ = ack.send(Some((stage, native_dsd)));
+                            is_native_dsd = native_dsd;
+                            is_dop = active_dop;
+                            let _ = ack.send(Some((stage, native_dsd, active_dop)));
                         }
                         Err(_) => {
                             let _ = ack.send(None);
@@ -382,19 +438,25 @@ fn run_output_consumer(
                 }
                 OutCtrl::DrainAndStop(ack) => {
                     if opened && !stopped.load(Ordering::Acquire) {
-                        drain_ring(
+                        let ok = drain_ring(
                             &mut cons,
+                            &mut dsd_cons,
                             &mut *backend,
                             channels,
                             &mut consume_buf,
+                            &mut consume_dsd_buf,
                             &played_frames,
                             &volume_bits,
                             &muted,
                             is_dop,
+                            is_native_dsd,
                             &mut dop_mute_toggle,
+                            &paused,
                             &stopped,
                         );
-                        backend.drain();
+                        if ok {
+                            backend.drain();
+                        }
                     }
                     backend.close();
                     let _ = ack.send(());
@@ -412,9 +474,38 @@ fn run_output_consumer(
             continue;
         }
 
+        if is_native_dsd {
+            let pair_stride = channels * 2;
+            let avail = dsd_cons.slots();
+            if avail >= pair_stride {
+                match flush_some_dsd(
+                    &mut dsd_cons,
+                    &mut *backend,
+                    channels,
+                    &mut consume_dsd_buf,
+                    &played_frames,
+                ) {
+                    FlushResult::Wrote(_) => {}
+                    FlushResult::WouldBlock => {
+                        if !stopped.load(Ordering::Acquire) {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                    }
+                    FlushResult::Fatal => {
+                        stopped.store(true, Ordering::Release);
+                        backend.close();
+                        return;
+                    }
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            continue;
+        }
+
         let avail = cons.slots();
-        if avail >= channels * FLUSH_MIN_FRAMES || (avail >= channels && out_rx.is_empty()) {
-            let written = flush_some(
+        if avail >= channels * FLUSH_MIN_FRAMES {
+            match flush_some(
                 &mut cons,
                 &mut *backend,
                 channels,
@@ -424,9 +515,18 @@ fn run_output_consumer(
                 &muted,
                 is_dop,
                 &mut dop_mute_toggle,
-            );
-            if written == 0 && !stopped.load(Ordering::Acquire) {
-                std::thread::sleep(Duration::from_millis(2));
+            ) {
+                FlushResult::Wrote(_) => {}
+                FlushResult::WouldBlock => {
+                    if !stopped.load(Ordering::Acquire) {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                }
+                FlushResult::Fatal => {
+                    stopped.store(true, Ordering::Release);
+                    backend.close();
+                    return;
+                }
             }
         } else {
             std::thread::sleep(Duration::from_millis(1));
@@ -457,6 +557,8 @@ fn run_pipeline(
 ) {
     let backend_name = backend.name();
     let (mut prod, cons): (Producer<i32>, Consumer<i32>) = RingBuffer::new(RING_CAPACITY_SAMPLES);
+    let (mut dsd_prod, dsd_cons): (Producer<u8>, Consumer<u8>) =
+        RingBuffer::new(DSD_RING_CAPACITY_BYTES);
     let (out_tx, out_rx) = flume::unbounded::<OutCtrl>();
 
     let out_paused = paused.clone();
@@ -470,6 +572,7 @@ fn run_pipeline(
             run_output_consumer(
                 backend,
                 cons,
+                dsd_cons,
                 out_rx,
                 out_paused,
                 out_stopped,
@@ -484,8 +587,11 @@ fn run_pipeline(
     let mut preopened: Option<(PathBuf, Box<dyn AudioDecoder>, Vec<i32>)> = None;
     let mut active_out_fmt: Option<AudioFormat> = None;
     let mut active_native_dsd = false;
+    let mut active_is_dop = false;
     let mut scratch_pcm = Vec::with_capacity(8192);
     let mut f64_buf = Vec::with_capacity(8192);
+    let mut dsd_leftover: Vec<u8> = Vec::new();
+    let mut dsd_combined: Vec<u8> = Vec::new();
     let mut dsp_proc = DspProcessor::new(dsp_handle.clone());
     let mut dsd_dec = DsdToPcmDecimator::new();
     let mut dop_toggle = false;
@@ -514,11 +620,16 @@ fn run_pipeline(
         let is_dsd = matches!(src_fmt.encoding, SampleEncoding::Dsd { .. });
         let dsp_active_init = dsp_cfg_init.is_effectively_active()
             || leveling_opt(&leveling_bits).is_some();
-        let base_fmt = stream_format_for_output(src_fmt, config.dsd_strategy);
-        let target_sr = if dsp_cfg_init.enabled && dsp_cfg_init.src.enabled && (!is_dsd || dsp_active_init) {
-            dsp_cfg_init.target_sample_rate(base_fmt.sample_rate, 384_000)
+        let base_fmt = stream_format_for_output(src_fmt, config.dsd_strategy, dsp_active_init);
+        let pcm_equiv_rate = if is_dsd {
+            (src_fmt.sample_rate / 16).max(44_100)
         } else {
             base_fmt.sample_rate
+        };
+        let target_sr = if dsp_cfg_init.enabled && dsp_cfg_init.src.enabled && (!is_dsd || dsp_active_init) {
+            dsp_cfg_init.target_sample_rate(pcm_equiv_rate, 384_000)
+        } else {
+            pcm_equiv_rate
         };
         let out_fmt = if is_dsd && dsp_active_init {
             AudioFormat {
@@ -535,12 +646,13 @@ fn run_pipeline(
         } else {
             base_fmt
         };
-        active_out_rate.store(out_fmt.sample_rate, Ordering::Relaxed);
+        active_out_rate.store(target_sr, Ordering::Relaxed);
         let duration_secs = decoder.duration_secs();
-        let total_est_frames = (duration_secs * out_fmt.sample_rate as f64) as u64;
-        let is_dop = is_dsd
+        let total_est_frames = (duration_secs * target_sr as f64) as u64;
+        let want_dop = is_dsd
             && !dsp_active_init
             && matches!(config.dsd_strategy, DsdStrategy::DoP | DsdStrategy::Native);
+        dsd_leftover.clear();
 
         // Drain and reopen hardware only when output format changes (same-format tracks splice gaplessly).
         if active_out_fmt != Some(out_fmt) {
@@ -554,7 +666,7 @@ fn run_pipeline(
                 .send(OutCtrl::DrainAndOpen {
                     out_fmt,
                     config: config.clone(),
-                    is_dop,
+                    is_dop: want_dop,
                     resync_delay_ms: resync,
                     ack: ack_tx,
                 })
@@ -562,14 +674,16 @@ fn run_pipeline(
             {
                 break;
             }
-            let Some((out_stage, native_dsd)) = ack_rx.recv().ok().flatten() else {
+            let Some((out_stage, native_dsd, actual_dop)) = ack_rx.recv().ok().flatten() else {
                 break;
             };
             active_native_dsd = native_dsd;
+            active_is_dop = actual_dop;
+            let eff_dsd = effective_dsd_strategy(active_native_dsd, active_is_dop);
             let dsp_names = dsp_cfg_init.active_stage_names();
             let path: SignalPath = build_signal_path_with_leveling(
                 src_fmt,
-                config.dsd_strategy,
+                eff_dsd,
                 &dsp_names,
                 leveling_opt(&leveling_bits),
                 out_stage.clone(),
@@ -582,11 +696,41 @@ fn run_pipeline(
                 s.signal_path = path;
             }
             active_out_fmt = Some(out_fmt);
-        } else {
+        } else if want_dop != (active_is_dop || active_native_dsd) {
+            // Mode flipped between DoP/Native and DSD-to-PCM on same nominal format: drain first!
             let (ack_tx, ack_rx) = flume::bounded(1);
-            let _ = out_tx.send(OutCtrl::SetDop { is_dop, ack: ack_tx });
-            let _ = ack_rx.recv();
-
+            if out_tx
+                .send(OutCtrl::DrainAndOpen {
+                    out_fmt,
+                    config: config.clone(),
+                    is_dop: want_dop,
+                    resync_delay_ms: config.resync_delay_ms,
+                    ack: ack_tx,
+                })
+                .is_err()
+            {
+                break;
+            }
+            let Some((out_stage, native_dsd, actual_dop)) = ack_rx.recv().ok().flatten() else {
+                break;
+            };
+            active_native_dsd = native_dsd;
+            active_is_dop = actual_dop;
+            let eff_dsd = effective_dsd_strategy(active_native_dsd, active_is_dop);
+            let dsp_names = dsp_cfg_init.active_stage_names();
+            let mut s = state.lock().unwrap();
+            s.active_device = Some(out_stage.name.clone());
+            s.signal_path = build_signal_path_with_leveling(
+                src_fmt,
+                eff_dsd,
+                &dsp_names,
+                leveling_opt(&leveling_bits),
+                out_stage,
+                dsp_handle.processing_speed(),
+                dsp_handle.clipping(),
+            );
+        } else {
+            let eff_dsd = effective_dsd_strategy(active_native_dsd, active_is_dop);
             let dsp_names = dsp_cfg_init.active_stage_names();
             let mut s = state.lock().unwrap();
             let out_stage = s
@@ -601,7 +745,7 @@ fn run_pipeline(
                 });
             s.signal_path = build_signal_path_with_leveling(
                 src_fmt,
-                config.dsd_strategy,
+                eff_dsd,
                 &dsp_names,
                 leveling_opt(&leveling_bits),
                 out_stage,
@@ -684,7 +828,8 @@ fn run_pipeline(
                             let (ack_tx, ack_rx) = flume::bounded(1);
                             let _ = out_tx.send(OutCtrl::ClearRing(ack_tx));
                             let _ = ack_rx.recv();
-                            let div = out_fmt.sample_rate as f64;
+                            dsd_leftover.clear();
+                            let div = target_sr as f64;
                             let target_frame = (pos.max(0.0) * div) as u64;
                             played_frames.store(target_frame, Ordering::Relaxed);
                             decoded_frames = target_frame;
@@ -735,13 +880,56 @@ fn run_pipeline(
                     }
                     EngineCtrl::SetLevelingGainDb(db) => {
                         leveling_bits.store(db.to_bits(), Ordering::Relaxed);
+                        let cfg_now = dsp_handle.load();
+                        let dsp_names = cfg_now.active_stage_names();
+                        let lvl_opt = leveling_opt(&leveling_bits);
+                        let effective_dsp = cfg_now.is_effectively_active() || lvl_opt.is_some();
+                        if is_dsd {
+                            let want_native = !effective_dsp && config.dsd_strategy == DsdStrategy::Native;
+                            let want_dop = !effective_dsp && matches!(config.dsd_strategy, DsdStrategy::DoP | DsdStrategy::Native);
+                            let mode_changed = (want_native != active_native_dsd)
+                                || (want_dop != (active_is_dop || active_native_dsd));
+                            if mode_changed {
+                                let new_out = stream_format_for_output(src_fmt, config.dsd_strategy, effective_dsp);
+                                let (ack_tx, ack_rx) = flume::bounded(1);
+                                if out_tx
+                                    .send(OutCtrl::DrainAndOpen {
+                                        out_fmt: new_out,
+                                        config: config.clone(),
+                                        is_dop: want_dop,
+                                        resync_delay_ms: 0,
+                                        ack: ack_tx,
+                                    })
+                                    .is_ok()
+                                {
+                                    if let Some((out_stage, native_dsd, actual_dop)) = ack_rx.recv().ok().flatten() {
+                                        active_native_dsd = native_dsd;
+                                        active_is_dop = actual_dop;
+                                        active_out_fmt = Some(new_out);
+                                        let mut s = state.lock().unwrap();
+                                        s.volume_leveling_db = lvl_opt;
+                                        s.active_device = Some(out_stage.name.clone());
+                                        s.signal_path = build_signal_path_with_leveling(
+                                            src_fmt,
+                                            effective_dsd_strategy(active_native_dsd, active_is_dop),
+                                            &dsp_names,
+                                            lvl_opt,
+                                            out_stage,
+                                            dsp_handle.processing_speed(),
+                                            dsp_handle.clipping(),
+                                        );
+                                        on_update(s.clone());
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
                         let mut s = state.lock().unwrap();
-                        s.volume_leveling_db = leveling_opt(&leveling_bits);
+                        s.volume_leveling_db = lvl_opt;
                         if let Some(out_stage) = s.signal_path.stages.last().cloned() {
-                            let dsp_names = dsp_handle.load().active_stage_names();
                             s.signal_path = build_signal_path_with_leveling(
                                 src_fmt,
-                                config.dsd_strategy,
+                                effective_dsd_strategy(active_native_dsd, active_is_dop),
                                 &dsp_names,
                                 s.volume_leveling_db,
                                 out_stage,
@@ -754,20 +942,53 @@ fn run_pipeline(
                     EngineCtrl::RefreshDsp => {
                         let cfg_now = dsp_handle.load();
                         let dsp_names = cfg_now.active_stage_names();
-                        let effective_dsp = cfg_now.is_effectively_active()
-                            || leveling_opt(&leveling_bits).is_some();
-                        let new_dop = is_dsd
-                            && !effective_dsp
-                            && matches!(config.dsd_strategy, DsdStrategy::DoP | DsdStrategy::Native);
-                        let (ack_tx, ack_rx) = flume::bounded(1);
-                        let _ = out_tx.send(OutCtrl::SetDop { is_dop: new_dop, ack: ack_tx });
-                        let _ = ack_rx.recv();
+                        let lvl_opt = leveling_opt(&leveling_bits);
+                        let effective_dsp = cfg_now.is_effectively_active() || lvl_opt.is_some();
+                        if is_dsd {
+                            let want_native = !effective_dsp && config.dsd_strategy == DsdStrategy::Native;
+                            let want_dop = !effective_dsp && matches!(config.dsd_strategy, DsdStrategy::DoP | DsdStrategy::Native);
+                            let mode_changed = (want_native != active_native_dsd)
+                                || (want_dop != (active_is_dop || active_native_dsd));
+                            if mode_changed {
+                                let new_out = stream_format_for_output(src_fmt, config.dsd_strategy, effective_dsp);
+                                let (ack_tx, ack_rx) = flume::bounded(1);
+                                if out_tx
+                                    .send(OutCtrl::DrainAndOpen {
+                                        out_fmt: new_out,
+                                        config: config.clone(),
+                                        is_dop: want_dop,
+                                        resync_delay_ms: 0,
+                                        ack: ack_tx,
+                                    })
+                                    .is_ok()
+                                {
+                                    if let Some((out_stage, native_dsd, actual_dop)) = ack_rx.recv().ok().flatten() {
+                                        active_native_dsd = native_dsd;
+                                        active_is_dop = actual_dop;
+                                        active_out_fmt = Some(new_out);
+                                        let mut s = state.lock().unwrap();
+                                        s.active_device = Some(out_stage.name.clone());
+                                        s.signal_path = build_signal_path_with_leveling(
+                                            src_fmt,
+                                            effective_dsd_strategy(active_native_dsd, active_is_dop),
+                                            &dsp_names,
+                                            s.volume_leveling_db,
+                                            out_stage,
+                                            dsp_handle.processing_speed(),
+                                            dsp_handle.clipping(),
+                                        );
+                                        on_update(s.clone());
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
 
                         let mut s = state.lock().unwrap();
                         if let Some(out_stage) = s.signal_path.stages.last().cloned() {
                             s.signal_path = build_signal_path_with_leveling(
                                 src_fmt,
-                                config.dsd_strategy,
+                                effective_dsd_strategy(active_native_dsd, active_is_dop),
                                 &dsp_names,
                                 s.volume_leveling_db,
                                 out_stage,
@@ -787,7 +1008,12 @@ fn run_pipeline(
                 continue;
             }
 
-            if prod.slots() >= channels * 512 {
+            let can_decode = if active_native_dsd {
+                dsd_prod.slots() >= channels * 512
+            } else {
+                prod.slots() >= channels * 512
+            };
+            if can_decode {
                 match decoder.next_chunk() {
                     Ok(Some(chunk)) => {
                         let dsp_cfg_now = dsp_handle.load();
@@ -802,24 +1028,31 @@ fn run_pipeline(
                                 &mut scratch_pcm
                             }
                             DecodedChunk::DsdBytes(dsd) => {
-                                if active_native_dsd
-                                    && config.dsd_strategy == DsdStrategy::Native
-                                    && !dsp_active
-                                    && !apply_lvl
-                                {
-                                    let _ = out_tx.send(OutCtrl::WriteDsd {
-                                        bytes: dsd,
-                                        channels,
-                                    });
+                                if active_native_dsd && !dsp_active && !apply_lvl {
+                                    decoded_frames += (dsd.len() / (channels * 2)) as u64;
+                                    push_all_bulk_u8(&mut dsd_prod, &dsd, &stopped);
                                     continue;
                                 }
-                                if dsp_active || apply_lvl || config.dsd_strategy == DsdStrategy::ConvertToPcm {
-                                    dsd_dec.decimate_to_f64(&dsd, channels, &mut f64_buf);
+                                // Carry any odd leftover DSD byte per channel across chunk boundaries.
+                                let pair_stride = channels * 2;
+                                dsd_combined.clear();
+                                dsd_combined.extend_from_slice(&dsd_leftover);
+                                dsd_combined.extend_from_slice(&dsd);
+                                let usable = (dsd_combined.len() / pair_stride) * pair_stride;
+                                dsd_leftover.clear();
+                                if usable < dsd_combined.len() {
+                                    dsd_leftover.extend_from_slice(&dsd_combined[usable..]);
+                                }
+                                if usable == 0 {
+                                    continue;
+                                }
+                                if !active_is_dop || dsp_active || apply_lvl {
+                                    dsd_dec.decimate_to_f64(&dsd_combined[..usable], channels, &mut f64_buf);
                                     if dsp_active {
                                         let (new_rate, _) = dsp_proc.process_block(
                                             &mut f64_buf,
                                             channels,
-                                            base_fmt.sample_rate,
+                                            pcm_equiv_rate,
                                             384_000,
                                         );
                                         active_out_rate.store(new_rate, Ordering::Relaxed);
@@ -841,7 +1074,7 @@ fn run_pipeline(
                                     push_all_bulk(&mut prod, &scratch_pcm, &stopped);
                                     continue;
                                 }
-                                pack_dop_v11(&dsd, channels, &mut dop_toggle, &mut scratch_pcm);
+                                pack_dop_v11(&dsd_combined[..usable], channels, &mut dop_toggle, &mut scratch_pcm);
                                 &mut scratch_pcm
                             }
                         };
@@ -865,6 +1098,7 @@ fn run_pipeline(
                                         let next_out = stream_format_for_output(
                                             next_dec.format(),
                                             config.dsd_strategy,
+                                            dsp_active,
                                         );
                                         if next_out == out_fmt {
                                             queue.pop_front();
@@ -889,7 +1123,7 @@ fn run_pipeline(
                         decoded_frames += chunk_frames;
 
                         // Leave integer samples untouched when DSP and volume leveling are bypassed or in DoP mode.
-                        let cur_is_dop = is_dsd && !dsp_active && !apply_lvl && config.dsd_strategy != DsdStrategy::ConvertToPcm;
+                        let cur_is_dop = is_dsd && active_is_dop && !dsp_active && !apply_lvl;
                         if !cur_is_dop && (dsp_active || apply_lvl) {
                             f64_buf.clear();
                             f64_buf.extend(samples.iter().map(|&s| s as f64 / i32::MAX as f64));
@@ -897,7 +1131,7 @@ fn run_pipeline(
                                 let (new_rate, _) = dsp_proc.process_block(
                                     &mut f64_buf,
                                     channels,
-                                    base_fmt.sample_rate,
+                                    pcm_equiv_rate,
                                     384_000,
                                 );
                                 active_out_rate.store(new_rate, Ordering::Relaxed);
@@ -920,6 +1154,28 @@ fn run_pipeline(
                         push_all_bulk(&mut prod, samples, &stopped);
                     }
                     Ok(None) | Err(_) => {
+                        // Flush any odd final DSD byte per channel padded with 0x69 silence so no note is lost.
+                        if is_dsd && !active_native_dsd && !dsd_leftover.is_empty() {
+                            let pair_stride = channels * 2;
+                            dsd_leftover.resize(pair_stride, 0x69);
+                            if active_is_dop {
+                                pack_dop_v11(&dsd_leftover, channels, &mut dop_toggle, &mut scratch_pcm);
+                            } else {
+                                dsd_dec.decimate_to_f64(&dsd_leftover, channels, &mut f64_buf);
+                                let dsp_cfg_now = dsp_handle.load();
+                                dsp_proc.quantize_to_i32(
+                                    &f64_buf,
+                                    channels,
+                                    out_fmt.bit_depth,
+                                    dsp_cfg_now.dither_enabled,
+                                    &mut scratch_pcm,
+                                );
+                            }
+                            if !scratch_pcm.is_empty() {
+                                push_all_bulk(&mut prod, &scratch_pcm, &stopped);
+                            }
+                            dsd_leftover.clear();
+                        }
                         if let Some(xf) = fade_ctx.take() {
                             let tail = if xf.pending_pos < xf.pending.len() {
                                 xf.pending[xf.pending_pos..].to_vec()
@@ -1037,6 +1293,72 @@ fn push_all_bulk(prod: &mut Producer<i32>, samples: &[i32], stopped: &AtomicBool
     }
 }
 
+fn push_all_bulk_u8(prod: &mut Producer<u8>, bytes: &[u8], stopped: &AtomicBool) {
+    let mut idx = 0;
+    while idx < bytes.len() && !stopped.load(Ordering::Acquire) {
+        let slots = prod.slots();
+        if slots == 0 {
+            std::thread::sleep(Duration::from_millis(1));
+            continue;
+        }
+        let take = slots.min(bytes.len() - idx);
+        if let Ok(mut chunk) = prod.write_chunk(take) {
+            let (first, second) = chunk.as_mut_slices();
+            let n1 = first.len();
+            first.copy_from_slice(&bytes[idx..idx + n1]);
+            if !second.is_empty() {
+                second.copy_from_slice(&bytes[idx + n1..idx + take]);
+            }
+            chunk.commit_all();
+            idx += take;
+        } else {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+fn flush_some_dsd(
+    cons: &mut Consumer<u8>,
+    backend: &mut dyn OutputBackend,
+    channels: usize,
+    consume_buf: &mut [u8],
+    played_frames: &AtomicU64,
+) -> FlushResult {
+    let ch = channels.max(1);
+    let pair_stride = ch * 2;
+    let available = cons.slots();
+    let max_bytes = (consume_buf.len() / pair_stride) * pair_stride;
+    let take = (available.min(max_bytes) / pair_stride) * pair_stride;
+    if take == 0 {
+        return FlushResult::WouldBlock;
+    }
+    let Ok(chunk) = cons.read_chunk(take) else {
+        return FlushResult::WouldBlock;
+    };
+    let (first, second) = chunk.as_slices();
+    let n1 = first.len();
+    consume_buf[..n1].copy_from_slice(first);
+    if !second.is_empty() {
+        consume_buf[n1..take].copy_from_slice(second);
+    }
+    match backend.write_dsd_bytes(&consume_buf[..take], ch) {
+        Ok(written_bytes) if written_bytes > 0 => {
+            let consumed = written_bytes.min(take);
+            chunk.commit(consumed);
+            played_frames.fetch_add((consumed / pair_stride) as u64, Ordering::Relaxed);
+            FlushResult::Wrote(consumed)
+        }
+        Ok(_) => {
+            chunk.commit(0);
+            FlushResult::WouldBlock
+        }
+        Err(_) => {
+            chunk.commit(0);
+            FlushResult::Fatal
+        }
+    }
+}
+
 /// Zero-allocation transfer from lock-free ring buffer to the output backend.
 /// Preserves DoP marker bytes untouched when volume != 1.0 and emits valid `0x69` silence on mute.
 #[allow(clippy::too_many_arguments)]
@@ -1050,16 +1372,16 @@ fn flush_some(
     muted: &AtomicBool,
     is_dop: bool,
     dop_mute_toggle: &mut bool,
-) -> usize {
+) -> FlushResult {
     let available = cons.slots();
     let max_samples = (consume_buf.len() / channels) * channels;
     let take = (available.min(max_samples) / channels) * channels;
     if take == 0 {
-        return 0;
+        return FlushResult::WouldBlock;
     }
 
     let Ok(chunk) = cons.read_chunk(take) else {
-        return 0;
+        return FlushResult::WouldBlock;
     };
     let (first, second) = chunk.as_slices();
 
@@ -1100,36 +1422,71 @@ fn flush_some(
     }
 
     match backend.write_i32(&consume_buf[..take], channels) {
-        Ok(written_frames) => {
+        Ok(written_frames) if written_frames > 0 => {
             let consumed = (written_frames * channels).min(take);
             chunk.commit(consumed);
             played_frames.fetch_add(written_frames as u64, Ordering::Relaxed);
-            written_frames
+            FlushResult::Wrote(written_frames)
+        }
+        Ok(_) => {
+            chunk.commit(0);
+            FlushResult::WouldBlock
         }
         Err(_) => {
             chunk.commit(0);
-            0
+            FlushResult::Fatal
         }
     }
 }
 
+/// Drains remaining ring buffer audio to the backend. Returns `true` if drained cleanly, `false` on fatal error or stop.
 #[allow(clippy::too_many_arguments)]
 fn drain_ring(
     cons: &mut Consumer<i32>,
+    dsd_cons: &mut Consumer<u8>,
     backend: &mut dyn OutputBackend,
     channels: usize,
     consume_buf: &mut [i32],
+    consume_dsd_buf: &mut [u8],
     played_frames: &AtomicU64,
     volume_bits: &AtomicU32,
     muted: &AtomicBool,
     is_dop: bool,
+    is_native_dsd: bool,
     dop_mute_toggle: &mut bool,
+    paused: &AtomicBool,
     stopped: &AtomicBool,
-) {
+) -> bool {
     let ch = channels.max(1);
+    let pair_stride = ch * 2;
     let mut stalled = 0u32;
+    if is_native_dsd {
+        while dsd_cons.slots() >= pair_stride && !stopped.load(Ordering::Acquire) {
+            if paused.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+            match flush_some_dsd(dsd_cons, backend, ch, consume_dsd_buf, played_frames) {
+                FlushResult::Wrote(_) => stalled = 0,
+                FlushResult::WouldBlock => {
+                    stalled += 1;
+                    if stalled > DRAIN_MAX_STALL_ITERS {
+                        return false;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                FlushResult::Fatal => return false,
+            }
+        }
+        return !stopped.load(Ordering::Acquire);
+    }
+
     while cons.slots() >= ch && !stopped.load(Ordering::Acquire) {
-        let written = flush_some(
+        if paused.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(10));
+            continue;
+        }
+        match flush_some(
             cons,
             backend,
             ch,
@@ -1139,15 +1496,17 @@ fn drain_ring(
             muted,
             is_dop,
             dop_mute_toggle,
-        );
-        if written == 0 {
-            stalled += 1;
-            if stalled > 50 {
-                break;
+        ) {
+            FlushResult::Wrote(_) => stalled = 0,
+            FlushResult::WouldBlock => {
+                stalled += 1;
+                if stalled > DRAIN_MAX_STALL_ITERS {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(2));
             }
-            std::thread::sleep(Duration::from_millis(2));
-        } else {
-            stalled = 0;
+            FlushResult::Fatal => return false,
         }
     }
+    !stopped.load(Ordering::Acquire)
 }

@@ -77,6 +77,10 @@ impl OutputBackend for WindowsMultiBackend {
         }
     }
 
+    fn set_dop_mode(&mut self, is_dop: bool) {
+        self.wasapi.set_dop_mode(is_dop);
+    }
+
     fn write_dsd_bytes(&mut self, bytes: &[u8], channels: usize) -> CoreResult<usize> {
         match self.active {
             ActiveWinBackend::Wasapi => Ok(0),

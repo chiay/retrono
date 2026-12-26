@@ -234,7 +234,7 @@ impl ActiveStream {
                         .push(i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
                 }
                 let f = (self.pcm_scratch.len() / ch) as u64;
-                if self.is_group_slave {
+                if self.is_group_slave && !pkt.is_dop() {
                     let drift_us = stats.last_drift_us.load(Ordering::Relaxed) as f64;
                     self.drift
                         .process_i32(&self.pcm_scratch, drift_us, &mut self.drift_scratch);

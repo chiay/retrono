@@ -367,6 +367,12 @@ async fn slimproto_bit_exact_pcm_and_dsd() {
     let header_end = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
     let body = &resp[header_end..];
     assert_eq!(sha256_bytes(body), expected_pcm_sha, "SlimProto 24-bit PCM mismatch");
+    let mut stmu = b"STMu".to_vec();
+    stmu.resize(53, 0);
+    client.write_all(b"STAT").await.unwrap();
+    client.write_all(&(stmu.len() as u32).to_be_bytes()).await.unwrap();
+    client.write_all(&stmu).await.unwrap();
+    client.flush().await.unwrap();
     writer.await.unwrap();
 
     // --- 2. Bit-exact Native DSD verification ---
@@ -414,6 +420,12 @@ async fn slimproto_bit_exact_pcm_and_dsd() {
     http_cli2.read_to_end(&mut resp2).await.unwrap();
     let h2 = resp2.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
     assert_eq!(sha256_bytes(&resp2[h2..]), expected_dsd_sha, "SlimProto native DSD mismatch");
+    let mut stmu2 = b"STMu".to_vec();
+    stmu2.resize(53, 0);
+    client.write_all(b"STAT").await.unwrap();
+    client.write_all(&(stmu2.len() as u32).to_be_bytes()).await.unwrap();
+    client.write_all(&stmu2).await.unwrap();
+    client.flush().await.unwrap();
     writer_dsd.await.unwrap();
 }
 

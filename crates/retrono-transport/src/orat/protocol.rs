@@ -8,6 +8,7 @@ pub const ORAT_MAX_PAYLOAD: usize = 1200;
 pub const FLAG_DSD: u8 = 0x01;
 pub const FLAG_PCM_I32: u8 = 0x02;
 pub const FLAG_RETX: u8 = 0x04;
+pub const FLAG_DOP: u8 = 0x08;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum OratControlMsg {
@@ -102,6 +103,10 @@ impl OratAudioPacket {
 
     pub fn is_pcm_i32(&self) -> bool {
         (self.flags & FLAG_PCM_I32) != 0
+    }
+
+    pub fn is_dop(&self) -> bool {
+        (self.flags & FLAG_DOP) != 0
     }
 
     pub fn encode_into(&self, out: &mut Vec<u8>) {
