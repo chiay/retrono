@@ -41,6 +41,7 @@ pub fn render_history(
             div()
                 .id(("hist-row", idx))
                 .flex()
+                .flex_shrink_0()
                 .items_center()
                 .w_full()
                 .min_w_0()

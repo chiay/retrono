@@ -154,19 +154,28 @@ pub fn render_dsp(
                         .child(
                             div()
                                 .id(("dsp-tog", idx))
-                                .size(px(10.0))
-                                .rounded_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(22.0))
+                                .rounded_sm()
                                 .flex_shrink_0()
                                 .cursor_pointer()
-                                .bg(if is_on {
-                                    palette.signal_color(retrono_core::SignalQuality::Enhanced)
-                                } else {
-                                    palette.border_subtle
-                                })
+                                .hover(|s| s.bg(palette.bg_sidebar))
                                 .on_click(move |_, w, cx| {
                                     cx.stop_propagation();
                                     tog_cb(tog_cfg.clone(), w, cx);
-                                }),
+                                })
+                                .child(
+                                    div()
+                                        .size(px(10.0))
+                                        .rounded_full()
+                                        .bg(if is_on {
+                                            palette.signal_color(retrono_core::SignalQuality::Enhanced)
+                                        } else {
+                                            palette.border_subtle
+                                        }),
+                                ),
                         )
                         .child(
                             div()
@@ -195,7 +204,10 @@ pub fn render_dsp(
                             el.child(
                                 div()
                                     .id(("dsp-up", idx))
-                                    .p_0p5()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(22.0))
                                     .rounded_sm()
                                     .cursor_pointer()
                                     .hover(|s| s.bg(palette.bg_sidebar))
@@ -210,7 +222,10 @@ pub fn render_dsp(
                             el.child(
                                 div()
                                     .id(("dsp-dn", idx))
-                                    .p_0p5()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(22.0))
                                     .rounded_sm()
                                     .cursor_pointer()
                                     .hover(|s| s.bg(palette.bg_sidebar))
@@ -410,6 +425,7 @@ fn render_headroom_panel(
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap_2()
                 .child(div().text_xs().text_color(palette.text_secondary).child("Attenuation"))
@@ -427,17 +443,19 @@ fn render_headroom_panel(
                     cb_up(up_cfg.clone(), w, cx);
                 })),
         )
-        .child(chip_btn(
-            "hr-clip".into(),
-            if config.headroom.clipping_indicator {
-                "Clipping Indicator: On"
-            } else {
-                "Clipping Indicator: Off"
-            },
-            config.headroom.clipping_indicator,
-            palette,
-            move |w, cx| cb_clip(clip_cfg.clone(), w, cx),
-        ))
+        .child(
+            div().flex().child(chip_btn(
+                "hr-clip".into(),
+                if config.headroom.clipping_indicator {
+                    "Clipping Indicator: On"
+                } else {
+                    "Clipping Indicator: Off"
+                },
+                config.headroom.clipping_indicator,
+                palette,
+                move |w, cx| cb_clip(clip_cfg.clone(), w, cx),
+            )),
+        )
 }
 
 fn render_src_panel(
@@ -470,7 +488,7 @@ fn render_src_panel(
         ));
     }
 
-    let mut phase_row = div().flex().gap_1p5();
+    let mut phase_row = div().flex().flex_wrap().gap_1p5();
     for (i, ph) in [SrcPhase::Linear, SrcPhase::Minimum].into_iter().enumerate() {
         let mut next = config.clone();
         next.src.filter_phase = ph;
@@ -484,7 +502,7 @@ fn render_src_panel(
         ));
     }
 
-    let mut steep_row = div().flex().gap_1p5();
+    let mut steep_row = div().flex().flex_wrap().gap_1p5();
     for (i, st) in [SrcSteepness::Smooth, SrcSteepness::Precise, SrcSteepness::Steep]
         .into_iter()
         .enumerate()
@@ -626,8 +644,9 @@ fn render_peq_panel(
             ));
         }
 
+        let can_remove = config.parametric_eq.active_bands().len() > 1;
         let mut del_cfg = config.clone();
-        if del_cfg.parametric_eq.active_bands().len() > 1 {
+        if can_remove {
             del_cfg.parametric_eq.active_bands_mut().remove(sel_idx);
         }
         let cb_del = on_update.clone();
@@ -680,9 +699,27 @@ fn render_peq_panel(
                                 cb_qup(q_up.clone(), w, cx);
                             })),
                     )
-                    .child(chip_btn("peq-del".into(), "Remove Band", false, palette, move |w, cx| {
-                        cb_del(del_cfg.clone(), w, cx);
-                    })),
+                    .child(if can_remove {
+                        chip_btn("peq-del".into(), "Remove Band", false, palette, move |w, cx| {
+                            cb_del(del_cfg.clone(), w, cx);
+                        })
+                        .into_any_element()
+                    } else {
+                        div()
+                            .id("peq-del")
+                            .flex_shrink_0()
+                            .px_2p5()
+                            .py_1()
+                            .rounded_md()
+                            .opacity(0.4)
+                            .text_xs()
+                            .bg(palette.bg_sidebar)
+                            .border_1()
+                            .border_color(palette.border_subtle)
+                            .text_color(palette.text_secondary)
+                            .child("Remove Band")
+                            .into_any_element()
+                    }),
             )
     });
 
@@ -745,61 +782,74 @@ fn render_opra_panel(
         .max_h(px(300.0))
         .overflow_y_scroll()
         .gap_1p5();
-    for (i, prof) in results.iter().enumerate() {
-        let active = config.opra_eq.selected_profile_id.as_deref() == Some(prof.id.as_str());
-        let id = prof.id.clone();
-        let cb = on_apply.clone();
+    if results.is_empty() {
         list = list.child(
             div()
-                .id(("opra-item", i))
-                .flex()
-                .items_center()
-                .justify_between()
-                .px_3()
-                .py_2()
-                .rounded_md()
-                .bg(palette.bg_sidebar)
-                .border_1()
-                .border_color(if active {
-                    palette.accent_primary
-                } else {
-                    palette.border_subtle
-                })
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .min_w_0()
-                        .flex_1()
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette.text_primary)
-                                .truncate()
-                                .child(prof.display_name()),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(palette.text_secondary)
-                                .truncate()
-                                .child(format!(
-                                    "By {} · {} bands · {:+.1} dB",
-                                    prof.author,
-                                    prof.bands.len(),
-                                    prof.gain_db
-                                )),
-                        ),
-                )
-                .child(chip_btn(
-                    ("opra-apply", i).into(),
-                    if active { "Applied" } else { "Apply" },
-                    active,
-                    palette,
-                    move |w, cx| cb(id.clone(), w, cx),
-                )),
+                .flex_shrink_0()
+                .p_3()
+                .text_xs()
+                .text_color(palette.text_secondary)
+                .child("No matching headphone profiles found. Try another search or click Sync Catalog."),
         );
+    } else {
+        for (i, prof) in results.iter().enumerate() {
+            let active = config.opra_eq.selected_profile_id.as_deref() == Some(prof.id.as_str());
+            let id = prof.id.clone();
+            let cb = on_apply.clone();
+            list = list.child(
+                div()
+                    .id(("opra-item", i))
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .bg(palette.bg_sidebar)
+                    .border_1()
+                    .border_color(if active {
+                        palette.accent_primary
+                    } else {
+                        palette.border_subtle
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .min_w_0()
+                            .flex_1()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(palette.text_primary)
+                                    .truncate()
+                                    .child(prof.display_name()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(palette.text_secondary)
+                                    .truncate()
+                                    .child(format!(
+                                        "By {} · {} bands · {:+.1} dB",
+                                        prof.author,
+                                        prof.bands.len(),
+                                        prof.gain_db
+                                    )),
+                            ),
+                    )
+                    .child(chip_btn(
+                        ("opra-apply", i).into(),
+                        if active { "Applied" } else { "Apply" },
+                        active,
+                        palette,
+                        move |w, cx| cb(id.clone(), w, cx),
+                    )),
+            );
+        }
     }
 
     div()
@@ -815,11 +865,13 @@ fn render_opra_panel(
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap_2()
                 .child(
                     div()
                         .flex_1()
+                        .min_w(px(140.0))
                         .px_2()
                         .py_1()
                         .rounded_md()
@@ -937,6 +989,7 @@ fn render_convolution_panel(
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap_2()
                 .child(chip_btn("conv-pick".into(), "Load IR (.wav / .cfg / .zip)", true, palette, move |w, cx| {
@@ -948,6 +1001,9 @@ fn render_convolution_panel(
         )
         .child(
             div()
+                .w_full()
+                .min_w_0()
+                .truncate()
                 .text_xs()
                 .text_color(palette.text_secondary)
                 .child(
@@ -959,17 +1015,19 @@ fn render_convolution_panel(
                         .unwrap_or_else(|| "No impulse response file loaded.".into()),
                 ),
         )
-        .child(chip_btn(
-            "conv-ts".into(),
-            if config.convolution.true_stereo {
-                "True Stereo (4-ch Matrix): On"
-            } else {
-                "True Stereo (4-ch Matrix): Off"
-            },
-            config.convolution.true_stereo,
-            palette,
-            move |w, cx| cb_ts(ts.clone(), w, cx),
-        ))
+        .child(
+            div().flex().child(chip_btn(
+                "conv-ts".into(),
+                if config.convolution.true_stereo {
+                    "True Stereo (4-ch Matrix): On"
+                } else {
+                    "True Stereo (4-ch Matrix): Off"
+                },
+                config.convolution.true_stereo,
+                palette,
+                move |w, cx| cb_ts(ts.clone(), w, cx),
+            )),
+        )
 }
 
 fn render_speaker_panel(
@@ -989,7 +1047,41 @@ fn render_speaker_panel(
     swap.speaker_setup.swap_lr = !swap.speaker_setup.swap_lr;
     let cb_il = on_update.clone();
     let cb_ir = on_update.clone();
-    let cb_sw = on_update;
+    let cb_sw = on_update.clone();
+    let cb_dl = on_update.clone();
+    let cb_du = on_update.clone();
+    let cb_dr = on_update.clone();
+    let cb_dru = on_update.clone();
+    let cb_gl = on_update.clone();
+    let cb_glu = on_update.clone();
+    let cb_gr = on_update.clone();
+    let cb_gru = on_update;
+
+    let mut l_del_dn = config.clone();
+    l_del_dn.speaker_setup.enabled = true;
+    l_del_dn.speaker_setup.left_delay_ms = (l_del_dn.speaker_setup.left_delay_ms - 0.1).clamp(0.0, 20.0);
+    let mut l_del_up = config.clone();
+    l_del_up.speaker_setup.enabled = true;
+    l_del_up.speaker_setup.left_delay_ms = (l_del_up.speaker_setup.left_delay_ms + 0.1).clamp(0.0, 20.0);
+    let mut r_del_dn = config.clone();
+    r_del_dn.speaker_setup.enabled = true;
+    r_del_dn.speaker_setup.right_delay_ms = (r_del_dn.speaker_setup.right_delay_ms - 0.1).clamp(0.0, 20.0);
+    let mut r_del_up = config.clone();
+    r_del_up.speaker_setup.enabled = true;
+    r_del_up.speaker_setup.right_delay_ms = (r_del_up.speaker_setup.right_delay_ms + 0.1).clamp(0.0, 20.0);
+
+    let mut l_g_dn = config.clone();
+    l_g_dn.speaker_setup.enabled = true;
+    l_g_dn.speaker_setup.left_gain_db = (l_g_dn.speaker_setup.left_gain_db - 0.5).clamp(-24.0, 12.0);
+    let mut l_g_up = config.clone();
+    l_g_up.speaker_setup.enabled = true;
+    l_g_up.speaker_setup.left_gain_db = (l_g_up.speaker_setup.left_gain_db + 0.5).clamp(-24.0, 12.0);
+    let mut r_g_dn = config.clone();
+    r_g_dn.speaker_setup.enabled = true;
+    r_g_dn.speaker_setup.right_gain_db = (r_g_dn.speaker_setup.right_gain_db - 0.5).clamp(-24.0, 12.0);
+    let mut r_g_up = config.clone();
+    r_g_up.speaker_setup.enabled = true;
+    r_g_up.speaker_setup.right_gain_db = (r_g_up.speaker_setup.right_gain_db + 0.5).clamp(-24.0, 12.0);
 
     div()
         .flex()
@@ -1030,15 +1122,69 @@ fn render_speaker_panel(
         )
         .child(
             div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
                 .text_xs()
                 .text_color(palette.text_secondary)
-                .child(format!(
-                    "Delay L: {:.2} ms · R: {:.2} ms  |  Gain L: {:+.1} dB · R: {:+.1} dB",
-                    config.speaker_setup.left_delay_ms,
-                    config.speaker_setup.right_delay_ms,
-                    config.speaker_setup.left_gain_db,
-                    config.speaker_setup.right_gain_db
-                )),
+                .child("Delay L")
+                .child(chip_btn("sp-ld-dn".into(), "-0.1", false, palette, move |w, cx| {
+                    cb_dl(l_del_dn.clone(), w, cx);
+                }))
+                .child(
+                    div()
+                        .text_color(palette.text_primary)
+                        .child(format!("{:.1} ms", config.speaker_setup.left_delay_ms)),
+                )
+                .child(chip_btn("sp-ld-up".into(), "+0.1", false, palette, move |w, cx| {
+                    cb_du(l_del_up.clone(), w, cx);
+                }))
+                .child("Delay R")
+                .child(chip_btn("sp-rd-dn".into(), "-0.1", false, palette, move |w, cx| {
+                    cb_dr(r_del_dn.clone(), w, cx);
+                }))
+                .child(
+                    div()
+                        .text_color(palette.text_primary)
+                        .child(format!("{:.1} ms", config.speaker_setup.right_delay_ms)),
+                )
+                .child(chip_btn("sp-rd-up".into(), "+0.1", false, palette, move |w, cx| {
+                    cb_dru(r_del_up.clone(), w, cx);
+                })),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .text_xs()
+                .text_color(palette.text_secondary)
+                .child("Gain L")
+                .child(chip_btn("sp-lg-dn".into(), "-0.5", false, palette, move |w, cx| {
+                    cb_gl(l_g_dn.clone(), w, cx);
+                }))
+                .child(
+                    div()
+                        .text_color(palette.text_primary)
+                        .child(format!("{:+.1} dB", config.speaker_setup.left_gain_db)),
+                )
+                .child(chip_btn("sp-lg-up".into(), "+0.5", false, palette, move |w, cx| {
+                    cb_glu(l_g_up.clone(), w, cx);
+                }))
+                .child("Gain R")
+                .child(chip_btn("sp-rg-dn".into(), "-0.5", false, palette, move |w, cx| {
+                    cb_gr(r_g_dn.clone(), w, cx);
+                }))
+                .child(
+                    div()
+                        .text_color(palette.text_primary)
+                        .child(format!("{:+.1} dB", config.speaker_setup.right_gain_db)),
+                )
+                .child(chip_btn("sp-rg-up".into(), "+0.5", false, palette, move |w, cx| {
+                    cb_gru(r_g_up.clone(), w, cx);
+                })),
         )
 }
 
@@ -1076,6 +1222,24 @@ fn render_crossfeed_panel(
         ));
     }
 
+    let is_custom = config.crossfeed.preset == CrossfeedPreset::Custom;
+    let mut fc_dn = config.clone();
+    fc_dn.crossfeed.enabled = true;
+    fc_dn.crossfeed.cutoff_hz = (fc_dn.crossfeed.cutoff_hz - 50.0).clamp(200.0, 2000.0);
+    let mut fc_up = config.clone();
+    fc_up.crossfeed.enabled = true;
+    fc_up.crossfeed.cutoff_hz = (fc_up.crossfeed.cutoff_hz + 50.0).clamp(200.0, 2000.0);
+    let mut fd_dn = config.clone();
+    fd_dn.crossfeed.enabled = true;
+    fd_dn.crossfeed.feed_db = (fd_dn.crossfeed.feed_db - 0.5).clamp(1.0, 15.0);
+    let mut fd_up = config.clone();
+    fd_up.crossfeed.enabled = true;
+    fd_up.crossfeed.feed_db = (fd_up.crossfeed.feed_db + 0.5).clamp(1.0, 15.0);
+    let cb_fcdn = on_update.clone();
+    let cb_fcup = on_update.clone();
+    let cb_fddn = on_update.clone();
+    let cb_fdup = on_update;
+
     div()
         .flex()
         .flex_col()
@@ -1096,6 +1260,31 @@ fn render_crossfeed_panel(
                     config.crossfeed.cutoff_hz, config.crossfeed.feed_db
                 )),
         )
+        .when(is_custom, |el| {
+            el.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .text_xs()
+                    .text_color(palette.text_secondary)
+                    .child("Cutoff")
+                    .child(chip_btn("cf-fc-dn".into(), "-50 Hz", false, palette, move |w, cx| {
+                        cb_fcdn(fc_dn.clone(), w, cx);
+                    }))
+                    .child(chip_btn("cf-fc-up".into(), "+50 Hz", false, palette, move |w, cx| {
+                        cb_fcup(fc_up.clone(), w, cx);
+                    }))
+                    .child("Feed")
+                    .child(chip_btn("cf-fd-dn".into(), "-0.5 dB", false, palette, move |w, cx| {
+                        cb_fddn(fd_dn.clone(), w, cx);
+                    }))
+                    .child(chip_btn("cf-fd-up".into(), "+0.5 dB", false, palette, move |w, cx| {
+                        cb_fdup(fd_up.clone(), w, cx);
+                    })),
+            )
+        })
 }
 
 fn render_procedural_panel(
@@ -1135,8 +1324,12 @@ fn render_procedural_panel(
         node_list = node_list.child(
             div()
                 .flex()
+                .flex_shrink_0()
                 .items_center()
                 .justify_between()
+                .w_full()
+                .min_w_0()
+                .gap_3()
                 .px_3()
                 .py_1p5()
                 .rounded_md()
@@ -1145,7 +1338,13 @@ fn render_procedural_panel(
                 .border_color(palette.border_subtle)
                 .text_xs()
                 .text_color(palette.text_primary)
-                .child(format!("{}. {:?}", idx + 1, node))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(format!("{}. {}", idx + 1, format_procedural_node(node))),
+                )
                 .child(chip_btn(
                     ("proc-rm", idx).into(),
                     "Remove",
@@ -1169,6 +1368,7 @@ fn render_procedural_panel(
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .gap_1p5()
                 .child(chip_btn("proc-add-g".into(), "+ Gain (-3 dB)", false, palette, move |w, cx| {
                     cb_g(add_gain.clone(), w, cx);
@@ -1228,6 +1428,7 @@ fn chip_btn(
 ) -> impl IntoElement {
     div()
         .id(id)
+        .flex_shrink_0()
         .px_2p5()
         .py_1()
         .rounded_md()
@@ -1245,4 +1446,69 @@ fn chip_btn(
         })
         .on_click(move |_, w, cx| on_click(w, cx))
         .child(label.into())
+}
+
+fn format_procedural_node(node: &ProceduralNode) -> String {
+    match node {
+        ProceduralNode::Gain { db, channel } => format!("Gain {db:+.1} dB ({})", channel.label()),
+        ProceduralNode::Mute { channel } => format!("Mute ({})", channel.label()),
+        ProceduralNode::Delay { ms, channel } => format!("Delay {ms:.2} ms ({})", channel.label()),
+        ProceduralNode::InvertPhase { channel } => format!("Invert Phase ({})", channel.label()),
+        ProceduralNode::ParametricEq(band) => format!(
+            "PEQ {} {:.0} Hz {:+.1} dB Q={:.2} ({})",
+            band.filter_type.label(),
+            band.freq_hz,
+            band.gain_db,
+            band.q,
+            band.channel.label()
+        ),
+        ProceduralNode::Crossover {
+            freq_hz,
+            is_highpass,
+            order,
+            channel,
+        } => format!(
+            "{} {:.0} Hz {}th-order ({})",
+            if *is_highpass { "High-Pass" } else { "Low-Pass" },
+            freq_hz,
+            order,
+            channel.label()
+        ),
+        ProceduralNode::Mix {
+            left_to_left,
+            right_to_left,
+            left_to_right,
+            right_to_right,
+        } => format!(
+            "Mix L←({left_to_left:.2},{right_to_left:.2}) R←({left_to_right:.2},{right_to_right:.2})"
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_procedural_node;
+    use retrono_core::{PeQBand, PeQChannel, ProceduralNode};
+
+    #[test]
+    fn procedural_node_formatting_is_human_readable() {
+        let g = format_procedural_node(&ProceduralNode::Gain {
+            db: -3.0,
+            channel: PeQChannel::Both,
+        });
+        assert_eq!(g, "Gain -3.0 dB (Both)");
+        assert!(!g.contains('{'));
+
+        let x = format_procedural_node(&ProceduralNode::Crossover {
+            freq_hz: 120.0,
+            is_highpass: true,
+            order: 4,
+            channel: PeQChannel::Both,
+        });
+        assert_eq!(x, "High-Pass 120 Hz 4th-order (Both)");
+
+        let p = format_procedural_node(&ProceduralNode::ParametricEq(PeQBand::default()));
+        assert!(p.starts_with("PEQ "));
+        assert!(!p.contains("PeQBand"));
+    }
 }

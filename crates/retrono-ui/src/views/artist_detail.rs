@@ -34,6 +34,7 @@ pub fn render_artist_detail(
             div()
                 .id(("art-track", idx))
                 .flex()
+                .flex_shrink_0()
                 .items_center()
                 .w_full()
                 .min_w_0()
@@ -94,9 +95,12 @@ pub fn render_artist_detail(
                     div()
                         .flex()
                         .flex_col()
+                        .flex_1()
+                        .min_w_0()
                         .gap_1()
                         .child(
                             div()
+                                .truncate()
                                 .text_3xl()
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(palette.text_primary)
@@ -170,6 +174,9 @@ pub fn render_artist_detail(
                 wr = wr.child(
                     div()
                         .id(("art-wk", i))
+                        .max_w_full()
+                        .overflow_hidden()
+                        .truncate()
                         .px_3()
                         .py_1p5()
                         .rounded_md()
@@ -222,16 +229,34 @@ pub fn render_artist_detail(
                     div()
                         .id(("art-cr", i))
                         .flex()
+                        .flex_shrink_0()
                         .items_center()
                         .justify_between()
+                        .w_full()
+                        .min_w_0()
+                        .gap_3()
                         .px_3()
                         .py_1p5()
                         .rounded_sm()
                         .cursor_pointer()
                         .hover(|s| s.bg(palette.bg_hover))
                         .on_click(move |_, w, cx| cb_a(aid, w, cx))
-                        .child(div().text_xs().text_color(palette.accent_primary).child(c.album_title.clone()))
-                        .child(div().text_xs().text_color(palette.text_secondary).child(c.role_name.clone())),
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(palette.accent_primary)
+                                .child(c.album_title.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .text_color(palette.text_secondary)
+                                .child(c.role_name.clone()),
+                        ),
                 );
             }
             el.child(

@@ -77,10 +77,17 @@ fn section_group(
     palette: Palette,
     on_select: impl Fn(Route, &mut Window, &mut App) + Clone + 'static,
 ) -> impl IntoElement {
-    let mut group = div().flex().flex_col().gap_0p5().mt_3();
+    let mut group = div()
+        .flex()
+        .flex_shrink_0()
+        .flex_col()
+        .gap_0p5()
+        .when(collapsed, |el| el.mt_1())
+        .when(!collapsed, |el| el.mt_3());
     if !collapsed {
         group = group.child(
             div()
+                .flex_shrink_0()
                 .px_2()
                 .pb_1()
                 .text_xs()
@@ -112,15 +119,22 @@ fn nav_item(
     div()
         .id(("nav", route.nav_index()))
         .flex()
+        .flex_shrink_0()
         .items_center()
         .justify_start()
         .gap_2p5()
-        .h(px(30.0))
+        .h(px(if collapsed { 26.0 } else { 30.0 }))
         .px_2()
         .rounded_md()
         .cursor_pointer()
         .text_sm()
-        .when(collapsed, |el| el.justify_center().px_0())
+        .when(collapsed, |el| {
+            el.justify_center()
+                .px_0()
+                .tooltip(move |window, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new(route.label()).build(window, cx)
+                })
+        })
         .when(is_active, |el| {
             el.bg(palette.bg_hover)
                 .text_color(palette.accent_primary)

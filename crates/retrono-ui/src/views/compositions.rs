@@ -1,11 +1,12 @@
 use super::{artwork_box, empty_state, fmt_duration};
-use crate::{icons::icon, theme::Palette};
+use crate::{icons::icon, layout::LayoutMetrics, theme::Palette};
 use gpui_kit::{assets::IconName, prelude::FluentBuilder, *};
 use retrono_core::{WorkDetail, WorkSummary};
 use std::path::PathBuf;
 
 pub fn render_compositions(
     works: &[WorkSummary],
+    layout: LayoutMetrics,
     palette: Palette,
     on_open_work: impl Fn(i64, &mut Window, &mut App) + Clone + 'static,
 ) -> impl IntoElement {
@@ -44,8 +45,12 @@ pub fn render_compositions(
             div()
                 .id(("work-row", i))
                 .flex()
+                .flex_shrink_0()
                 .items_center()
                 .justify_between()
+                .w_full()
+                .min_w_0()
+                .gap_3()
                 .p_3()
                 .rounded_md()
                 .bg(palette.bg_surface)
@@ -61,11 +66,16 @@ pub fn render_compositions(
                         .gap_2p5()
                         .min_w_0()
                         .flex_1()
-                        .child(icon(IconName::BookOpen, 15.0, palette.accent_primary))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .child(icon(IconName::BookOpen, 15.0, palette.accent_primary)),
+                        )
                         .child(
                             div()
                                 .flex()
                                 .flex_col()
+                                .flex_1()
                                 .min_w_0()
                                 .child(
                                     div()
@@ -99,7 +109,7 @@ pub fn render_compositions(
         .flex_col()
         .flex_1()
         .min_h_0()
-        .p_6()
+        .p(px(layout.page_pad()))
         .gap_4()
         .child(
             div()
@@ -114,6 +124,7 @@ pub fn render_compositions(
 
 pub fn render_work_detail(
     detail: &WorkDetail,
+    layout: LayoutMetrics,
     palette: Palette,
     on_open_album: impl Fn(i64, &mut Window, &mut App) + Clone + 'static,
     on_play: impl Fn(Vec<PathBuf>, usize, &mut Window, &mut App) + Clone + 'static,
@@ -153,10 +164,14 @@ pub fn render_work_detail(
             let q = paths.clone();
             rows = rows.child(
                 div()
-                    .id(("wk-tr", pi * 100 + ti))
+                    .id(("wk-tr", (pi << 20) | (ti & 0xF_FFFF)))
                     .flex()
+                    .flex_shrink_0()
                     .items_center()
                     .justify_between()
+                    .w_full()
+                    .min_w_0()
+                    .gap_3()
                     .px_2p5()
                     .py_1p5()
                     .rounded_sm()
@@ -165,12 +180,16 @@ pub fn render_work_detail(
                     .on_click(move |_, w, cx| cb_t(q.clone(), ti, w, cx))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
                             .text_xs()
                             .text_color(palette.text_primary)
                             .child(t.movement_title.clone().unwrap_or_else(|| t.title.clone())),
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .text_xs()
                             .text_color(palette.text_secondary)
                             .child(fmt_duration(t.duration_secs)),
@@ -181,6 +200,7 @@ pub fn render_work_detail(
         perfs = perfs.child(
             div()
                 .flex()
+                .flex_shrink_0()
                 .flex_col()
                 .p_4()
                 .gap_3()
@@ -193,10 +213,14 @@ pub fn render_work_detail(
                         .flex()
                         .items_center()
                         .justify_between()
+                        .w_full()
+                        .min_w_0()
                         .gap_3()
                         .child(
                             div()
                                 .flex()
+                                .flex_1()
+                                .min_w_0()
                                 .items_center()
                                 .gap_3()
                                 .child(artwork_box(p.artwork_path.as_deref(), 52.0, false, palette))
@@ -204,10 +228,13 @@ pub fn render_work_detail(
                                     div()
                                         .flex()
                                         .flex_col()
+                                        .flex_1()
+                                        .min_w_0()
                                         .gap_0p5()
                                         .child(
                                             div()
                                                 .id(("wk-alb", pi))
+                                                .truncate()
                                                 .text_sm()
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(palette.accent_primary)
@@ -218,6 +245,7 @@ pub fn render_work_detail(
                                         .when(!perf_meta.is_empty(), |el| {
                                             el.child(
                                                 div()
+                                                    .truncate()
                                                     .text_xs()
                                                     .text_color(palette.text_secondary)
                                                     .child(perf_meta),
@@ -229,6 +257,7 @@ pub fn render_work_detail(
                             div()
                                 .id(("wk-play", pi))
                                 .flex()
+                                .flex_shrink_0()
                                 .items_center()
                                 .gap_1()
                                 .px_3()
@@ -258,7 +287,7 @@ pub fn render_work_detail(
         .flex_1()
         .min_h_0()
         .overflow_y_scroll()
-        .p_8()
+        .p(px(layout.hero_pad()))
         .gap_5()
         .child(
             div()

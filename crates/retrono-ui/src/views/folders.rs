@@ -97,7 +97,10 @@ pub fn render_folders(
                     div()
                         .id(("fld-entry", idx))
                         .flex()
+                        .flex_shrink_0()
                         .items_center()
+                        .w_full()
+                        .min_w_0()
                         .gap_2p5()
                         .h(px(36.0))
                         .px_3()
@@ -105,7 +108,11 @@ pub fn render_folders(
                         .cursor_pointer()
                         .hover(|s| s.bg(palette.bg_hover))
                         .on_click(move |_, w, cx| cb(Some(p.clone()), w, cx))
-                        .child(icon(IconName::Folder, 16.0, palette.accent_primary))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .child(icon(IconName::Folder, 16.0, palette.accent_primary)),
+                        )
                         .child(
                             div()
                                 .flex_1()
@@ -122,6 +129,7 @@ pub fn render_folders(
                     div()
                         .id(("fld-entry", idx))
                         .flex()
+                        .flex_shrink_0()
                         .items_center()
                         .w_full()
                         .min_w_0()
@@ -132,7 +140,11 @@ pub fn render_folders(
                         .cursor_pointer()
                         .hover(|s| s.bg(palette.bg_hover))
                         .on_click(move |_, w, cx| cb(p.clone(), w, cx))
-                        .child(icon(IconName::Music, 15.0, palette.text_secondary))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .child(icon(IconName::Music, 15.0, palette.text_secondary)),
+                        )
                         .child(
                             div()
                                 .flex_1()

@@ -1,6 +1,10 @@
-use crate::{icons::icon, theme::Palette};
+use crate::{icons::icon, layout::LayoutMetrics, theme::Palette};
 use gpui_kit::{assets::IconName, prelude::FluentBuilder, *};
 use retrono_core::{FocusFacet, FocusFacetsSummary, FocusLogic, FocusQuery};
+
+fn focus_body_max_h(viewport_h: f32) -> f32 {
+    (viewport_h * 0.35).clamp(120.0, 240.0)
+}
 
 #[allow(clippy::too_many_arguments)]
 pub fn render_focus_bar(
@@ -8,6 +12,7 @@ pub fn render_focus_bar(
     query: &FocusQuery,
     facets: &FocusFacetsSummary,
     decades: &[(i32, u32)],
+    layout: LayoutMetrics,
     palette: Palette,
     on_toggle_open: impl Fn(&mut Window, &mut App) + 'static,
     on_cycle_facet: impl Fn(FocusFacet, &mut Window, &mut App) + Clone + 'static,
@@ -239,8 +244,11 @@ pub fn render_focus_bar(
         .child(header)
         .child(
             div()
+                .id("focus-body")
                 .flex()
                 .flex_col()
+                .max_h(px(focus_body_max_h(layout.viewport_h)))
+                .overflow_y_scroll()
                 .gap_2()
                 .p_3()
                 .rounded_lg()
@@ -250,6 +258,7 @@ pub fn render_focus_bar(
                 .child(
                     div()
                         .flex()
+                        .flex_shrink_0()
                         .flex_wrap()
                         .items_center()
                         .justify_between()
@@ -257,11 +266,11 @@ pub fn render_focus_bar(
                         .child(format_row)
                         .child(div().text_xs().text_color(palette.text_secondary).child(logic_hint)),
                 )
-                .child(tech_row)
+                .child(tech_row.flex_shrink_0())
                 .when(!facets.genres.is_empty() || !facets.tags.is_empty(), |el| {
-                    el.child(genre_row)
+                    el.child(genre_row.flex_shrink_0())
                 })
-                .when(!decades.is_empty(), |el| el.child(hist)),
+                .when(!decades.is_empty(), |el| el.child(hist.flex_shrink_0())),
         )
 }
 
@@ -314,4 +323,16 @@ fn small_btn(
         })
         .on_click(move |_, w, cx| on_click(w, cx))
         .child(label.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::focus_body_max_h;
+
+    #[test]
+    fn focus_body_height_clamps_to_safe_bounds() {
+        assert_eq!(focus_body_max_h(300.0), 120.0);
+        assert!((focus_body_max_h(560.0) - 196.0).abs() < 0.01);
+        assert_eq!(focus_body_max_h(1440.0), 240.0);
+    }
 }

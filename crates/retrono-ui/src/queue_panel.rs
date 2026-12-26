@@ -65,6 +65,7 @@ pub fn render_queue_panel(
     if !queue.history.is_empty() {
         body = body.child(
             div()
+                .flex_shrink_0()
                 .px_1()
                 .pt_1()
                 .text_xs()
@@ -80,6 +81,7 @@ pub fn render_queue_panel(
     if let Some(cur) = queue.current.as_ref() {
         body = body.child(
             div()
+                .flex_shrink_0()
                 .px_1()
                 .pt_2()
                 .text_xs()
@@ -89,6 +91,7 @@ pub fn render_queue_panel(
         );
         body = body.child(
             div()
+                .flex_shrink_0()
                 .rounded_md()
                 .bg(palette.bg_hover)
                 .child(static_row(cur, false, palette)),
@@ -97,6 +100,7 @@ pub fn render_queue_panel(
 
     body = body.child(
         div()
+            .flex_shrink_0()
             .px_1()
             .pt_2()
             .text_xs()
@@ -108,6 +112,7 @@ pub fn render_queue_panel(
     if queue.upcoming.is_empty() {
         body = body.child(
             div()
+                .flex_shrink_0()
                 .p_3()
                 .text_xs()
                 .text_color(palette.text_secondary)
@@ -127,6 +132,7 @@ pub fn render_queue_panel(
                 div()
                     .id(("q-up", idx))
                     .flex()
+                    .flex_shrink_0()
                     .items_center()
                     .w_full()
                     .min_w_0()
@@ -255,6 +261,7 @@ pub fn render_queue_panel(
         .child(
             div()
                 .flex()
+                .flex_shrink_0()
                 .flex_wrap()
                 .items_center()
                 .justify_between()
@@ -331,6 +338,7 @@ pub fn render_queue_panel(
 fn static_row(entry: &QueueEntry, muted: bool, palette: Palette) -> impl IntoElement {
     div()
         .flex()
+        .flex_shrink_0()
         .items_center()
         .w_full()
         .min_w_0()

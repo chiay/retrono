@@ -111,6 +111,7 @@ pub fn render_settings(
                         div()
                             .id(("rm-root", idx))
                             .flex()
+                            .flex_shrink_0()
                             .items_center()
                             .justify_center()
                             .size(px(24.0))
@@ -294,11 +295,14 @@ pub fn render_settings(
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .justify_between()
-                            .gap_4()
+                            .gap_3()
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .text_xs()
                                     .text_color(palette.text_secondary)
                                     .child("Loudness, True Peak, DR, Waveforms & 23D Vectors"),
@@ -307,6 +311,7 @@ pub fn render_settings(
                                 div()
                                     .id("set-analyze")
                                     .flex()
+                                    .flex_shrink_0()
                                     .items_center()
                                     .gap_1p5()
                                     .px_3()
@@ -474,7 +479,13 @@ pub fn render_settings(
                                 }),
                         )
                         .when(!server_status.data_dir.is_empty(), |el| {
-                            el.child(format!("Data Dir: {}", server_status.data_dir))
+                            el.child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(format!("Data Dir: {}", server_status.data_dir)),
+                            )
                         }),
                 )
                 .child(
@@ -493,6 +504,9 @@ pub fn render_settings(
                 .when_some(last_backup, |el, info| {
                     el.child(
                         div()
+                            .w_full()
+                            .min_w_0()
+                            .truncate()
                             .text_xs()
                             .text_color(palette.text_secondary)
                             .child(format!(
@@ -536,11 +550,14 @@ pub fn render_settings(
                             .py_1()
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
                                     .text_xs()
                                     .text_color(palette.text_primary)
                                     .child(act.label()),
                             )
-                            .child(chip_btn(
+                            .child(div().flex_shrink_0().child(chip_btn(
                                 ("kb-btn", si).into(),
                                 if rebinding {
                                     "Press keys...".to_string()
@@ -550,7 +567,7 @@ pub fn render_settings(
                                 rebinding,
                                 palette,
                                 move |w, cx| cb(act, w, cx),
-                            )),
+                            ))),
                     );
                 }
                 col.child(

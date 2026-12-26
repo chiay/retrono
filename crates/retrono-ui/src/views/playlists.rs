@@ -1,11 +1,12 @@
 use super::empty_state;
-use crate::{icons::icon, theme::Palette};
+use crate::{icons::icon, layout::LayoutMetrics, theme::Palette};
 use gpui_kit::{assets::IconName, prelude::FluentBuilder, *};
 use retrono_core::{PlaylistSummary, SmartPlaylistSummary};
 
 pub fn render_playlists(
     playlists: &[PlaylistSummary],
     smart_playlists: &[SmartPlaylistSummary],
+    layout: LayoutMetrics,
     palette: Palette,
     on_play: impl Fn(i64, &mut Window, &mut App) + Clone + 'static,
     on_play_smart: impl Fn(i64, &mut Window, &mut App) + Clone + 'static,
@@ -32,6 +33,7 @@ pub fn render_playlists(
     if !smart_playlists.is_empty() {
         list = list.child(
             div()
+                .flex_shrink_0()
                 .text_xs()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(palette.text_secondary)
@@ -45,8 +47,11 @@ pub fn render_playlists(
                 div()
                     .id(("sp-row", idx))
                     .flex()
+                    .flex_shrink_0()
                     .items_center()
                     .justify_between()
+                    .w_full()
+                    .min_w_0()
                     .p_3()
                     .gap_3()
                     .rounded_md()
@@ -59,11 +64,20 @@ pub fn render_playlists(
                     .child(
                         div()
                             .flex()
+                            .flex_1()
+                            .min_w_0()
                             .items_center()
                             .gap_2p5()
-                            .child(icon(IconName::Search, 15.0, palette.accent_primary))
                             .child(
                                 div()
+                                    .flex_shrink_0()
+                                    .child(icon(IconName::Search, 15.0, palette.accent_primary)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
                                     .text_sm()
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(palette.text_primary)
@@ -73,10 +87,12 @@ pub fn render_playlists(
                     .child(
                         div()
                             .flex()
+                            .flex_shrink_0()
                             .items_center()
                             .gap_2()
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .text_xs()
                                     .text_color(palette.text_secondary)
                                     .child(format!(
@@ -88,7 +104,14 @@ pub fn render_playlists(
                             .child(
                                 div()
                                     .id(("sp-del", idx))
+                                    .flex()
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(22.0))
+                                    .rounded_sm()
                                     .cursor_pointer()
+                                    .hover(|s| s.bg(palette.bg_sidebar))
                                     .on_click(move |_, w, cx| {
                                         cx.stop_propagation();
                                         cb_del(id, w, cx);
@@ -103,6 +126,7 @@ pub fn render_playlists(
     if !playlists.is_empty() {
         list = list.child(
             div()
+                .flex_shrink_0()
                 .pt_2()
                 .text_xs()
                 .font_weight(FontWeight::SEMIBOLD)
@@ -118,8 +142,11 @@ pub fn render_playlists(
             div()
                 .id(("pl-row", idx))
                 .flex()
+                .flex_shrink_0()
                 .items_center()
                 .justify_between()
+                .w_full()
+                .min_w_0()
                 .p_3()
                 .gap_3()
                 .rounded_md()
@@ -132,11 +159,20 @@ pub fn render_playlists(
                 .child(
                     div()
                         .flex()
+                        .flex_1()
+                        .min_w_0()
                         .items_center()
                         .gap_2p5()
-                        .child(icon(IconName::ListMusic, 16.0, palette.accent_primary))
                         .child(
                             div()
+                                .flex_shrink_0()
+                                .child(icon(IconName::ListMusic, 16.0, palette.accent_primary)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
                                 .text_sm()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(palette.text_primary)
@@ -145,6 +181,7 @@ pub fn render_playlists(
                 )
                 .child(
                     div()
+                        .flex_shrink_0()
                         .text_xs()
                         .text_color(palette.text_secondary)
                         .child(format!("{} tracks", pl.track_count)),
@@ -157,7 +194,7 @@ pub fn render_playlists(
         .flex_col()
         .flex_1()
         .min_h_0()
-        .p_6()
+        .p(px(layout.page_pad()))
         .gap_4()
         .when(true, |el| {
             el.child(

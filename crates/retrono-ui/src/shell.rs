@@ -308,6 +308,7 @@ pub struct ShellView {
     _search_sub: Subscription,
     _opra_sub: Subscription,
     _radio_sub: Subscription,
+    _tag_sub: Subscription,
     _search_debounce: Option<Task<()>>,
 }
 
@@ -383,6 +384,16 @@ impl ShellView {
             if matches!(event, InputEvent::PressEnter { .. }) {
                 let q = state.read(cx).value().to_string();
                 let _ = cmd_radio.send(CoreCommand::SearchRadio(q));
+            }
+        });
+        let cmd_tag = core.cmd_tx.clone();
+        let tag_sub = cx.subscribe_in(&new_tag_input, window, move |_, state, event: &InputEvent, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                let name = state.read(cx).value().trim().to_string();
+                if !name.is_empty() {
+                    let _ = cmd_tag.send(CoreCommand::CreateTag(name));
+                    state.update(cx, |s, cx| s.set_value(String::new(), window, cx));
+                }
             }
         });
 
@@ -643,6 +654,7 @@ impl ShellView {
             _search_sub: search_sub,
             _opra_sub: opra_sub,
             _radio_sub: radio_sub,
+            _tag_sub: tag_sub,
             _search_debounce: None,
         }
     }
@@ -666,14 +678,10 @@ impl ShellView {
         cx.notify();
     }
 
-    fn navigate(&mut self, next: Route, cx: &mut Context<Self>) {
-        if next == self.route {
-            return;
-        }
-        self.back_stack.push(self.route);
-        self.forward_stack.clear();
-        self.route = next;
-        match next {
+    fn load_route_data(&mut self, route: Route) {
+        self.editing_track_id = None;
+        self.album_id_candidates.clear();
+        match route {
             Route::Folders => self.send_cmd(CoreCommand::LoadFolder(self.folder_current.clone())),
             Route::AlbumDetail(id) => self.send_cmd(CoreCommand::LoadAlbumDetail {
                 album_id: id,
@@ -683,6 +691,16 @@ impl ShellView {
             Route::CompositionDetail(id) => self.send_cmd(CoreCommand::LoadWorkDetail(id)),
             _ => {}
         }
+    }
+
+    fn navigate(&mut self, next: Route, cx: &mut Context<Self>) {
+        if next == self.route {
+            return;
+        }
+        self.back_stack.push(self.route);
+        self.forward_stack.clear();
+        self.route = next;
+        self.load_route_data(next);
         cx.notify();
     }
 
@@ -690,6 +708,7 @@ impl ShellView {
         if let Some(prev) = self.back_stack.pop() {
             self.forward_stack.push(self.route);
             self.route = prev;
+            self.load_route_data(prev);
             cx.notify();
         }
     }
@@ -698,7 +717,103 @@ impl ShellView {
         if let Some(next) = self.forward_stack.pop() {
             self.back_stack.push(self.route);
             self.route = next;
+            self.load_route_data(next);
             cx.notify();
+        }
+    }
+
+    fn handle_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let ks = &ev.keystroke;
+        let has_mod = ks.modifiers.control || ks.modifiers.alt || ks.modifiers.platform;
+        if ks.key.eq_ignore_ascii_case("escape") && !has_mod && !ks.modifiers.shift {
+            if self.rebinding_action.take().is_some() {
+                cx.notify();
+            } else if self.popover != ActivePopover::None {
+                self.toggle_popover(ActivePopover::None, cx);
+            } else if self.route == Route::DisplayMode {
+                self.go_back(cx);
+            } else if self.editing_track_id.take().is_some() {
+                cx.notify();
+            }
+            return;
+        }
+        if let Some(act) = self.rebinding_action.take() {
+            let next_binding = KeyBinding::new(
+                &ks.key,
+                ks.modifiers.control,
+                ks.modifiers.alt,
+                ks.modifiers.shift,
+                ks.modifiers.platform,
+            );
+            if let Some(slot) = self.shortcuts.iter_mut().find(|s| s.action == act) {
+                slot.binding = next_binding;
+            }
+            self.send_cmd(CoreCommand::SetShortcuts(self.shortcuts.clone()));
+            cx.notify();
+            return;
+        }
+        if !has_mod && window.focused(cx).is_some() {
+            return;
+        }
+        let Some(matched) = self
+            .shortcuts
+            .iter()
+            .find(|s| {
+                s.binding.key.eq_ignore_ascii_case(&ks.key)
+                    && s.binding.ctrl == ks.modifiers.control
+                    && s.binding.alt == ks.modifiers.alt
+                    && s.binding.shift == ks.modifiers.shift
+                    && s.binding.meta == ks.modifiers.platform
+            })
+            .map(|s| s.action)
+        else {
+            return;
+        };
+        match matched {
+            ShortcutAction::PlayPause => self.send_cmd(CoreCommand::TogglePlayPause),
+            ShortcutAction::NextTrack => self.send_cmd(CoreCommand::NextTrack),
+            ShortcutAction::PrevTrack => self.send_cmd(CoreCommand::PrevTrack),
+            ShortcutAction::GlobalSearch => {
+                let inp = self.search_input.clone();
+                inp.update(cx, |s, cx| s.focus(window, cx));
+            }
+            ShortcutAction::FilterView => {
+                self.focus_open = !self.focus_open;
+                cx.notify();
+            }
+            ShortcutAction::ToggleQueue => self.toggle_popover(ActivePopover::Queue, cx),
+            ShortcutAction::ToggleNowPlaying => {
+                let target = if self.route == Route::NowPlaying {
+                    Route::Home
+                } else {
+                    Route::NowPlaying
+                };
+                self.navigate(target, cx);
+            }
+            ShortcutAction::NavBack => self.go_back(cx),
+            ShortcutAction::NavForward => self.go_forward(cx),
+            ShortcutAction::VolumeUp => {
+                let v = (self.playback.volume + 0.05).min(1.0);
+                self.send_cmd(CoreCommand::SetVolume(v));
+            }
+            ShortcutAction::VolumeDown => {
+                let v = (self.playback.volume - 0.05).max(0.0);
+                self.send_cmd(CoreCommand::SetVolume(v));
+            }
+            ShortcutAction::ToggleMute => self.send_cmd(CoreCommand::ToggleMute),
+            ShortcutAction::ToggleSidebar => {
+                let current = LayoutMetrics::from_viewport(
+                    window.viewport_size(),
+                    self.sidebar_override,
+                )
+                .sidebar_collapsed;
+                self.sidebar_override = Some(!current);
+                cx.notify();
+            }
+            ShortcutAction::ToggleSignalPath => {
+                self.toggle_popover(ActivePopover::SignalPath, cx);
+            }
+            ShortcutAction::OpenSettings => self.navigate(Route::Settings, cx),
         }
     }
 
@@ -781,7 +896,7 @@ impl ShellView {
         let _ = self.core.cmd_tx.send(cmd);
     }
 
-    fn render_focus_header(&self, palette: Palette, view: WeakEntity<Self>) -> AnyElement {
+    fn render_focus_header(&self, layout: LayoutMetrics, palette: Palette, view: WeakEntity<Self>) -> AnyElement {
         let decades = self
             .focus_result
             .as_ref()
@@ -799,6 +914,7 @@ impl ShellView {
             &self.focus_query,
             &self.graph.facets,
             decades,
+            layout,
             palette,
             move |_, cx| {
                 let _ = v_tog.update(cx, |this, cx| {
@@ -888,7 +1004,7 @@ impl ShellView {
                 .into_any_element()
             }
             Route::Albums => {
-                let focus_el = self.render_focus_header(palette, view.clone());
+                let focus_el = self.render_focus_header(layout, palette, view.clone());
                 let albums_src: Arc<[AlbumSummary]> = match self.focus_result.as_ref() {
                     Some(res) if !self.focus_query.is_empty() => Arc::from(res.albums.as_slice()),
                     _ => self.albums_arc.clone(),
@@ -907,7 +1023,7 @@ impl ShellView {
                     .into_any_element()
             }
             Route::Tracks => {
-                let focus_el = self.render_focus_header(palette, view.clone());
+                let focus_el = self.render_focus_header(layout, palette, view.clone());
                 let (tracks_src, paths_src): (Arc<[TrackRow]>, Arc<[PathBuf]>) =
                     match self.focus_result.as_ref() {
                         Some(res) if !self.focus_query.is_empty() => (
@@ -949,14 +1065,14 @@ impl ShellView {
             }
             Route::Composers => {
                 let v_art = view;
-                render_composers(&self.graph.composers, palette, move |pid, _, cx| {
+                render_composers(&self.graph.composers, layout, palette, move |pid, _, cx| {
                     let _ = v_art.update(cx, |this, cx| this.navigate(Route::ArtistDetail(pid), cx));
                 })
                 .into_any_element()
             }
             Route::Compositions => {
                 let v_wk = view;
-                render_compositions(&self.graph.works, palette, move |wid, _, cx| {
+                render_compositions(&self.graph.works, layout, palette, move |wid, _, cx| {
                     let _ = v_wk.update(cx, |this, cx| this.navigate(Route::CompositionDetail(wid), cx));
                 })
                 .into_any_element()
@@ -969,6 +1085,7 @@ impl ShellView {
                 let v_play = view;
                 render_work_detail(
                     detail,
+                    layout,
                     palette,
                     move |aid, _, cx| {
                         let _ = v_alb.update(cx, |this, cx| this.navigate(Route::AlbumDetail(aid), cx));
@@ -998,11 +1115,13 @@ impl ShellView {
                     &self.new_tag_input,
                     layout,
                     palette,
-                    move |_, cx| {
+                    move |window, cx| {
                         let _ = v_cr.update(cx, |this, cx| {
-                            let name = this.new_tag_input.read(cx).value().to_string();
-                            if !name.trim().is_empty() {
+                            let name = this.new_tag_input.read(cx).value().trim().to_string();
+                            if !name.is_empty() {
                                 this.send_cmd(CoreCommand::CreateTag(name));
+                                this.new_tag_input
+                                    .update(cx, |s, cx| s.set_value(String::new(), window, cx));
                             }
                         });
                     },
@@ -1086,6 +1205,7 @@ impl ShellView {
                 render_playlists(
                     &self.user_state.playlists,
                     &self.graph.smart_playlists,
+                    layout,
                     palette,
                     move |id, _, cx| {
                         let _ = v_pl.update(cx, |this, _| this.send_cmd(CoreCommand::PlayPlaylist(id)));
@@ -1104,6 +1224,7 @@ impl ShellView {
                 let v_rm = view;
                 render_listen_later(
                     &self.user_state.listen_later,
+                    layout,
                     palette,
                     move |album_id, _, cx| {
                         let _ = v_open.update(cx, |this, cx| this.navigate(Route::AlbumDetail(album_id), cx));
@@ -1489,7 +1610,11 @@ impl ShellView {
                     },
                     move |act, _, cx| {
                         let _ = v_rebind.update(cx, |this, cx| {
-                            this.rebinding_action = Some(act);
+                            this.rebinding_action = if this.rebinding_action == Some(act) {
+                                None
+                            } else {
+                                Some(act)
+                            };
                             cx.notify();
                         });
                     },
@@ -1610,30 +1735,36 @@ impl Render for ShellView {
         let view = cx.entity().downgrade();
 
         if self.route == Route::DisplayMode {
+            let v_keys = view.clone();
             let v_exit = view.clone();
             let v_seek = view.clone();
             let v_hov = view;
-            return render_display_mode(
-                &self.playback,
-                self.waveform_hover_ratio,
-                layout,
-                palette,
-                move |_, cx| {
-                    let _ = v_exit.update(cx, |this, cx| this.go_back(cx));
-                },
-                move |secs, _, cx| {
-                    let _ = v_seek.update(cx, |this, _| this.send_cmd(CoreCommand::Seek(secs)));
-                },
-                move |ratio, _, cx| {
-                    let _ = v_hov.update(cx, |this, cx| {
-                        if this.waveform_hover_ratio != ratio {
-                            this.waveform_hover_ratio = ratio;
-                            cx.notify();
-                        }
-                    });
-                },
-            )
-            .into_any_element();
+            return div()
+                .size_full()
+                .on_key_down(move |ev: &KeyDownEvent, window, cx| {
+                    let _ = v_keys.update(cx, |this, cx| this.handle_key_down(ev, window, cx));
+                })
+                .child(render_display_mode(
+                    &self.playback,
+                    self.waveform_hover_ratio,
+                    layout,
+                    palette,
+                    move |_, cx| {
+                        let _ = v_exit.update(cx, |this, cx| this.go_back(cx));
+                    },
+                    move |secs, _, cx| {
+                        let _ = v_seek.update(cx, |this, _| this.send_cmd(CoreCommand::Seek(secs)));
+                    },
+                    move |ratio, _, cx| {
+                        let _ = v_hov.update(cx, |this, cx| {
+                            if this.waveform_hover_ratio != ratio {
+                                this.waveform_hover_ratio = ratio;
+                                cx.notify();
+                            }
+                        });
+                    },
+                ))
+                .into_any_element();
         }
 
         let theme_icon = if is_dark(self.theme_mode, window.appearance()) {
@@ -1915,8 +2046,14 @@ impl Render for ShellView {
                                 .child(
                                     div()
                                         .id(("bm-del", bi))
+                                        .flex()
                                         .flex_shrink_0()
+                                        .items_center()
+                                        .justify_center()
+                                        .size(px(22.0))
+                                        .rounded_sm()
                                         .cursor_pointer()
+                                        .hover(|s| s.bg(palette.bg_sidebar))
                                         .on_click(move |_, _, cx| {
                                             cx.stop_propagation();
                                             let _ = cb_del.update(cx, |this, _| {
@@ -2057,6 +2194,7 @@ impl Render for ShellView {
         });
 
         let view_keys = cx.entity().downgrade();
+        let view_err_close = cx.entity().downgrade();
         div()
             .relative()
             .flex()
@@ -2065,89 +2203,7 @@ impl Render for ShellView {
             .bg(palette.bg_base)
             .text_color(palette.text_primary)
             .on_key_down(move |ev: &KeyDownEvent, window, cx| {
-                let ks = &ev.keystroke;
-                let _ = view_keys.update(cx, |this, cx| {
-                    if let Some(act) = this.rebinding_action.take() {
-                        let next_binding = KeyBinding::new(
-                            &ks.key,
-                            ks.modifiers.control,
-                            ks.modifiers.alt,
-                            ks.modifiers.shift,
-                            ks.modifiers.platform,
-                        );
-                        if let Some(slot) = this.shortcuts.iter_mut().find(|s| s.action == act) {
-                            slot.binding = next_binding;
-                        }
-                        this.send_cmd(CoreCommand::SetShortcuts(this.shortcuts.clone()));
-                        cx.notify();
-                        return;
-                    }
-                    let has_mod =
-                        ks.modifiers.control || ks.modifiers.alt || ks.modifiers.platform;
-                    if !has_mod && window.focused(cx).is_some() {
-                        return;
-                    }
-                    let Some(matched) = this
-                        .shortcuts
-                        .iter()
-                        .find(|s| {
-                            s.binding.key.eq_ignore_ascii_case(&ks.key)
-                                && s.binding.ctrl == ks.modifiers.control
-                                && s.binding.alt == ks.modifiers.alt
-                                && s.binding.shift == ks.modifiers.shift
-                                && s.binding.meta == ks.modifiers.platform
-                        })
-                        .map(|s| s.action)
-                    else {
-                        return;
-                    };
-                    match matched {
-                        ShortcutAction::PlayPause => this.send_cmd(CoreCommand::TogglePlayPause),
-                        ShortcutAction::NextTrack => this.send_cmd(CoreCommand::NextTrack),
-                        ShortcutAction::PrevTrack => this.send_cmd(CoreCommand::PrevTrack),
-                        ShortcutAction::GlobalSearch => {
-                            let inp = this.search_input.clone();
-                            inp.update(cx, |s, cx| s.focus(window, cx));
-                        }
-                        ShortcutAction::FilterView => {
-                            this.focus_open = !this.focus_open;
-                            cx.notify();
-                        }
-                        ShortcutAction::ToggleQueue => this.toggle_popover(ActivePopover::Queue, cx),
-                        ShortcutAction::ToggleNowPlaying => {
-                            let target = if this.route == Route::NowPlaying {
-                                Route::Home
-                            } else {
-                                Route::NowPlaying
-                            };
-                            this.navigate(target, cx);
-                        }
-                        ShortcutAction::NavBack => this.go_back(cx),
-                        ShortcutAction::NavForward => this.go_forward(cx),
-                        ShortcutAction::VolumeUp => {
-                            let v = (this.playback.volume + 0.05).min(1.0);
-                            this.send_cmd(CoreCommand::SetVolume(v));
-                        }
-                        ShortcutAction::VolumeDown => {
-                            let v = (this.playback.volume - 0.05).max(0.0);
-                            this.send_cmd(CoreCommand::SetVolume(v));
-                        }
-                        ShortcutAction::ToggleMute => this.send_cmd(CoreCommand::ToggleMute),
-                        ShortcutAction::ToggleSidebar => {
-                            let current = LayoutMetrics::from_viewport(
-                                window.viewport_size(),
-                                this.sidebar_override,
-                            )
-                            .sidebar_collapsed;
-                            this.sidebar_override = Some(!current);
-                            cx.notify();
-                        }
-                        ShortcutAction::ToggleSignalPath => {
-                            this.toggle_popover(ActivePopover::SignalPath, cx);
-                        }
-                        ShortcutAction::OpenSettings => this.navigate(Route::Settings, cx),
-                    }
-                });
+                let _ = view_keys.update(cx, |this, cx| this.handle_key_down(ev, window, cx));
             })
             .child(
                 TitleBar::new()
@@ -2319,15 +2375,47 @@ impl Render for ShellView {
                             .min_w_0()
                             .child(main_content)
                             .when_some(self.last_error.clone(), |el, err| {
+                                let v_err = view_err_close.clone();
                                 el.child(
                                     div()
+                                        .flex()
+                                        .flex_shrink_0()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_3()
                                         .px_6()
                                         .py_1p5()
+                                        .bg(palette.bg_sidebar)
                                         .border_t_1()
                                         .border_color(palette.border_subtle)
-                                        .text_xs()
-                                        .text_color(rgb(0xF04E58))
-                                        .child(format!("Error: {err}")),
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_xs()
+                                                .text_color(rgb(0xF04E58))
+                                                .child(format!("Error: {err}")),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("err-dismiss")
+                                                .flex()
+                                                .flex_shrink_0()
+                                                .items_center()
+                                                .justify_center()
+                                                .size(px(22.0))
+                                                .rounded_sm()
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(palette.bg_hover))
+                                                .on_click(move |_, _, cx| {
+                                                    let _ = v_err.update(cx, |this, cx| {
+                                                        this.last_error = None;
+                                                        cx.notify();
+                                                    });
+                                                })
+                                                .child(icon(IconName::X, 13.0, palette.text_secondary)),
+                                        ),
                                 )
                             }),
                     ),

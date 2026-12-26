@@ -93,6 +93,9 @@ pub fn render_artists(
                                     )
                                     .child(
                                         div()
+                                            .w_full()
+                                            .text_center()
+                                            .truncate()
                                             .text_xs()
                                             .text_color(palette.text_secondary)
                                             .child(format!("{} albums · {} tracks", a.album_count, a.track_count)),

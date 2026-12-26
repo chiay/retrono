@@ -35,9 +35,12 @@ pub fn render_tags(
                 .id(("tg-chip", i))
                 .flex()
                 .items_center()
-                .gap_1p5()
-                .px_3()
-                .py_1p5()
+                .max_w_full()
+                .overflow_hidden()
+                .gap_1()
+                .pl_3()
+                .pr_1()
+                .py_0p5()
                 .rounded_full()
                 .cursor_pointer()
                 .text_xs()
@@ -52,11 +55,29 @@ pub fn render_tags(
                         .hover(|s| s.bg(palette.bg_hover))
                 })
                 .on_click(move |_, w, cx| cb_sel(id, w, cx))
-                .child(format!("#{} ({})", tg.name, tg.item_count))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .child(format!("#{} ({})", tg.name, tg.item_count)),
+                )
                 .child(
                     div()
                         .id(("tg-del", i))
+                        .flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_center()
+                        .size(px(22.0))
+                        .rounded_full()
                         .cursor_pointer()
+                        .hover(|s| {
+                            s.bg(if active {
+                                rgba(0xFFFFFF33)
+                            } else {
+                                rgba(0x00000022)
+                            })
+                        })
                         .on_click(move |_, w, cx| {
                             cx.stop_propagation();
                             cb_del(id, w, cx);
@@ -92,17 +113,30 @@ pub fn render_tags(
             div()
                 .id(("tg-tr", i))
                 .flex()
+                .flex_shrink_0()
                 .items_center()
                 .justify_between()
+                .w_full()
+                .min_w_0()
+                .gap_3()
                 .px_3()
                 .py_1p5()
                 .rounded_sm()
                 .cursor_pointer()
                 .hover(|s| s.bg(palette.bg_hover))
                 .on_click(move |_, w, cx| cb(q.clone(), i, w, cx))
-                .child(div().text_sm().text_color(palette.text_primary).child(t.title.clone()))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_sm()
+                        .text_color(palette.text_primary)
+                        .child(t.title.clone()),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
                         .text_xs()
                         .text_color(palette.text_secondary)
                         .child(fmt_duration(t.duration_secs)),

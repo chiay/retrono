@@ -1,10 +1,11 @@
 use super::{artwork_box, empty_state};
-use crate::{icons::icon, theme::Palette};
+use crate::{icons::icon, layout::LayoutMetrics, theme::Palette};
 use gpui_kit::{assets::IconName, *};
 use retrono_core::ListenLaterItem;
 
 pub fn render_listen_later(
     items: &[ListenLaterItem],
+    layout: LayoutMetrics,
     palette: Palette,
     on_open_album: impl Fn(i64, &mut Window, &mut App) + Clone + 'static,
     on_remove: impl Fn(i64, &mut Window, &mut App) + Clone + 'static,
@@ -38,6 +39,7 @@ pub fn render_listen_later(
             div()
                 .id(("ll-item", idx))
                 .flex()
+                .flex_shrink_0()
                 .items_center()
                 .w_full()
                 .min_w_0()
@@ -102,7 +104,7 @@ pub fn render_listen_later(
         .flex_col()
         .flex_1()
         .min_h_0()
-        .p_6()
+        .p(px(layout.page_pad()))
         .gap_4()
         .child(
             div()

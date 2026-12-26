@@ -38,6 +38,7 @@ pub fn render_genres(
                     .border_color(palette.border_subtle)
                     .child(
                         div()
+                            .w_full()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(palette.text_primary)
@@ -46,6 +47,8 @@ pub fn render_genres(
                     )
                     .child(
                         div()
+                            .w_full()
+                            .truncate()
                             .text_xs()
                             .text_color(palette.text_secondary)
                             .child(format!("{} albums · {} tracks", g.album_count, g.track_count)),

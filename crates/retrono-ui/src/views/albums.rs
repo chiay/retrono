@@ -32,7 +32,9 @@ pub fn render_albums(
         .flex_col()
         .flex_1()
         .min_h_0()
-        .p(px(pad))
+        .px(px(pad))
+        .pb(px(pad))
+        .pt_2()
         .gap_4()
         .child(
             div()

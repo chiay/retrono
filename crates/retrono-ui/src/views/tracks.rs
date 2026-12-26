@@ -36,7 +36,9 @@ pub fn render_tracks(
         .flex_col()
         .flex_1()
         .min_h_0()
-        .p(px(pad))
+        .px(px(pad))
+        .pb(px(pad))
+        .pt_2()
         .gap_3()
         .child(
             div()

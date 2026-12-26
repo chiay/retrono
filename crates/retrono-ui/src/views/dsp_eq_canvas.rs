@@ -156,6 +156,7 @@ pub fn render_eq_canvas(
     .size_full();
 
     let on_drag_up = on_drag_state.clone();
+    let on_drag_up_out = on_drag_state.clone();
     let on_drag_down = on_drag_state.clone();
     let on_move_down = on_move_band.clone();
     div()
@@ -214,6 +215,9 @@ pub fn render_eq_canvas(
         .on_mouse_up(MouseButton::Left, move |_, window, cx| {
             on_drag_up(None, window, cx);
         })
+        .on_mouse_up_out(MouseButton::Left, move |_, window, cx| {
+            on_drag_up_out(None, window, cx);
+        })
         .on_scroll(move |ev, window, cx| {
             if let Some(band) = bands_q.get(selected_band) {
                 let dy = match ev.delta {
@@ -258,7 +262,7 @@ pub fn render_eq_canvas(
         .child(
             div()
                 .absolute()
-                .bottom_4()
+                .bottom_6()
                 .left_2()
                 .text_xs()
                 .text_color(palette.text_secondary)

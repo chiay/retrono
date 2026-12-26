@@ -181,7 +181,7 @@ pub fn render_now_playing(
         NowPlayingTab::Artist => info_panel(
             "Artist",
             track.artist.as_deref().unwrap_or("Unknown Artist"),
-            "Artist photography and graph relationships arrive with metadata enrichment in M5.",
+            "Open the artist page from your library to explore biographies, discography, and credits.",
             palette,
         )
         .into_any_element(),
@@ -229,13 +229,36 @@ pub fn render_now_playing(
                     }
                     col.into_any_element()
                 }
-                Some(lyr) if lyr.plain.is_some() => info_panel(
-                    "Lyrics",
-                    &track.title,
-                    "Plain lyrics loaded (click LRCLIB sync when online for timestamps).",
-                    palette,
-                )
-                .into_any_element(),
+                Some(lyr) if lyr.plain.as_deref().is_some_and(|s| !s.trim().is_empty()) => {
+                    let mut col = div()
+                        .id("np-plain-lyrics-scroll")
+                        .flex()
+                        .flex_col()
+                        .w_full()
+                        .max_w(px(620.0))
+                        .max_h(px(340.0))
+                        .overflow_y_scroll()
+                        .p_5()
+                        .gap_1p5()
+                        .rounded_lg()
+                        .bg(palette.bg_surface)
+                        .border_1()
+                        .border_color(palette.border_subtle);
+                    for line in lyr.plain.as_deref().unwrap_or("").lines() {
+                        col = col.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_sm()
+                                .text_color(palette.text_secondary)
+                                .child(if line.trim().is_empty() {
+                                    " ".to_string()
+                                } else {
+                                    line.to_string()
+                                }),
+                        );
+                    }
+                    col.into_any_element()
+                }
                 _ => info_panel(
                     "Lyrics",
                     &track.title,
@@ -321,10 +344,13 @@ pub fn render_now_playing(
                 .into_any_element()
             } else {
                 let mut col = div()
+                    .id("np-credits-scroll")
                     .flex()
                     .flex_col()
                     .w_full()
                     .max_w(px(560.0))
+                    .max_h(px(340.0))
+                    .overflow_y_scroll()
                     .p_5()
                     .gap_1p5()
                     .rounded_lg()
@@ -335,10 +361,28 @@ pub fn render_now_playing(
                     col = col.child(
                         div()
                             .flex()
+                            .flex_shrink_0()
+                            .items_center()
                             .justify_between()
+                            .w_full()
+                            .min_w_0()
+                            .gap_3()
                             .text_sm()
-                            .child(div().text_color(palette.text_primary).child(c.person_name.clone()))
-                            .child(div().text_xs().text_color(palette.text_secondary).child(c.role_name.clone())),
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(palette.text_primary)
+                                    .child(c.person_name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .text_color(palette.text_secondary)
+                                    .child(c.role_name.clone()),
+                            ),
                     );
                 }
                 col.into_any_element()
@@ -410,12 +454,17 @@ pub fn render_now_playing(
                             div()
                                 .text_sm()
                                 .text_color(palette.text_secondary)
-                                .child(format!(
-                                    "{} · {} · {}",
-                                    track.artist.as_deref().unwrap_or("Unknown Artist"),
-                                    track.album.as_deref().unwrap_or(""),
-                                    track.format.display_badge()
-                                )),
+                                .child(
+                                    [
+                                        track.artist.as_deref().unwrap_or("Unknown Artist"),
+                                        track.album.as_deref().unwrap_or(""),
+                                        &track.format.display_badge(),
+                                    ]
+                                    .into_iter()
+                                    .filter(|s| !s.trim().is_empty())
+                                    .collect::<Vec<_>>()
+                                    .join(" · "),
+                                ),
                         ),
                 ),
         )
@@ -433,9 +482,15 @@ pub fn render_display_mode(
 ) -> impl IntoElement {
     let stack = layout.viewport_w < 860.0;
     let dm_pad = if stack { 24.0 } else { 40.0 };
-    let dm_art_size = (layout.viewport_h - 240.0)
-        .min(layout.viewport_w * 0.36)
-        .clamp(180.0, 340.0);
+    let dm_art_size = if stack {
+        (layout.viewport_h - 260.0)
+            .min(layout.viewport_w * 0.42)
+            .clamp(140.0, 260.0)
+    } else {
+        (layout.viewport_h - 240.0)
+            .min(layout.viewport_w * 0.36)
+            .clamp(160.0, 340.0)
+    };
     let (title, artist, album, art, badge, wf) = match playback.current_track.as_ref() {
         Some(t) => (
             t.title.clone(),
@@ -454,17 +509,25 @@ pub fn render_display_mode(
             &[][..],
         ),
     };
+    let album_and_badge = [album.as_str(), badge.as_str()]
+        .into_iter()
+        .filter(|s| !s.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ");
 
     div()
         .flex()
         .flex_col()
         .size_full()
+        .overflow_hidden()
         .bg(palette.bg_base)
         .p(px(dm_pad))
+        .gap_4()
         .justify_between()
         .child(
             div()
                 .flex()
+                .flex_shrink_0()
                 .justify_end()
                 .child(
                     div()
@@ -490,42 +553,62 @@ pub fn render_display_mode(
         .child(
             div()
                 .flex()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .min_w_0()
                 .when(stack, |el| el.flex_col())
                 .items_center()
                 .justify_center()
-                .gap(px(if stack { 24.0 } else { 40.0 }))
+                .gap(px(if stack { 20.0 } else { 40.0 }))
                 .child(artwork_box(art, dm_art_size, false, palette))
                 .child(
                     div()
                         .flex()
                         .flex_col()
-                        .when(stack, |el| el.items_center())
-                        .gap_2()
+                        .when(!stack, |el| el.flex_1())
+                        .when(stack, |el| el.w_full().items_center())
+                        .min_w_0()
                         .max_w(px(560.0))
+                        .gap_2()
                         .child(
                             div()
+                                .w_full()
+                                .when(stack, |e| e.text_center())
+                                .truncate()
                                 .text_3xl()
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(palette.text_primary)
                                 .child(title),
                         )
-                        .child(
-                            div()
-                                .text_xl()
-                                .text_color(palette.text_secondary)
-                                .child(artist),
-                        )
-                        .child(
-                            div()
-                                .text_base()
-                                .text_color(palette.text_secondary)
-                                .child(format!("{album} · {badge}")),
-                        ),
+                        .when(!artist.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .w_full()
+                                    .when(stack, |e| e.text_center())
+                                    .truncate()
+                                    .text_xl()
+                                    .text_color(palette.text_secondary)
+                                    .child(artist),
+                            )
+                        })
+                        .when(!album_and_badge.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .w_full()
+                                    .when(stack, |e| e.text_center())
+                                    .truncate()
+                                    .text_base()
+                                    .text_color(palette.text_secondary)
+                                    .child(album_and_badge),
+                            )
+                        }),
                 ),
         )
         .child(
             div()
                 .flex()
+                .flex_shrink_0()
                 .items_center()
                 .w_full()
                 .gap_4()

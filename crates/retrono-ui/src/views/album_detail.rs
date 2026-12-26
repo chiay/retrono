@@ -167,7 +167,8 @@ pub fn render_album_detail(
                         .items_center()
                         .w_full()
                         .min_w_0()
-                        .h(px(38.0))
+                        .min_h(px(38.0))
+                        .py_1p5()
                         .px_3()
                         .gap_3()
                         .rounded_sm()
@@ -228,6 +229,8 @@ pub fn render_album_detail(
                         )
                         .child(
                             div()
+                                .w(px(44.0))
+                                .text_right()
                                 .flex_shrink_0()
                                 .text_xs()
                                 .text_color(palette.text_secondary)
@@ -577,6 +580,9 @@ pub fn render_album_detail(
                         tg_row = tg_row.child(
                             div()
                                 .id(("ad-tg", ti))
+                                .max_w_full()
+                                .overflow_hidden()
+                                .truncate()
                                 .px_2()
                                 .py_0p5()
                                 .rounded_full()
@@ -606,6 +612,9 @@ pub fn render_album_detail(
                         w_row = w_row.child(
                             div()
                                 .id(("ad-wk", wi))
+                                .max_w_full()
+                                .overflow_hidden()
+                                .truncate()
                                 .px_2p5()
                                 .py_1()
                                 .rounded_md()

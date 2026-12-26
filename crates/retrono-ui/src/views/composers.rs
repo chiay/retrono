@@ -1,10 +1,11 @@
 use super::empty_state;
-use crate::{icons::icon, theme::Palette};
+use crate::{icons::icon, layout::LayoutMetrics, theme::Palette};
 use gpui_kit::{assets::IconName, *};
 use retrono_core::ComposerSummary;
 
 pub fn render_composers(
     composers: &[ComposerSummary],
+    layout: LayoutMetrics,
     palette: Palette,
     on_open_artist: impl Fn(i64, &mut Window, &mut App) + Clone + 'static,
 ) -> impl IntoElement {
@@ -33,8 +34,12 @@ pub fn render_composers(
             div()
                 .id(("comp-row", i))
                 .flex()
+                .flex_shrink_0()
                 .items_center()
                 .justify_between()
+                .w_full()
+                .min_w_0()
+                .gap_3()
                 .p_3()
                 .rounded_md()
                 .bg(palette.bg_surface)
@@ -46,11 +51,20 @@ pub fn render_composers(
                 .child(
                     div()
                         .flex()
+                        .flex_1()
+                        .min_w_0()
                         .items_center()
                         .gap_2p5()
-                        .child(icon(IconName::PenTool, 15.0, palette.accent_primary))
                         .child(
                             div()
+                                .flex_shrink_0()
+                                .child(icon(IconName::PenTool, 15.0, palette.accent_primary)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
                                 .text_sm()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(palette.text_primary)
@@ -59,6 +73,7 @@ pub fn render_composers(
                 )
                 .child(
                     div()
+                        .flex_shrink_0()
                         .text_xs()
                         .text_color(palette.text_secondary)
                         .child(format!(
@@ -74,7 +89,7 @@ pub fn render_composers(
         .flex_col()
         .flex_1()
         .min_h_0()
-        .p_6()
+        .p(px(layout.page_pad()))
         .gap_4()
         .child(
             div()
