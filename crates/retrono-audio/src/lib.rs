@@ -129,6 +129,21 @@ impl AudioEngine {
         self.start_track(first);
     }
 
+    pub fn open_slice(&mut self, paths: &[PathBuf]) {
+        let Some((first, rest)) = paths.split_first() else {
+            return;
+        };
+        self.queue.clear();
+        self.queue.extend(rest.iter().cloned());
+        self.unshuffled_queue = None;
+        if self.shuffle {
+            let orig = self.queue.clone();
+            shuffle_deque(&mut self.queue);
+            self.unshuffled_queue = Some(orig);
+        }
+        self.start_track(first.clone());
+    }
+
     pub fn queue_next(&mut self, path: PathBuf) {
         self.queue.push_back(path.clone());
         if let Some(pipeline) = &self.pipeline {

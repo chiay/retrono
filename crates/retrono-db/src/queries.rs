@@ -6,8 +6,9 @@ use retrono_core::{
     StorageRoot, TrackAnalysis, TrackRow, UserStateSnapshot,
 };
 use rusqlite::{Connection, OptionalExtension, params};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub fn stats(conn: &Connection) -> CoreResult<LibraryStats> {
     let albums: i64 = conn
@@ -743,11 +744,51 @@ pub fn snapshot(conn: &Connection) -> CoreResult<LibrarySnapshot> {
         stats: stats(conn)?,
         roots: list_roots(conn)?,
         recent_albums: list_recent_albums(conn, 12)?,
-        albums: list_albums(conn)?,
-        tracks: list_tracks(conn, 50_000)?,
-        artists: list_artists(conn)?,
+        albums: Arc::from(list_albums(conn)?),
+        tracks: Arc::from(list_tracks(conn, 50_000)?),
+        artists: Arc::from(list_artists(conn)?),
         genres: list_genres(conn)?,
     })
+}
+
+pub fn list_file_ids_and_paths(conn: &Connection) -> CoreResult<Vec<(i64, String)>> {
+    let mut stmt = conn.prepare("SELECT id, path FROM files").map_err(db_err)?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+        .map_err(db_err)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(db_err)
+}
+
+pub fn count_orphaned_albums(conn: &Connection) -> CoreResult<usize> {
+    conn.query_row(
+        "SELECT COUNT(*) FROM albums a
+         WHERE NOT EXISTS (SELECT 1 FROM tracks t WHERE t.album_id = a.id)",
+        [],
+        |r| r.get::<_, i64>(0),
+    )
+    .map(|v| v as usize)
+    .map_err(db_err)
+}
+
+pub fn list_referenced_artwork(conn: &Connection) -> CoreResult<HashSet<PathBuf>> {
+    let mut referenced = HashSet::new();
+    let mut stmt = conn
+        .prepare("SELECT artwork_path, artwork_large_path FROM albums")
+        .map_err(db_err)?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?))
+        })
+        .map_err(db_err)?;
+    for row in rows.flatten() {
+        if let Some(p) = row.0 {
+            referenced.insert(PathBuf::from(p));
+        }
+        if let Some(p) = row.1 {
+            referenced.insert(PathBuf::from(p));
+        }
+    }
+    Ok(referenced)
 }
 
 pub fn track_analysis_by_path(conn: &Connection, path: &Path) -> CoreResult<Option<TrackAnalysis>> {

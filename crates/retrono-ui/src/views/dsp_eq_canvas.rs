@@ -2,8 +2,26 @@ use crate::theme::Palette;
 use gpui_kit::*;
 use retrono_core::PeQBand;
 use retrono_dsp::biquad::combined_response_db;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+
+struct EqCurveCache {
+    bands: Vec<PeQBand>,
+    preamp_bits: u64,
+    cols: usize,
+    ratios: Vec<f32>,
+}
+
+thread_local! {
+    static EQ_CURVE_CACHE: RefCell<EqCurveCache> = const {
+        RefCell::new(EqCurveCache {
+            bands: Vec::new(),
+            preamp_bits: 0,
+            cols: 0,
+            ratios: Vec::new(),
+        })
+    };
+}
 
 const MIN_FREQ: f64 = 20.0;
 const MAX_FREQ: f64 = 20_000.0;
@@ -95,31 +113,46 @@ pub fn render_eq_canvas(
                 ));
             }
 
-            // Combined frequency response curve + shaded area
+            // Combined frequency response curve + shaded area (memoized by bands, preamp_db, and width)
             let zero_y = oy + h * 0.5;
             let step = 2.0f32;
             let cols = (w / step).floor().max(1.0) as usize;
-            for i in 0..cols {
-                let rx = (i as f32 + 0.5) / cols as f32;
-                let freq = ratio_to_freq(rx);
-                let db = combined_response_db(&bands_rc, preamp_db, freq, 48_000.0);
-                let y = oy + db_to_ratio(db) * h;
-                let x = ox + i as f32 * step;
+            let preamp_bits = preamp_db.to_bits();
+            EQ_CURVE_CACHE.with(|cell| {
+                let mut cache = cell.borrow_mut();
+                if cache.cols != cols || cache.preamp_bits != preamp_bits || cache.bands != *bands_rc {
+                    cache.bands.clear();
+                    cache.bands.extend_from_slice(&bands_rc);
+                    cache.preamp_bits = preamp_bits;
+                    cache.cols = cols;
+                    cache.ratios.clear();
+                    cache.ratios.reserve(cols);
+                    for i in 0..cols {
+                        let rx = (i as f32 + 0.5) / cols as f32;
+                        let freq = ratio_to_freq(rx);
+                        let db = combined_response_db(&bands_rc, preamp_db, freq, 48_000.0);
+                        cache.ratios.push(db_to_ratio(db));
+                    }
+                }
+                for (i, &ry) in cache.ratios.iter().enumerate() {
+                    let y = oy + ry * h;
+                    let x = ox + i as f32 * step;
 
-                let (top, bar_h) = if y < zero_y {
-                    (y, (zero_y - y).max(1.0))
-                } else {
-                    (zero_y, (y - zero_y).max(1.0))
-                };
-                window.paint_quad(fill(
-                    Bounds::new(point(px(x), px(top)), size(px(step), px(bar_h))),
-                    fill_col,
-                ));
-                window.paint_quad(fill(
-                    Bounds::new(point(px(x), px(y - 1.25)), size(px(step + 0.5), px(2.5))),
-                    accent,
-                ));
-            }
+                    let (top, bar_h) = if y < zero_y {
+                        (y, (zero_y - y).max(1.0))
+                    } else {
+                        (zero_y, (y - zero_y).max(1.0))
+                    };
+                    window.paint_quad(fill(
+                        Bounds::new(point(px(x), px(top)), size(px(step), px(bar_h))),
+                        fill_col,
+                    ));
+                    window.paint_quad(fill(
+                        Bounds::new(point(px(x), px(y - 1.25)), size(px(step + 0.5), px(2.5))),
+                        accent,
+                    ));
+                }
+            });
 
             // Band handle nodes
             for (idx, band) in bands_rc.iter().enumerate() {

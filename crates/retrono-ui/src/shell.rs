@@ -44,18 +44,19 @@ use gpui_kit::{
     *,
 };
 use retrono_core::{
-    AlbumDetail, AlbumIdentificationCandidate, AlbumSummary, ArtistDetail, ArtistSummary,
-    BackupInfo, CoreCommand, CoreEvent, DeviceInfo, DspConfig, DspPreset, DspStageKind,
-    FocusFacet, FocusLogic, FocusQuery, FocusResult, FolderEntry, GraphStateSnapshot, KeyBinding,
-    LibraryCleanupReport, LibrarySnapshot, NetworkSettings, NowPlayingEnrichment, OpraProfile,
-    PlayActionPrefs, PlaybackState, QueueSnapshot, RadioStation, Route, SearchResults,
-    ServerStatus, ShortcutAction, ShortcutBinding, ThemeMode, TrackRow, TrackTagEdit,
-    UserStateSnapshot, VolumeLevelingConfig, WorkDetail, ZonesSnapshot, default_shortcuts,
+    AlbumDetail, AlbumIdentificationCandidate, AlbumSummary, ArtistDetail, BackupInfo,
+    ComposerSummary, CoreCommand, CoreEvent, DeviceInfo, DspConfig, DspPreset, DspStageKind,
+    FocusFacet, FocusLogic, FocusQuery, FocusResult, FolderEntry, GenreSummary,
+    GraphStateSnapshot, HistoryEntry, KeyBinding, LibraryCleanupReport, LibrarySnapshot,
+    NetworkSettings, NowPlayingEnrichment, OpraProfile, PlayActionPrefs, PlaybackState,
+    QueueSnapshot, RadioStation, Route, SearchResults, ServerStatus, ShortcutAction,
+    ShortcutBinding, ThemeMode, TrackRow, TrackTagEdit, UserStateSnapshot, VolumeLevelingConfig,
+    WorkDetail, WorkSummary, ZonesSnapshot, default_shortcuts,
 };
 use retrono_server::CoreHandle;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActivePopover {
@@ -233,6 +234,195 @@ impl Render for StatusBadgeEntity {
     }
 }
 
+struct DspLiveBadgeEntity {
+    processing_speed: Option<f32>,
+    clipping: bool,
+    theme_mode: ThemeMode,
+}
+
+impl Render for DspLiveBadgeEntity {
+    fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::for_mode(self.theme_mode, window.appearance());
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .when_some(self.processing_speed, |el, speed| {
+                el.child(
+                    div()
+                        .px_2p5()
+                        .py_1()
+                        .rounded_md()
+                        .bg(palette.bg_surface)
+                        .border_1()
+                        .border_color(palette.border_subtle)
+                        .text_xs()
+                        .text_color(palette.text_secondary)
+                        .child(format!("Speed: {speed:.1}x")),
+                )
+            })
+            .when(self.clipping, |el| {
+                el.child(
+                    div()
+                        .px_2p5()
+                        .py_1()
+                        .rounded_md()
+                        .bg(palette.error_bg)
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(0xFFFFFF))
+                        .child("CLIPPING"),
+                )
+            })
+    }
+}
+
+struct NowPlayingEntity {
+    shell: WeakEntity<ShellView>,
+    cmd_tx: flume::Sender<CoreCommand>,
+    playback: PlaybackState,
+    enrichment: Option<NowPlayingEnrichment>,
+    tab: NowPlayingTab,
+    hover_ratio: Option<f32>,
+    display_mode: bool,
+    theme_mode: ThemeMode,
+}
+
+impl Render for NowPlayingEntity {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::for_mode(self.theme_mode, window.appearance());
+        let vw = f32::from(window.viewport_size().width);
+        let vh = f32::from(window.viewport_size().height);
+        let sidebar_override = if self.display_mode { Some(false) } else { None };
+        let layout = LayoutMetrics::from_dims(vw, vh, sidebar_override);
+
+        let cmd_seek = self.cmd_tx.clone();
+        let self_hov = cx.entity().downgrade();
+        let sh_nav = self.shell.clone();
+
+        if self.display_mode {
+            return render_display_mode(
+                &self.playback,
+                self.hover_ratio,
+                layout,
+                palette,
+                move |_, cx| {
+                    let _ = sh_nav.update(cx, |this, cx| this.go_back(cx));
+                },
+                move |secs, _, _| {
+                    let _ = cmd_seek.send(CoreCommand::Seek(secs));
+                },
+                move |ratio, _, cx| {
+                    let _ = self_hov.update(cx, |this, cx| {
+                        if this.hover_ratio != ratio {
+                            this.hover_ratio = ratio;
+                            cx.notify();
+                        }
+                    });
+                },
+            )
+            .into_any_element();
+        }
+
+        let self_tab = cx.entity().downgrade();
+        render_now_playing(
+            &self.playback,
+            self.enrichment.as_ref(),
+            self.tab,
+            self.hover_ratio,
+            layout,
+            palette,
+            move |tab, _, cx| {
+                let _ = self_tab.update(cx, |this, cx| {
+                    this.tab = tab;
+                    cx.notify();
+                });
+            },
+            move |_, cx| {
+                let _ = sh_nav.update(cx, |this, cx| this.navigate(Route::DisplayMode, cx));
+            },
+            move |secs, _, _| {
+                let _ = cmd_seek.send(CoreCommand::Seek(secs));
+            },
+            move |ratio, _, cx| {
+                let _ = self_hov.update(cx, |this, cx| {
+                    if this.hover_ratio != ratio {
+                        this.hover_ratio = ratio;
+                        cx.notify();
+                    }
+                });
+            },
+        )
+        .into_any_element()
+    }
+}
+
+struct VolumePopoverEntity {
+    shell: WeakEntity<ShellView>,
+    cmd_tx: flume::Sender<CoreCommand>,
+    playback: PlaybackState,
+    dragging: bool,
+    last_sent_at: Option<Instant>,
+    pending_vol: Option<f32>,
+    theme_mode: ThemeMode,
+}
+
+impl Render for VolumePopoverEntity {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::for_mode(self.theme_mode, window.appearance());
+        let self_set = cx.entity().downgrade();
+        let self_drag = cx.entity().downgrade();
+        let cmd_mute = self.cmd_tx.clone();
+        let sh_close = self.shell.clone();
+
+        render_volume_popover(
+            &self.playback,
+            self.dragging,
+            palette,
+            move |vol, _, cx| {
+                let _ = self_set.update(cx, |this, cx| {
+                    let clamped = vol.clamp(0.0, 1.0);
+                    this.playback.volume = clamped;
+                    let should_send = !this.dragging
+                        || this
+                            .last_sent_at
+                            .is_none_or(|t| t.elapsed() >= Duration::from_millis(33));
+                    if should_send {
+                        this.last_sent_at = Some(Instant::now());
+                        this.pending_vol = None;
+                        let _ = this.cmd_tx.send(CoreCommand::SetVolume(clamped));
+                    } else {
+                        this.pending_vol = Some(clamped);
+                    }
+                    cx.notify();
+                });
+            },
+            move |drag, _, cx| {
+                let _ = self_drag.update(cx, |this, cx| {
+                    if !drag {
+                        if let Some(v) = this.pending_vol.take() {
+                            this.last_sent_at = Some(Instant::now());
+                            let _ = this.cmd_tx.send(CoreCommand::SetVolume(v));
+                        }
+                    }
+                    if this.dragging != drag {
+                        this.dragging = drag;
+                        cx.notify();
+                    }
+                });
+            },
+            move |_, _| {
+                let _ = cmd_mute.send(CoreCommand::ToggleMute);
+            },
+            move |_, cx| {
+                let _ = sh_close.update(cx, |this, cx| {
+                    this.toggle_popover(ActivePopover::None, cx);
+                });
+            },
+        )
+    }
+}
+
 pub struct ShellView {
     core: CoreHandle,
     route: Route,
@@ -247,10 +437,13 @@ pub struct ShellView {
     server_status: ServerStatus,
     device_filter: DeviceBackendFilter,
     library: LibrarySnapshot,
-    tracks_arc: Arc<[TrackRow]>,
     track_paths_arc: Arc<[PathBuf]>,
-    albums_arc: Arc<[AlbumSummary]>,
-    artists_arc: Arc<[ArtistSummary]>,
+    genres_arc: Arc<[GenreSummary]>,
+    composers_arc: Arc<[ComposerSummary]>,
+    works_arc: Arc<[WorkSummary]>,
+    history_arc: Arc<[HistoryEntry]>,
+    folder_entries_arc: Arc<[FolderEntry]>,
+    tagged_tracks_arc: Arc<[TrackRow]>,
     queue: QueueSnapshot,
     user_state: UserStateSnapshot,
     dsp_config: DspConfig,
@@ -266,18 +459,18 @@ pub struct ShellView {
     focus_open: bool,
     focus_query: FocusQuery,
     focus_result: Option<FocusResult>,
+    focus_albums_arc: Arc<[AlbumSummary]>,
+    focus_tracks_arc: Arc<[TrackRow]>,
+    focus_paths_arc: Arc<[PathBuf]>,
     work_detail: Option<WorkDetail>,
     selected_tag_id: Option<i64>,
     tagged_albums: Vec<AlbumSummary>,
-    tagged_tracks: Vec<TrackRow>,
     new_tag_input: Entity<InputState>,
     radio_search_input: Entity<InputState>,
     radio_directory: Vec<RadioStation>,
-    np_enrichment: Option<NowPlayingEnrichment>,
     album_detail: Option<AlbumDetail>,
     artist_detail: Option<ArtistDetail>,
     folder_current: Option<PathBuf>,
-    folder_entries: Vec<FolderEntry>,
     search_input: Entity<InputState>,
     search_results: SearchResults,
     scanning: bool,
@@ -286,11 +479,8 @@ pub struct ShellView {
     analyzing: bool,
     analyzed_files: u64,
     analysis_total: u64,
-    waveform_hover_ratio: Option<f32>,
-    now_playing_tab: NowPlayingTab,
     sleep_idx: usize,
     popover: ActivePopover,
-    vol_dragging: bool,
     last_error: Option<String>,
     shortcuts: Vec<ShortcutBinding>,
     rebinding_action: Option<ShortcutAction>,
@@ -305,10 +495,24 @@ pub struct ShellView {
     tag_genre_input: Entity<InputState>,
     playbar_entity: Entity<PlaybarEntity>,
     status_entity: Entity<StatusBadgeEntity>,
+    dsp_badge_entity: Entity<DspLiveBadgeEntity>,
+    now_playing_entity: Entity<NowPlayingEntity>,
+    volume_entity: Entity<VolumePopoverEntity>,
     focus_handle: FocusHandle,
     albums_scroll: UniformListScrollHandle,
     artists_scroll: UniformListScrollHandle,
     tracks_scroll: UniformListScrollHandle,
+    compositions_scroll: UniformListScrollHandle,
+    composers_scroll: UniformListScrollHandle,
+    genres_scroll: UniformListScrollHandle,
+    folders_scroll: UniformListScrollHandle,
+    playlists_scroll: UniformListScrollHandle,
+    history_scroll: UniformListScrollHandle,
+    tags_tracks_scroll: UniformListScrollHandle,
+    search_tracks_scroll: UniformListScrollHandle,
+    radio_dir_scroll: UniformListScrollHandle,
+    queue_upcoming_scroll: UniformListScrollHandle,
+    opra_scroll: UniformListScrollHandle,
     media_controls: OsMediaControls,
     _event_task: Task<()>,
     _search_sub: Subscription,
@@ -316,6 +520,7 @@ pub struct ShellView {
     _radio_sub: Subscription,
     _tag_sub: Subscription,
     _search_debounce: Option<Task<()>>,
+    _opra_debounce: Option<Task<()>>,
 }
 
 impl ShellView {
@@ -327,10 +532,21 @@ impl ShellView {
         let albums_scroll = UniformListScrollHandle::new();
         let artists_scroll = UniformListScrollHandle::new();
         let tracks_scroll = UniformListScrollHandle::new();
+        let compositions_scroll = UniformListScrollHandle::new();
+        let composers_scroll = UniformListScrollHandle::new();
+        let genres_scroll = UniformListScrollHandle::new();
+        let folders_scroll = UniformListScrollHandle::new();
+        let playlists_scroll = UniformListScrollHandle::new();
+        let history_scroll = UniformListScrollHandle::new();
+        let tags_tracks_scroll = UniformListScrollHandle::new();
+        let search_tracks_scroll = UniformListScrollHandle::new();
+        let radio_dir_scroll = UniformListScrollHandle::new();
+        let queue_upcoming_scroll = UniformListScrollHandle::new();
+        let opra_scroll = UniformListScrollHandle::new();
 
         let shell_weak = cx.entity().downgrade();
         let playbar_entity = cx.new(|_| PlaybarEntity {
-            shell: shell_weak,
+            shell: shell_weak.clone(),
             cmd_tx: core.cmd_tx.clone(),
             playback: PlaybackState::default(),
             hover_ratio: None,
@@ -347,6 +563,30 @@ impl ShellView {
             analyzing: false,
             analyzed_files: 0,
             analysis_total: 0,
+            theme_mode,
+        });
+        let dsp_badge_entity = cx.new(|_| DspLiveBadgeEntity {
+            processing_speed: None,
+            clipping: false,
+            theme_mode,
+        });
+        let now_playing_entity = cx.new(|_| NowPlayingEntity {
+            shell: shell_weak.clone(),
+            cmd_tx: core.cmd_tx.clone(),
+            playback: PlaybackState::default(),
+            enrichment: None,
+            tab: NowPlayingTab::AlbumArt,
+            hover_ratio: None,
+            display_mode: false,
+            theme_mode,
+        });
+        let volume_entity = cx.new(|_| VolumePopoverEntity {
+            shell: shell_weak,
+            cmd_tx: core.cmd_tx.clone(),
+            playback: PlaybackState::default(),
+            dragging: false,
+            last_sent_at: None,
+            pending_vol: None,
             theme_mode,
         });
 
@@ -384,10 +624,22 @@ impl ShellView {
         let tag_year_input = cx.new(|cx| InputState::new(window, cx).placeholder("Year"));
         let tag_genre_input = cx.new(|cx| InputState::new(window, cx).placeholder("Genre"));
         let cmd_opra = core.cmd_tx.clone();
-        let opra_sub = cx.subscribe(&opra_search_input, move |_, state, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change | InputEvent::PressEnter { .. }) {
-                let q = state.read(cx).value().to_string();
-                let _ = cmd_opra.send(CoreCommand::SearchOpra(q));
+        let opra_sub = cx.subscribe(&opra_search_input, move |this, state, event: &InputEvent, cx| {
+            match event {
+                InputEvent::Change => {
+                    let q = state.read(cx).value().to_string();
+                    let tx = cmd_opra.clone();
+                    this._opra_debounce = Some(cx.spawn(async move |_, cx| {
+                        cx.background_executor().timer(Duration::from_millis(120)).await;
+                        let _ = tx.send(CoreCommand::SearchOpra(q));
+                    }));
+                }
+                InputEvent::PressEnter { .. } => {
+                    this._opra_debounce = None;
+                    let q = state.read(cx).value().to_string();
+                    let _ = cmd_opra.send(CoreCommand::SearchOpra(q));
+                }
+                _ => {}
             }
         });
         let cmd_radio = core.cmd_tx.clone();
@@ -417,18 +669,128 @@ impl ShellView {
                         match event {
                             CoreEvent::PlaybackUpdated(state) => {
                                 view.media_controls.sync(&state);
+                                let spd = state.signal_path.processing_speed;
+                                let clip = state.signal_path.clipping;
                                 view.playbar_entity.update(cx, |pb, cx| {
                                     pb.playback = state.clone();
                                     cx.notify();
                                 });
+                                view.dsp_badge_entity.update(cx, |b, cx| {
+                                    if b.processing_speed != spd || b.clipping != clip {
+                                        b.processing_speed = spd;
+                                        b.clipping = clip;
+                                        cx.notify();
+                                    }
+                                });
+                                if matches!(view.route, Route::NowPlaying | Route::DisplayMode) {
+                                    view.now_playing_entity.update(cx, |np, cx| {
+                                        np.playback = state.clone();
+                                        np.display_mode = view.route == Route::DisplayMode;
+                                        cx.notify();
+                                    });
+                                } else {
+                                    view.now_playing_entity.update(cx, |np, _| {
+                                        np.playback = state.clone();
+                                    });
+                                }
+                                if view.popover == ActivePopover::Volume {
+                                    view.volume_entity.update(cx, |vp, cx| {
+                                        if !vp.dragging {
+                                            vp.playback = state.clone();
+                                            cx.notify();
+                                        }
+                                    });
+                                } else {
+                                    view.volume_entity.update(cx, |vp, _| {
+                                        vp.playback = state.clone();
+                                    });
+                                }
                                 view.playback = state;
-                                // Avoid re-rendering the entire library view on every 250 ms tick.
+                                // Never re-render the shell on playback ticks unless SignalPath popover is open.
+                                notify_shell = view.popover == ActivePopover::SignalPath;
+                            }
+                            CoreEvent::PlaybackPositionUpdated {
+                                position_secs,
+                                processing_speed,
+                                clipping,
+                            } => {
+                                view.playback.position_secs = position_secs;
+                                view.playback.signal_path.processing_speed = processing_speed;
+                                view.playback.signal_path.clipping = clipping;
+                                view.playbar_entity.update(cx, |pb, cx| {
+                                    pb.playback.position_secs = position_secs;
+                                    pb.playback.signal_path.processing_speed = processing_speed;
+                                    pb.playback.signal_path.clipping = clipping;
+                                    cx.notify();
+                                });
+                                if view.route == Route::Dsp {
+                                    view.dsp_badge_entity.update(cx, |b, cx| {
+                                        if b.processing_speed != processing_speed || b.clipping != clipping {
+                                            b.processing_speed = processing_speed;
+                                            b.clipping = clipping;
+                                            cx.notify();
+                                        }
+                                    });
+                                }
+                                if matches!(view.route, Route::NowPlaying | Route::DisplayMode) {
+                                    view.now_playing_entity.update(cx, |np, cx| {
+                                        np.playback.position_secs = position_secs;
+                                        np.playback.signal_path.processing_speed = processing_speed;
+                                        np.playback.signal_path.clipping = clipping;
+                                        cx.notify();
+                                    });
+                                }
+                                notify_shell = false;
+                            }
+                            CoreEvent::StatsUpdated(stats) => {
+                                view.library.stats = stats;
+                                notify_shell = matches!(view.route, Route::Home | Route::Settings);
+                            }
+                            CoreEvent::TrackUpdated(row) => {
+                                let tid = row.id;
+                                if let Some(pos) = view.library.tracks.iter().position(|t| t.id == tid) {
+                                    let mut next = view.library.tracks.to_vec();
+                                    next[pos] = row.clone();
+                                    view.library.tracks = Arc::from(next);
+                                }
+                                if let Some(pos) = view.focus_tracks_arc.iter().position(|t| t.id == tid) {
+                                    let mut next = view.focus_tracks_arc.to_vec();
+                                    next[pos] = row.clone();
+                                    view.focus_tracks_arc = Arc::from(next);
+                                }
+                                if let Some(ref mut ad) = view.album_detail {
+                                    if let Some(t) = ad.tracks.iter_mut().find(|t| t.id == tid) {
+                                        *t = row.clone();
+                                    }
+                                }
+                                if let Some(ref mut art) = view.artist_detail {
+                                    if let Some(t) = art.tracks.iter_mut().find(|t| t.id == tid) {
+                                        *t = row;
+                                    }
+                                }
                                 notify_shell = matches!(
                                     view.route,
-                                    Route::NowPlaying | Route::DisplayMode | Route::Dsp
-                                ) || matches!(
-                                    view.popover,
-                                    ActivePopover::SignalPath | ActivePopover::Volume
+                                    Route::Tracks | Route::AlbumDetail(_) | Route::ArtistDetail(_)
+                                );
+                            }
+                            CoreEvent::AlbumSummaryUpdated(summary) => {
+                                let aid = summary.id;
+                                if let Some(pos) = view.library.albums.iter().position(|a| a.id == aid) {
+                                    let mut next = view.library.albums.to_vec();
+                                    next[pos] = summary.clone();
+                                    view.library.albums = Arc::from(next);
+                                }
+                                if let Some(a) = view.library.recent_albums.iter_mut().find(|a| a.id == aid) {
+                                    *a = summary.clone();
+                                }
+                                if let Some(pos) = view.focus_albums_arc.iter().position(|a| a.id == aid) {
+                                    let mut next = view.focus_albums_arc.to_vec();
+                                    next[pos] = summary;
+                                    view.focus_albums_arc = Arc::from(next);
+                                }
+                                notify_shell = matches!(
+                                    view.route,
+                                    Route::Home | Route::Albums | Route::AlbumDetail(_)
                                 );
                             }
                             CoreEvent::DspConfigUpdated { config, presets } => {
@@ -439,6 +801,7 @@ impl ShellView {
                                 });
                                 view.dsp_config = config;
                                 view.dsp_presets = presets;
+                                notify_shell = view.route == Route::Dsp;
                             }
                             CoreEvent::OpraCatalogUpdated {
                                 syncing,
@@ -448,11 +811,31 @@ impl ShellView {
                                 view.opra_syncing = syncing;
                                 view.opra_total = total;
                                 view.opra_results = results;
+                                notify_shell = view.route == Route::Dsp;
                             }
                             CoreEvent::GraphStateUpdated(graph) => {
+                                view.composers_arc = Arc::from(graph.composers.as_slice());
+                                view.works_arc = Arc::from(graph.works.as_slice());
                                 view.graph = graph;
+                                notify_shell = matches!(
+                                    view.route,
+                                    Route::Home
+                                        | Route::Albums
+                                        | Route::Tracks
+                                        | Route::Compositions
+                                        | Route::Composers
+                                        | Route::Tags
+                                        | Route::LiveRadio
+                                        | Route::Playlists
+                                        | Route::Settings
+                                ) || view.popover == ActivePopover::Bookmarks;
                             }
                             CoreEvent::FocusResultsLoaded(res) => {
+                                view.focus_albums_arc = Arc::from(res.albums.as_slice());
+                                view.focus_tracks_arc = Arc::from(res.tracks.as_slice());
+                                view.focus_paths_arc = Arc::from(
+                                    res.tracks.iter().map(|t| t.path.clone()).collect::<Vec<_>>(),
+                                );
                                 view.focus_result = Some(res);
                             }
                             CoreEvent::WorkDetailLoaded(detail) => {
@@ -465,15 +848,26 @@ impl ShellView {
                             } => {
                                 view.selected_tag_id = Some(tag_id);
                                 view.tagged_albums = albums;
-                                view.tagged_tracks = tracks;
+                                view.tagged_tracks_arc = Arc::from(tracks);
                             }
                             CoreEvent::RadioDirectoryLoaded(stations) => {
                                 view.radio_directory = stations;
+                                notify_shell = view.route == Route::LiveRadio;
                             }
                             CoreEvent::NowPlayingEnriched(enr) => {
-                                view.np_enrichment = Some(enr);
+                                view.now_playing_entity.update(cx, |np, cx| {
+                                    np.enrichment = Some(enr);
+                                    if view.route == Route::NowPlaying {
+                                        cx.notify();
+                                    }
+                                });
+                                notify_shell = false;
                             }
-                            CoreEvent::DevicesUpdated(devices) => view.devices = devices,
+                            CoreEvent::DevicesUpdated(devices) => {
+                                view.devices = devices;
+                                notify_shell = view.route == Route::Settings
+                                    || view.popover == ActivePopover::Devices;
+                            }
                             CoreEvent::ZonesUpdated(zones) => {
                                 let extra = zones
                                     .zones
@@ -494,22 +888,30 @@ impl ShellView {
                                     cx.notify();
                                 });
                                 view.zones = zones;
+                                notify_shell = view.route == Route::Settings
+                                    || view.popover == ActivePopover::Devices;
                             }
                             CoreEvent::NetworkStatusUpdated { settings, status } => {
                                 view.network_settings = settings;
                                 view.server_status = status;
+                                notify_shell = view.route == Route::Settings;
                             }
                             CoreEvent::LibraryUpdated(snapshot) => {
-                                view.tracks_arc = Arc::from(snapshot.tracks.as_slice());
                                 view.track_paths_arc = Arc::from(
                                     snapshot.tracks.iter().map(|t| t.path.clone()).collect::<Vec<_>>(),
                                 );
-                                view.albums_arc = Arc::from(snapshot.albums.as_slice());
-                                view.artists_arc = Arc::from(snapshot.artists.as_slice());
+                                view.genres_arc = Arc::from(snapshot.genres.as_slice());
                                 view.library = snapshot;
                             }
-                            CoreEvent::QueueUpdated(queue) => view.queue = queue,
-                            CoreEvent::UserStateUpdated(us) => view.user_state = us,
+                            CoreEvent::QueueUpdated(queue) => {
+                                view.queue = queue;
+                                notify_shell = view.popover == ActivePopover::Queue
+                                    || matches!(view.route, Route::Home | Route::NowPlaying);
+                            }
+                            CoreEvent::UserStateUpdated(us) => {
+                                view.history_arc = Arc::from(us.history.as_slice());
+                                view.user_state = us;
+                            }
                             CoreEvent::AlbumDetailLoaded(detail) => {
                                 view.album_detail = Some(detail);
                             }
@@ -518,7 +920,7 @@ impl ShellView {
                             }
                             CoreEvent::FolderLoaded { current, entries } => {
                                 view.folder_current = current;
-                                view.folder_entries = entries;
+                                view.folder_entries_arc = Arc::from(entries);
                             }
                             CoreEvent::SearchResultsLoaded(results) => {
                                 view.search_results = results;
@@ -602,10 +1004,13 @@ impl ShellView {
             server_status: ServerStatus::default(),
             device_filter: DeviceBackendFilter::All,
             library: LibrarySnapshot::default(),
-            tracks_arc: Arc::from([]),
             track_paths_arc: Arc::from([]),
-            albums_arc: Arc::from([]),
-            artists_arc: Arc::from([]),
+            genres_arc: Arc::from([]),
+            composers_arc: Arc::from([]),
+            works_arc: Arc::from([]),
+            history_arc: Arc::from([]),
+            folder_entries_arc: Arc::from([]),
+            tagged_tracks_arc: Arc::from([]),
             queue: QueueSnapshot::default(),
             user_state: UserStateSnapshot::default(),
             dsp_config: DspConfig::default(),
@@ -621,18 +1026,18 @@ impl ShellView {
             focus_open: false,
             focus_query: FocusQuery::default(),
             focus_result: None,
+            focus_albums_arc: Arc::from([]),
+            focus_tracks_arc: Arc::from([]),
+            focus_paths_arc: Arc::from([]),
             work_detail: None,
             selected_tag_id: None,
             tagged_albums: Vec::new(),
-            tagged_tracks: Vec::new(),
             new_tag_input,
             radio_search_input,
             radio_directory: Vec::new(),
-            np_enrichment: None,
             album_detail: None,
             artist_detail: None,
             folder_current: None,
-            folder_entries: Vec::new(),
             search_input,
             search_results: SearchResults::default(),
             scanning: false,
@@ -641,11 +1046,8 @@ impl ShellView {
             analyzing: false,
             analyzed_files: 0,
             analysis_total: 0,
-            waveform_hover_ratio: None,
-            now_playing_tab: NowPlayingTab::AlbumArt,
             sleep_idx: 0,
             popover: ActivePopover::None,
-            vol_dragging: false,
             last_error: None,
             shortcuts: default_shortcuts(),
             rebinding_action: None,
@@ -660,10 +1062,24 @@ impl ShellView {
             tag_genre_input,
             playbar_entity,
             status_entity,
+            dsp_badge_entity,
+            now_playing_entity,
+            volume_entity,
             focus_handle,
             albums_scroll,
             artists_scroll,
             tracks_scroll,
+            compositions_scroll,
+            composers_scroll,
+            genres_scroll,
+            folders_scroll,
+            playlists_scroll,
+            history_scroll,
+            tags_tracks_scroll,
+            search_tracks_scroll,
+            radio_dir_scroll,
+            queue_upcoming_scroll,
+            opra_scroll,
             media_controls,
             _event_task: event_task,
             _search_sub: search_sub,
@@ -671,6 +1087,7 @@ impl ShellView {
             _radio_sub: radio_sub,
             _tag_sub: tag_sub,
             _search_debounce: None,
+            _opra_debounce: None,
         }
     }
 
@@ -681,7 +1098,18 @@ impl ShellView {
             target
         };
         if self.popover != ActivePopover::Volume {
-            self.vol_dragging = false;
+            self.volume_entity.update(cx, |vp, _| {
+                if let Some(v) = vp.pending_vol.take() {
+                    let _ = vp.cmd_tx.send(CoreCommand::SetVolume(v));
+                }
+                vp.dragging = false;
+            });
+        } else {
+            let snap = self.playback.clone();
+            self.volume_entity.update(cx, |vp, cx| {
+                vp.playback = snap;
+                cx.notify();
+            });
         }
         let q_open = self.popover == ActivePopover::Queue;
         let v_open = self.popover == ActivePopover::Volume;
@@ -733,6 +1161,13 @@ impl ShellView {
         self.back_stack.push(self.route);
         self.forward_stack.clear();
         self.route = next;
+        self.now_playing_entity.update(cx, |np, cx| {
+            let dm = next == Route::DisplayMode;
+            if np.display_mode != dm {
+                np.display_mode = dm;
+                cx.notify();
+            }
+        });
         self.load_route_data(next);
         cx.notify();
     }
@@ -744,6 +1179,13 @@ impl ShellView {
             }
             self.forward_stack.push(self.route);
             self.route = prev;
+            self.now_playing_entity.update(cx, |np, cx| {
+                let dm = prev == Route::DisplayMode;
+                if np.display_mode != dm {
+                    np.display_mode = dm;
+                    cx.notify();
+                }
+            });
             self.load_route_data(prev);
             cx.notify();
         }
@@ -756,6 +1198,13 @@ impl ShellView {
             }
             self.back_stack.push(self.route);
             self.route = next;
+            self.now_playing_entity.update(cx, |np, cx| {
+                let dm = next == Route::DisplayMode;
+                if np.display_mode != dm {
+                    np.display_mode = dm;
+                    cx.notify();
+                }
+            });
             self.load_route_data(next);
             cx.notify();
         }
@@ -874,6 +1323,18 @@ impl ShellView {
             st.theme_mode = mode;
             cx.notify();
         });
+        self.dsp_badge_entity.update(cx, |b, cx| {
+            b.theme_mode = mode;
+            cx.notify();
+        });
+        self.now_playing_entity.update(cx, |np, cx| {
+            np.theme_mode = mode;
+            cx.notify();
+        });
+        self.volume_entity.update(cx, |vp, cx| {
+            vp.theme_mode = mode;
+            cx.notify();
+        });
         cx.notify();
     }
 
@@ -968,6 +1429,9 @@ impl ShellView {
                     this.focus_query.cycle_facet(facet);
                     if this.focus_query.is_empty() {
                         this.focus_result = None;
+                        this.focus_albums_arc = Arc::from([]);
+                        this.focus_tracks_arc = Arc::from([]);
+                        this.focus_paths_arc = Arc::from([]);
                     } else {
                         this.send_cmd(CoreCommand::ApplyFocus(this.focus_query.clone()));
                     }
@@ -990,6 +1454,9 @@ impl ShellView {
                 let _ = v_clr.update(cx, |this, cx| {
                     this.focus_query = FocusQuery::default();
                     this.focus_result = None;
+                    this.focus_albums_arc = Arc::from([]);
+                    this.focus_tracks_arc = Arc::from([]);
+                    this.focus_paths_arc = Arc::from([]);
                     cx.notify();
                 });
             },
@@ -1047,8 +1514,8 @@ impl ShellView {
             Route::Albums => {
                 let focus_el = self.render_focus_header(layout, palette, view.clone());
                 let albums_src: Arc<[AlbumSummary]> = match self.focus_result.as_ref() {
-                    Some(res) if !self.focus_query.is_empty() => Arc::from(res.albums.as_slice()),
-                    _ => self.albums_arc.clone(),
+                    Some(_) if !self.focus_query.is_empty() => self.focus_albums_arc.clone(),
+                    _ => self.library.albums.clone(),
                 };
                 let v_alb = view;
                 let pad = layout.page_pad();
@@ -1073,11 +1540,11 @@ impl ShellView {
                 let focus_el = self.render_focus_header(layout, palette, view.clone());
                 let (tracks_src, paths_src): (Arc<[TrackRow]>, Arc<[PathBuf]>) =
                     match self.focus_result.as_ref() {
-                        Some(res) if !self.focus_query.is_empty() => (
-                            Arc::from(res.tracks.as_slice()),
-                            Arc::from(res.tracks.iter().map(|t| t.path.clone()).collect::<Vec<_>>()),
+                        Some(_) if !self.focus_query.is_empty() => (
+                            self.focus_tracks_arc.clone(),
+                            self.focus_paths_arc.clone(),
                         ),
-                        _ => (self.tracks_arc.clone(), self.track_paths_arc.clone()),
+                        _ => (self.library.tracks.clone(), self.track_paths_arc.clone()),
                     };
                 let v_play = view;
                 let pad = layout.page_pad();
@@ -1107,7 +1574,7 @@ impl ShellView {
             Route::Artists => {
                 let v_art = view;
                 render_artists(
-                    self.artists_arc.clone(),
+                    self.library.artists.clone(),
                     &self.artists_scroll,
                     layout,
                     palette,
@@ -1119,16 +1586,28 @@ impl ShellView {
             }
             Route::Composers => {
                 let v_art = view;
-                render_composers(&self.graph.composers, layout, palette, move |pid, _, cx| {
-                    let _ = v_art.update(cx, |this, cx| this.navigate(Route::ArtistDetail(pid), cx));
-                })
+                render_composers(
+                    self.composers_arc.clone(),
+                    &self.composers_scroll,
+                    layout,
+                    palette,
+                    move |pid, _, cx| {
+                        let _ = v_art.update(cx, |this, cx| this.navigate(Route::ArtistDetail(pid), cx));
+                    },
+                )
                 .into_any_element()
             }
             Route::Compositions => {
                 let v_wk = view;
-                render_compositions(&self.graph.works, layout, palette, move |wid, _, cx| {
-                    let _ = v_wk.update(cx, |this, cx| this.navigate(Route::CompositionDetail(wid), cx));
-                })
+                render_compositions(
+                    self.works_arc.clone(),
+                    &self.compositions_scroll,
+                    layout,
+                    palette,
+                    move |wid, _, cx| {
+                        let _ = v_wk.update(cx, |this, cx| this.navigate(Route::CompositionDetail(wid), cx));
+                    },
+                )
                 .into_any_element()
             }
             Route::CompositionDetail(_) => {
@@ -1165,7 +1644,8 @@ impl ShellView {
                     &self.graph.tags,
                     self.selected_tag_id,
                     &self.tagged_albums,
-                    &self.tagged_tracks,
+                    self.tagged_tracks_arc.clone(),
+                    &self.tags_tracks_scroll,
                     &self.new_tag_input,
                     layout,
                     palette,
@@ -1207,6 +1687,7 @@ impl ShellView {
                 render_live_radio(
                     &self.graph.radio_stations,
                     &self.radio_directory,
+                    &self.radio_dir_scroll,
                     &self.radio_search_input,
                     layout,
                     palette,
@@ -1236,7 +1717,12 @@ impl ShellView {
             }
             Route::Genres => {
                 let v_gn = view;
-                render_genres(&self.library.genres, layout, palette, move |genre, _, cx| {
+                render_genres(
+                    self.genres_arc.clone(),
+                    &self.genres_scroll,
+                    layout,
+                    palette,
+                    move |genre, _, cx| {
                     let _ = v_gn.update(cx, |this, cx| {
                         this.focus_query = FocusQuery::default();
                         this.focus_query.cycle_facet(FocusFacet::Genre(genre));
@@ -1252,7 +1738,8 @@ impl ShellView {
                 let v_file = view;
                 render_folders(
                     self.folder_current.as_ref(),
-                    &self.folder_entries,
+                    self.folder_entries_arc.clone(),
+                    &self.folders_scroll,
                     layout,
                     palette,
                     move |dir, _, cx| {
@@ -1271,6 +1758,7 @@ impl ShellView {
                 render_playlists(
                     &self.user_state.playlists,
                     &self.graph.smart_playlists,
+                    &self.playlists_scroll,
                     layout,
                     palette,
                     move |id, _, cx| {
@@ -1305,7 +1793,8 @@ impl ShellView {
                 let v_play = view.clone();
                 let v_clr = view;
                 render_history(
-                    &self.user_state.history,
+                    self.history_arc.clone(),
+                    &self.history_scroll,
                     layout,
                     palette,
                     move |paths, idx, _, cx| {
@@ -1322,41 +1811,7 @@ impl ShellView {
                 )
                 .into_any_element()
             }
-            Route::NowPlaying => {
-                let v_tab = view.clone();
-                let v_dm = view.clone();
-                let v_seek = view.clone();
-                let v_hov = view;
-                render_now_playing(
-                    &self.playback,
-                    self.np_enrichment.as_ref(),
-                    self.now_playing_tab,
-                    self.waveform_hover_ratio,
-                    layout,
-                    palette,
-                    move |tab, _, cx| {
-                        let _ = v_tab.update(cx, |this, cx| {
-                            this.now_playing_tab = tab;
-                            cx.notify();
-                        });
-                    },
-                    move |_, cx| {
-                        let _ = v_dm.update(cx, |this, cx| this.navigate(Route::DisplayMode, cx));
-                    },
-                    move |secs, _, cx| {
-                        let _ = v_seek.update(cx, |this, _| this.send_cmd(CoreCommand::Seek(secs)));
-                    },
-                    move |ratio, _, cx| {
-                        let _ = v_hov.update(cx, |this, cx| {
-                            if this.waveform_hover_ratio != ratio {
-                                this.waveform_hover_ratio = ratio;
-                                cx.notify();
-                            }
-                        });
-                    },
-                )
-                .into_any_element()
-            }
+            Route::NowPlaying => self.now_playing_entity.clone().into_any_element(),
             Route::AlbumDetail(_) => {
                 let Some(detail) = self.album_detail.as_ref() else {
                     return empty_state("Loading Album...", "", palette).into_any_element();
@@ -1546,6 +2001,7 @@ impl ShellView {
                 let v_play = view;
                 render_search_results(
                     &self.search_results,
+                    &self.search_tracks_scroll,
                     layout,
                     palette,
                     move |album_id, _, cx| {
@@ -1718,11 +2174,13 @@ impl ShellView {
                     &self.dsp_config,
                     &self.dsp_presets,
                     &self.playback.signal_path,
+                    Some(self.dsp_badge_entity.clone().into_any_element()),
                     self.dsp_selected_stage,
                     self.dsp_selected_band,
                     self.dsp_dragging_band,
                     &self.opra_search_input,
                     &self.opra_results,
+                    &self.opra_scroll,
                     self.opra_total,
                     self.opra_syncing,
                     layout,
@@ -1805,36 +2263,14 @@ impl Render for ShellView {
         let view = cx.entity().downgrade();
 
         if self.route == Route::DisplayMode {
-            let v_keys = view.clone();
-            let v_exit = view.clone();
-            let v_seek = view.clone();
-            let v_hov = view;
+            let v_keys = view;
             return div()
                 .size_full()
                 .track_focus(&self.focus_handle)
                 .on_key_down(move |ev: &KeyDownEvent, window, cx| {
                     let _ = v_keys.update(cx, |this, cx| this.handle_key_down(ev, window, cx));
                 })
-                .child(render_display_mode(
-                    &self.playback,
-                    self.waveform_hover_ratio,
-                    layout,
-                    palette,
-                    move |_, cx| {
-                        let _ = v_exit.update(cx, |this, cx| this.go_back(cx));
-                    },
-                    move |secs, _, cx| {
-                        let _ = v_seek.update(cx, |this, _| this.send_cmd(CoreCommand::Seek(secs)));
-                    },
-                    move |ratio, _, cx| {
-                        let _ = v_hov.update(cx, |this, cx| {
-                            if this.waveform_hover_ratio != ratio {
-                                this.waveform_hover_ratio = ratio;
-                                cx.notify();
-                            }
-                        });
-                    },
-                ))
+                .child(self.now_playing_entity.clone())
                 .into_any_element();
         }
 
@@ -1873,10 +2309,6 @@ impl Render for ShellView {
         let view_bm_del = view.clone();
         let view_bm_close = view.clone();
         let view_profile = view.clone();
-        let view_vol_set = view.clone();
-        let view_vol_drag = view.clone();
-        let view_vol_mute = view.clone();
-        let view_vol_close = view.clone();
         let view_q_close = view;
 
         let can_back = !self.back_stack.is_empty();
@@ -1994,6 +2426,7 @@ impl Render for ShellView {
                 Some(
                     render_queue_panel(
                         &self.queue,
+                        &self.queue_upcoming_scroll,
                         self.graph.local_radio_enabled,
                         pop_w,
                         pop_h,
@@ -2190,37 +2623,7 @@ impl Render for ShellView {
                     .child(list.overflow_y_scrollbar().id("bm-list"));
                 Some(col.into_any_element())
             }
-            ActivePopover::Volume => Some(
-                render_volume_popover(
-                    &self.playback,
-                    self.vol_dragging,
-                    palette,
-                    move |vol, _, cx| {
-                        let _ = view_vol_set.update(cx, |this, _| {
-                            this.send_cmd(CoreCommand::SetVolume(vol));
-                        });
-                    },
-                    move |drag, _, cx| {
-                        let _ = view_vol_drag.update(cx, |this, cx| {
-                            if this.vol_dragging != drag {
-                                this.vol_dragging = drag;
-                                cx.notify();
-                            }
-                        });
-                    },
-                    move |_, cx| {
-                        let _ = view_vol_mute.update(cx, |this, _| {
-                            this.send_cmd(CoreCommand::ToggleMute);
-                        });
-                    },
-                    move |_, cx| {
-                        let _ = view_vol_close.update(cx, |this, cx| {
-                            this.toggle_popover(ActivePopover::None, cx);
-                        });
-                    },
-                )
-                .into_any_element(),
-            ),
+            ActivePopover::Volume => Some(self.volume_entity.clone().into_any_element()),
         };
 
         let active_popover = self.popover;

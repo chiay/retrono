@@ -11,7 +11,7 @@ pub fn render_tracks(
     scroll_handle: &UniformListScrollHandle,
     layout: LayoutMetrics,
     palette: Palette,
-    on_play: impl Fn(Vec<PathBuf>, usize, &mut Window, &mut App) + Clone + 'static,
+    on_play: impl Fn(Arc<[PathBuf]>, usize, &mut Window, &mut App) + Clone + 'static,
 ) -> impl IntoElement {
     if tracks.is_empty() {
         return empty_state(
@@ -144,7 +144,7 @@ pub fn render_tracks(
                             .cursor_pointer()
                             .text_sm()
                             .hover(|s| s.bg(palette.bg_hover))
-                            .on_click(move |_, w, cx| cb(queue_paths[idx..].to_vec(), 0, w, cx))
+                            .on_click(move |_, w, cx| cb(queue_paths.clone(), idx, w, cx))
                             .child(
                                 div()
                                     .w(px(col_num))

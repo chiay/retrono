@@ -3,6 +3,7 @@ use crate::{layout::LayoutMetrics, theme::Palette};
 use gpui_kit::{component::scroll::ScrollableElement as _, prelude::FluentBuilder, *};
 use retrono_core::ArtistDetail;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 pub fn render_artist_detail(
     detail: &ArtistDetail,
@@ -10,7 +11,7 @@ pub fn render_artist_detail(
     palette: Palette,
     on_open_album: impl Fn(i64, &mut Window, &mut App) + Clone + 'static,
     on_open_work: impl Fn(i64, &mut Window, &mut App) + Clone + 'static,
-    on_play: impl Fn(Vec<PathBuf>, usize, &mut Window, &mut App) + Clone + 'static,
+    on_play: impl Fn(Arc<[PathBuf]>, usize, &mut Window, &mut App) + Clone + 'static,
 ) -> impl IntoElement {
     let artist = &detail.summary;
     let pad = layout.hero_pad();
@@ -25,7 +26,9 @@ pub fn render_artist_detail(
         on_open_album.clone(),
     );
 
-    let paths: Vec<PathBuf> = detail.tracks.iter().map(|t| t.path.clone()).collect();
+    let paths: Arc<[PathBuf]> = Arc::from(
+        detail.tracks.iter().map(|t| t.path.clone()).collect::<Vec<_>>(),
+    );
     let mut tracks = div().flex().flex_col().gap_0p5();
     for (idx, t) in detail.tracks.iter().take(25).enumerate() {
         let cb = on_play.clone();

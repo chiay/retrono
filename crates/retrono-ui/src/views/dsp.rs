@@ -9,17 +9,20 @@ use retrono_core::{
     CrossfeedPreset, DspConfig, DspPreset, DspStageKind, OpraProfile, PeQBand, PeQChannel,
     PeQFilterType, ProceduralNode, SignalPath, SrcMode, SrcPhase, SrcSteepness,
 };
+use std::sync::Arc;
 
 #[allow(clippy::too_many_arguments)]
 pub fn render_dsp(
     config: &DspConfig,
     presets: &[DspPreset],
     signal_path: &SignalPath,
+    live_badge: Option<AnyElement>,
     selected_stage: DspStageKind,
     selected_band: usize,
     dragging_band: Option<usize>,
     opra_search_input: &Entity<InputState>,
     opra_results: &[OpraProfile],
+    opra_scroll: &UniformListScrollHandle,
     opra_total: usize,
     opra_syncing: bool,
     layout: LayoutMetrics,
@@ -257,6 +260,7 @@ pub fn render_dsp(
             config,
             opra_search_input,
             opra_results,
+            opra_scroll,
             opra_total,
             opra_syncing,
             palette,
@@ -319,8 +323,9 @@ pub fn render_dsp(
                             },
                         )),
                 )
-                .child(
-                    div()
+                .child(match live_badge {
+                    Some(el) => el,
+                    None => div()
                         .flex()
                         .items_center()
                         .gap_2()
@@ -350,8 +355,9 @@ pub fn render_dsp(
                                     .text_color(rgb(0xFFFFFF))
                                     .child("CLIPPING"),
                             )
-                        }),
-                ),
+                        })
+                        .into_any_element(),
+                }),
         )
         .child(preset_row)
         .child(
@@ -767,6 +773,7 @@ fn render_opra_panel(
     config: &DspConfig,
     search_input: &Entity<InputState>,
     results: &[OpraProfile],
+    opra_scroll: &UniformListScrollHandle,
     total: usize,
     syncing: bool,
     palette: Palette,
@@ -777,80 +784,98 @@ fn render_opra_panel(
     let mut tog = config.clone();
     tog.opra_eq.enabled = !tog.opra_eq.enabled;
 
-    let mut list = div()
-        .flex()
-        .flex_col()
-        .max_h(px(300.0))
-        .gap_1p5();
-    if results.is_empty() {
-        list = list.child(
-            div()
-                .flex_shrink_0()
-                .p_3()
-                .text_xs()
-                .text_color(palette.text_secondary)
-                .child("No matching headphone profiles found. Try another search or click Sync Catalog."),
-        );
+    let list_el = if results.is_empty() {
+        div()
+            .flex_shrink_0()
+            .p_3()
+            .text_xs()
+            .text_color(palette.text_secondary)
+            .child("No matching headphone profiles found. Try another search or click Sync Catalog.")
+            .into_any_element()
     } else {
-        for (i, prof) in results.iter().enumerate() {
-            let active = config.opra_eq.selected_profile_id.as_deref() == Some(prof.id.as_str());
-            let id = prof.id.clone();
-            let cb = on_apply.clone();
-            list = list.child(
-                div()
-                    .id(("opra-item", i))
-                    .flex()
-                    .flex_shrink_0()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .px_3()
-                    .py_2()
-                    .rounded_md()
-                    .bg(palette.bg_sidebar)
-                    .border_1()
-                    .border_color(if active {
-                        palette.accent_primary
-                    } else {
-                        palette.border_subtle
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .min_w_0()
-                            .flex_1()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(palette.text_primary)
-                                    .truncate()
-                                    .child(prof.display_name()),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(palette.text_secondary)
-                                    .truncate()
-                                    .child(format!(
-                                        "By {} · {} bands · {:+.1} dB",
-                                        prof.author,
-                                        prof.bands.len(),
-                                        prof.gain_db
-                                    )),
-                            ),
-                    )
-                    .child(chip_btn(
-                        ("opra-apply", i).into(),
-                        if active { "Applied" } else { "Apply" },
-                        active,
-                        palette,
-                        move |w, cx| cb(id.clone(), w, cx),
-                    )),
-            );
-        }
-    }
+        let profiles_arc: Arc<[OpraProfile]> = Arc::from(results);
+        let selected_id = config.opra_eq.selected_profile_id.clone();
+        let count = profiles_arc.len();
+        let list_h = ((count as f32) * 60.0).clamp(60.0, 320.0);
+        let ul = uniform_list("opra-list", count, move |range, _, _| {
+            range
+                .map(|i| {
+                    let prof = &profiles_arc[i];
+                    let active = selected_id.as_deref() == Some(prof.id.as_str());
+                    let id = prof.id.clone();
+                    let cb = on_apply.clone();
+                    div()
+                        .id(("opra-item", i))
+                        .flex()
+                        .flex_shrink_0()
+                        .w_full()
+                        .h(px(60.0))
+                        .pb_1p5()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .w_full()
+                                .h_full()
+                                .gap_3()
+                                .px_3()
+                                .rounded_md()
+                                .bg(palette.bg_sidebar)
+                                .border_1()
+                                .border_color(if active {
+                                    palette.accent_primary
+                                } else {
+                                    palette.border_subtle
+                                })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(palette.text_primary)
+                                                .truncate()
+                                                .child(prof.display_name()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(palette.text_secondary)
+                                                .truncate()
+                                                .child(format!(
+                                                    "By {} · {} bands · {:+.1} dB",
+                                                    prof.author,
+                                                    prof.bands.len(),
+                                                    prof.gain_db
+                                                )),
+                                        ),
+                                )
+                                .child(chip_btn(
+                                    ("opra-apply", i).into(),
+                                    if active { "Applied" } else { "Apply" },
+                                    active,
+                                    palette,
+                                    move |w, cx| cb(id.clone(), w, cx),
+                                )),
+                        )
+                })
+                .collect()
+        })
+        .size_full()
+        .track_scroll(opra_scroll);
+        div()
+            .relative()
+            .w_full()
+            .h(px(list_h))
+            .child(ul)
+            .vertical_scrollbar(opra_scroll)
+            .into_any_element()
+    };
 
     div()
         .flex()
@@ -909,7 +934,7 @@ fn render_opra_panel(
                     )),
             )
         })
-        .child(list.overflow_y_scrollbar().id("opra-list"))
+        .child(list_el)
         .child(
             div()
                 .flex()

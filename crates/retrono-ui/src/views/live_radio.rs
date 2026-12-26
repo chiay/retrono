@@ -6,6 +6,7 @@ use gpui_kit::{
     *,
 };
 use retrono_core::RadioStation;
+use std::sync::Arc;
 
 fn partition_radio_stations<'a>(
     saved: &'a [RadioStation],
@@ -32,6 +33,7 @@ fn partition_radio_stations<'a>(
 pub fn render_live_radio(
     saved: &[RadioStation],
     directory: &[RadioStation],
+    dir_scroll: &UniformListScrollHandle,
     search_input: &Entity<InputState>,
     layout: LayoutMetrics,
     palette: Palette,
@@ -54,17 +56,30 @@ pub fn render_live_radio(
         ));
     }
 
-    let mut dir_section = div().flex().flex_col().gap_2();
-    for (i, st) in list_src.iter().enumerate() {
-        dir_section = dir_section.child(station_row(
-            "rad-dir",
-            i,
-            st,
-            palette,
-            on_play_station.clone(),
-            on_toggle_fav.clone(),
-        ));
-    }
+    let dir_owned: Arc<[RadioStation]> = Arc::from(list_src.into_iter().cloned().collect::<Vec<_>>());
+    let dir_count = dir_owned.len();
+    let dir_h = ((dir_count as f32) * 66.0).clamp(66.0, 460.0);
+    let play_cb = on_play_station;
+    let fav_cb = on_toggle_fav;
+    let dir_section = uniform_list("rad-dir-list", dir_count, move |range, _, _| {
+        range
+            .map(|i| {
+                div()
+                    .h(px(66.0))
+                    .pb_2()
+                    .child(station_row(
+                        "rad-dir",
+                        i,
+                        &dir_owned[i],
+                        palette,
+                        play_cb.clone(),
+                        fav_cb.clone(),
+                    ))
+            })
+            .collect()
+    })
+    .size_full()
+    .track_scroll(dir_scroll);
 
     let pad = layout.page_pad();
     let search_w = if layout.is_compact() { 180.0 } else { 240.0 };
@@ -163,7 +178,7 @@ pub fn render_live_radio(
                     .child(fav_section),
             )
         })
-        .when(!list_src.is_empty(), |el| {
+        .when(dir_count > 0, |el| {
             el.child(
                 div()
                     .flex()
@@ -177,10 +192,17 @@ pub fn render_live_radio(
                             .text_color(palette.text_primary)
                             .child("Stations"),
                     )
-                    .child(dir_section),
+                    .child(
+                        div()
+                            .relative()
+                            .w_full()
+                            .h(px(dir_h))
+                            .child(dir_section)
+                            .vertical_scrollbar(dir_scroll),
+                    ),
             )
         })
-        .when(favs.is_empty() && list_src.is_empty(), |el| {
+        .when(favs.is_empty() && dir_count == 0, |el| {
             el.child(
                 div()
                     .flex_shrink_0()

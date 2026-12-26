@@ -5,10 +5,12 @@ use gpui_kit::{
 };
 use retrono_core::FolderEntry;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 pub fn render_folders(
     current: Option<&PathBuf>,
-    entries: &[FolderEntry],
+    entries: Arc<[FolderEntry]>,
+    scroll_handle: &UniformListScrollHandle,
     layout: LayoutMetrics,
     palette: Palette,
     on_open_dir: impl Fn(Option<PathBuf>, &mut Window, &mut App) + Clone + 'static,
@@ -83,102 +85,109 @@ pub fn render_folders(
         )
         .into_any_element()
     } else {
-        let mut list = div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .gap_0p5();
-        for (idx, entry) in entries.iter().enumerate() {
-            let p = entry.path.clone();
-            if entry.is_dir {
-                let cb = on_open_dir.clone();
-                list = list.child(
-                    div()
-                        .id(("fld-entry", idx))
-                        .flex()
-                        .flex_shrink_0()
-                        .items_center()
-                        .w_full()
-                        .min_w_0()
-                        .gap_2p5()
-                        .h(px(36.0))
-                        .px_3()
-                        .rounded_sm()
-                        .cursor_pointer()
-                        .hover(|s| s.bg(palette.bg_hover))
-                        .on_click(move |_, w, cx| cb(Some(p.clone()), w, cx))
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .child(icon(IconName::Folder, 16.0, palette.accent_primary)),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_sm()
-                                .text_color(palette.text_primary)
-                                .child(entry.name.clone()),
-                        ),
-                );
-            } else {
-                let cb = on_play_file.clone();
-                list = list.child(
-                    div()
-                        .id(("fld-entry", idx))
-                        .flex()
-                        .flex_shrink_0()
-                        .items_center()
-                        .w_full()
-                        .min_w_0()
-                        .gap_2p5()
-                        .h(px(36.0))
-                        .px_3()
-                        .rounded_sm()
-                        .cursor_pointer()
-                        .hover(|s| s.bg(palette.bg_hover))
-                        .on_click(move |_, w, cx| cb(p.clone(), w, cx))
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .child(icon(IconName::Music, 15.0, palette.text_secondary)),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_sm()
-                                .text_color(palette.text_primary)
-                                .child(entry.name.clone()),
-                        )
-                        .when(show_format, |el| {
-                            el.child(
+        let count = entries.len();
+        let list_el = uniform_list("fld-list", count, move |range, _, _| {
+            range
+                .map(|idx| {
+                    let entry = &entries[idx];
+                    let p = entry.path.clone();
+                    if entry.is_dir {
+                        let cb = on_open_dir.clone();
+                        div()
+                            .id(("fld-entry", idx))
+                            .flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .w_full()
+                            .min_w_0()
+                            .gap_2p5()
+                            .h(px(36.0))
+                            .px_3()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(palette.bg_hover))
+                            .on_click(move |_, w, cx| cb(Some(p.clone()), w, cx))
+                            .child(
                                 div()
-                                    .w(px(96.0))
                                     .flex_shrink_0()
-                                    .overflow_hidden()
+                                    .child(icon(IconName::Folder, 16.0, palette.accent_primary)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .truncate()
+                                    .text_sm()
+                                    .text_color(palette.text_primary)
+                                    .child(entry.name.clone()),
+                            )
+                            .into_any_element()
+                    } else {
+                        let cb = on_play_file.clone();
+                        div()
+                            .id(("fld-entry", idx))
+                            .flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .w_full()
+                            .min_w_0()
+                            .gap_2p5()
+                            .h(px(36.0))
+                            .px_3()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(palette.bg_hover))
+                            .on_click(move |_, w, cx| cb(p.clone(), w, cx))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .child(icon(IconName::Music, 15.0, palette.text_secondary)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .text_color(palette.text_primary)
+                                    .child(entry.name.clone()),
+                            )
+                            .when(show_format, |el| {
+                                el.child(
+                                    div()
+                                        .w(px(96.0))
+                                        .flex_shrink_0()
+                                        .overflow_hidden()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(palette.text_secondary)
+                                        .child(entry.format_badge.clone().unwrap_or_default()),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .w(px(56.0))
+                                    .flex_shrink_0()
+                                    .text_right()
                                     .text_xs()
                                     .text_color(palette.text_secondary)
-                                    .child(entry.format_badge.clone().unwrap_or_default()),
+                                    .child(entry.duration_secs.map(fmt_duration).unwrap_or_default()),
                             )
-                        })
-                        .child(
-                            div()
-                                .w(px(56.0))
-                                .flex_shrink_0()
-                                .text_right()
-                                .text_xs()
-                                .text_color(palette.text_secondary)
-                                .child(entry.duration_secs.map(fmt_duration).unwrap_or_default()),
-                        ),
-                );
-            }
-        }
-        list.overflow_y_scrollbar().id("fld-list").into_any_element()
+                            .into_any_element()
+                    }
+                })
+                .collect()
+        })
+        .size_full()
+        .track_scroll(scroll_handle);
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .child(list_el)
+            .vertical_scrollbar(scroll_handle)
+            .into_any_element()
     };
 
     div()

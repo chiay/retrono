@@ -2,6 +2,7 @@ use crate::theme::Palette;
 use gpui_kit::*;
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::Arc;
 
 fn fmt_time(secs: f64) -> String {
     let total = secs.max(0.0).floor() as u64;
@@ -11,7 +12,7 @@ fn fmt_time(secs: f64) -> String {
 #[allow(clippy::too_many_arguments)]
 pub fn render_waveform_seekbar(
     id: &'static str,
-    waveform: &[u8],
+    waveform: Arc<[u8]>,
     position_secs: f64,
     duration_secs: f64,
     height_px: f32,
@@ -26,7 +27,7 @@ pub fn render_waveform_seekbar(
     } else {
         0.0
     };
-    let wf: Rc<[u8]> = Rc::from(waveform);
+    let wf = waveform;
     let bounds_cell = Rc::new(Cell::new(Bounds::<Pixels>::default()));
     let bounds_pre = bounds_cell.clone();
     let bounds_down = bounds_cell.clone();

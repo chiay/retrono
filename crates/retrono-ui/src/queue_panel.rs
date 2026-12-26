@@ -3,6 +3,7 @@ use gpui_kit::{
     assets::IconName, component::scroll::ScrollableElement as _, prelude::FluentBuilder, *,
 };
 use retrono_core::{QueueEntry, QueueSnapshot, RepeatMode};
+use std::sync::Arc;
 
 #[derive(Clone)]
 struct QueueDrag(usize);
@@ -30,6 +31,7 @@ impl Render for QueueDragPreview {
 #[allow(clippy::too_many_arguments)]
 pub fn render_queue_panel(
     queue: &QueueSnapshot,
+    upcoming_scroll: &UniformListScrollHandle,
     local_radio_enabled: bool,
     max_width: f32,
     max_height: f32,
@@ -119,97 +121,115 @@ pub fn render_queue_panel(
                 .child("Queue is empty."),
         );
     } else {
-        for (idx, entry) in queue.upcoming.iter().enumerate() {
-            let cb_jump = on_jump.clone();
-            let cb_rm = on_remove.clone();
-            let cb_drop = on_move.clone();
-            let cb_up = on_move.clone();
-            let cb_down = on_move.clone();
-            let count = queue.upcoming.len();
-            let preview_title = entry.title.clone();
+        let upcoming_arc: Arc<[QueueEntry]> = Arc::from(queue.upcoming.as_slice());
+        let count = upcoming_arc.len();
+        let list_h = ((count as f32) * 44.0).clamp(44.0, (max_height - 160.0).max(88.0));
+        let up_list = uniform_list("q-upcoming-list", count, move |range, _, _| {
+            range
+                .map(|idx| {
+                    let entry = &upcoming_arc[idx];
+                    let cb_jump = on_jump.clone();
+                    let cb_rm = on_remove.clone();
+                    let cb_drop = on_move.clone();
+                    let cb_up = on_move.clone();
+                    let cb_down = on_move.clone();
+                    let preview_title = entry.title.clone();
 
-            body = body.child(
-                div()
-                    .id(("q-up", idx))
-                    .flex()
-                    .flex_shrink_0()
-                    .items_center()
-                    .w_full()
-                    .min_w_0()
-                    .gap_2()
-                    .px_2()
-                    .py_1p5()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(palette.bg_hover))
-                    .on_drag(QueueDrag(idx), move |_, _, _, cx| {
-                        let t = preview_title.clone();
-                        cx.new(|_| QueueDragPreview { title: t, palette })
-                    })
-                    .on_drop(move |drag: &QueueDrag, w, cx| {
-                        if drag.0 != idx {
-                            cb_drop(drag.0, idx, w, cx);
-                        }
-                    })
-                    .on_click(move |_, w, cx| cb_jump(idx, w, cx))
-                    .child(icon(IconName::GripVertical, 12.0, palette.text_secondary))
-                    .child(artwork_box(entry.artwork_path.as_deref(), 32.0, false, palette))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .w_full()
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(palette.text_primary)
-                                    .truncate()
-                                    .child(entry.title.clone()),
-                            )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .text_xs()
-                                    .text_color(palette.text_secondary)
-                                    .truncate()
-                                    .child(entry.artist.clone()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .flex_shrink_0()
-                            .gap_0p5()
-                            .when(idx > 0, |el| {
-                                el.child(small_icon_btn(
-                                    ("q-up-mv", idx).into(),
-                                    IconName::ArrowUp,
+                    div()
+                        .id(("q-up", idx))
+                        .flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .w_full()
+                        .min_w_0()
+                        .h(px(44.0))
+                        .gap_2()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(palette.bg_hover))
+                        .on_drag(QueueDrag(idx), move |_, _, _, cx| {
+                            let t = preview_title.clone();
+                            cx.new(|_| QueueDragPreview { title: t, palette })
+                        })
+                        .on_drop(move |drag: &QueueDrag, w, cx| {
+                            if drag.0 != idx {
+                                cb_drop(drag.0, idx, w, cx);
+                            }
+                        })
+                        .on_click(move |_, w, cx| cb_jump(idx, w, cx))
+                        .child(icon(IconName::GripVertical, 12.0, palette.text_secondary))
+                        .child(artwork_box(entry.artwork_path.as_deref(), 32.0, false, palette))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(palette.text_primary)
+                                        .truncate()
+                                        .child(entry.title.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .text_xs()
+                                        .text_color(palette.text_secondary)
+                                        .truncate()
+                                        .child(entry.artist.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_shrink_0()
+                                .gap_0p5()
+                                .when(idx > 0, |el| {
+                                    el.child(small_icon_btn(
+                                        ("q-up-mv", idx).into(),
+                                        IconName::ArrowUp,
+                                        palette,
+                                        move |w, cx| cb_up(idx, idx - 1, w, cx),
+                                    ))
+                                })
+                                .when(idx + 1 < count, |el| {
+                                    el.child(small_icon_btn(
+                                        ("q-dn-mv", idx).into(),
+                                        IconName::ArrowDown,
+                                        palette,
+                                        move |w, cx| cb_down(idx, idx + 1, w, cx),
+                                    ))
+                                })
+                                .child(small_icon_btn(
+                                    ("q-rm", idx).into(),
+                                    IconName::X,
                                     palette,
-                                    move |w, cx| cb_up(idx, idx - 1, w, cx),
-                                ))
-                            })
-                            .when(idx + 1 < count, |el| {
-                                el.child(small_icon_btn(
-                                    ("q-dn-mv", idx).into(),
-                                    IconName::ArrowDown,
-                                    palette,
-                                    move |w, cx| cb_down(idx, idx + 1, w, cx),
-                                ))
-                            })
-                            .child(small_icon_btn(
-                                ("q-rm", idx).into(),
-                                IconName::X,
-                                palette,
-                                move |w, cx| cb_rm(idx, w, cx),
-                            )),
-                    ),
-            );
-        }
+                                    move |w, cx| cb_rm(idx, w, cx),
+                                )),
+                        )
+                })
+                .collect()
+        })
+        .size_full()
+        .track_scroll(upcoming_scroll);
+
+        body = body.child(
+            div()
+                .relative()
+                .flex_shrink_0()
+                .w_full()
+                .h(px(list_h))
+                .child(up_list)
+                .vertical_scrollbar(upcoming_scroll),
+        );
     }
 
     div()

@@ -4,6 +4,7 @@ use gpui_kit::{
     assets::IconName, component::scroll::ScrollableElement as _, prelude::FluentBuilder, *,
 };
 use retrono_core::{NowPlayingEnrichment, PlaybackState};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum NowPlayingTab {
@@ -165,7 +166,7 @@ pub fn render_now_playing(
                         .child(fmt_duration(playback.position_secs))
                         .child(render_waveform_seekbar(
                             "np-waveform",
-                            &track.waveform,
+                            track.waveform.clone(),
                             playback.position_secs,
                             playback.duration_secs,
                             110.0,
@@ -529,7 +530,7 @@ pub fn render_display_mode(
             t.album.clone().unwrap_or_default(),
             t.artwork_path.as_deref(),
             t.format.display_badge(),
-            t.waveform.as_slice(),
+            t.waveform.clone(),
         ),
         None => (
             "Nothing Playing".into(),
@@ -537,7 +538,7 @@ pub fn render_display_mode(
             String::new(),
             None,
             String::new(),
-            &[][..],
+            Arc::from([]),
         ),
     };
     let album_and_badge = [album.as_str(), badge.as_str()]

@@ -130,6 +130,11 @@ pub enum WriteOp {
         execute: bool,
         ack: flume::Sender<CoreResult<LibraryCleanupReport>>,
     },
+    DeleteFileIds {
+        ids: Vec<i64>,
+        run_orphan_cleanup: bool,
+        ack: flume::Sender<CoreResult<()>>,
+    },
     ApplyTrackTagEdit {
         edit: TrackTagEdit,
         ack: flume::Sender<CoreResult<()>>,
@@ -360,6 +365,13 @@ pub fn apply_op(conn: &mut Connection, op: WriteOp) {
             ack,
         } => {
             let _ = ack.send(cleanup_library(conn, &artwork_dir, execute));
+        }
+        WriteOp::DeleteFileIds {
+            ids,
+            run_orphan_cleanup,
+            ack,
+        } => {
+            let _ = ack.send(delete_file_ids(conn, &ids, run_orphan_cleanup));
         }
         WriteOp::ApplyTrackTagEdit { edit, ack } => {
             let _ = ack.send(apply_track_tag_edit(conn, &edit));
@@ -1261,6 +1273,34 @@ fn restore_from(conn: &mut Connection, src: &Path) -> CoreResult<()> {
     drop(src_conn);
     crate::schema::migrate(conn)?;
     let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    Ok(())
+}
+
+fn delete_file_ids(
+    conn: &mut Connection,
+    ids: &[i64],
+    run_orphan_cleanup: bool,
+) -> CoreResult<()> {
+    if !ids.is_empty() {
+        let tx = conn.transaction().map_err(db_err)?;
+        for fid in ids {
+            tx.prepare_cached("DELETE FROM tracks WHERE file_id = ?1")
+                .map_err(db_err)?
+                .execute(params![fid])
+                .map_err(db_err)?;
+            tx.prepare_cached("DELETE FROM files WHERE id = ?1")
+                .map_err(db_err)?
+                .execute(params![fid])
+                .map_err(db_err)?;
+        }
+        cleanup_orphans(&tx)?;
+        tx.commit().map_err(db_err)?;
+    } else if run_orphan_cleanup {
+        let tx = conn.transaction().map_err(db_err)?;
+        cleanup_orphans(&tx)?;
+        tx.commit().map_err(db_err)?;
+    }
+    let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA optimize;");
     Ok(())
 }
 

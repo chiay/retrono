@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
-use ws_rpc::{RpcStateSnapshot, WsRpcServer};
+use ws_rpc::{RpcStateProvider, WsRpcServer};
 
 #[derive(Clone)]
 struct ResolvedTrack {
@@ -33,7 +33,7 @@ struct ResolvedTrack {
     album_lufs: Option<f64>,
     true_peak_db: Option<f64>,
     dynamic_range: Option<f64>,
-    waveform: Vec<u8>,
+    waveform: Arc<[u8]>,
 }
 
 #[derive(Clone)]
@@ -76,7 +76,7 @@ impl TrackMetaResolver {
                 album_lufs: None,
                 true_peak_db: None,
                 dynamic_range: None,
-                waveform: Vec::new(),
+                waveform: Arc::from([]),
             };
         }
         if let Some((cached_path, meta)) = self.cache.lock().unwrap().as_ref() {
@@ -97,7 +97,7 @@ impl TrackMetaResolver {
                 album_lufs: analysis.as_ref().and_then(|a| a.album_lufs),
                 true_peak_db: analysis.as_ref().map(|a| a.true_peak_db),
                 dynamic_range: analysis.as_ref().map(|a| a.dynamic_range),
-                waveform: analysis.map(|a| a.waveform).unwrap_or_default(),
+                waveform: analysis.map(|a| Arc::from(a.waveform)).unwrap_or_else(|| Arc::from([])),
             },
             _ => match retrono_library::scanner::scan_single_file(0, path, &self.artwork) {
                 Some(scanned) => ResolvedTrack {
@@ -110,7 +110,7 @@ impl TrackMetaResolver {
                     album_lufs: analysis.as_ref().and_then(|a| a.album_lufs),
                     true_peak_db: analysis.as_ref().map(|a| a.true_peak_db),
                     dynamic_range: analysis.as_ref().map(|a| a.dynamic_range),
-                    waveform: analysis.map(|a| a.waveform).unwrap_or_default(),
+                    waveform: analysis.map(|a| Arc::from(a.waveform)).unwrap_or_else(|| Arc::from([])),
                 },
                 None => ResolvedTrack {
                     track_id: None,
@@ -122,7 +122,7 @@ impl TrackMetaResolver {
                     album_lufs: None,
                     true_peak_db: None,
                     dynamic_range: None,
-                    waveform: Vec::new(),
+                    waveform: Arc::from([]),
                 },
             },
         };
@@ -262,6 +262,8 @@ struct CoreRuntime {
     volume_leveling_shared: Arc<Mutex<VolumeLevelingConfig>>,
     dsp_config: DspConfig,
     dsp_presets: Vec<DspPreset>,
+    dsp_dirty_at: Option<Instant>,
+    last_full_playback_key: Option<(Option<PathBuf>, bool, usize, u32, bool, Option<String>, usize)>,
     opra_catalog: Arc<Mutex<Vec<OpraProfile>>>,
     opra_syncing: Arc<AtomicBool>,
     sleep_timer_end: Option<Instant>,
@@ -488,6 +490,8 @@ impl CoreRuntime {
             volume_leveling_shared,
             dsp_config,
             dsp_presets,
+            dsp_dirty_at: None,
+            last_full_playback_key: None,
             opra_catalog: Arc::new(Mutex::new(initial_opra)),
             opra_syncing: Arc::new(AtomicBool::new(false)),
             sleep_timer_end: None,
@@ -512,6 +516,16 @@ impl CoreRuntime {
             CoreEvent::PlaybackUpdated(st) => {
                 *self.shared.playback.lock().unwrap() = st.clone();
             }
+            CoreEvent::PlaybackPositionUpdated {
+                position_secs,
+                processing_speed,
+                clipping,
+            } => {
+                let mut pb = self.shared.playback.lock().unwrap();
+                pb.position_secs = *position_secs;
+                pb.signal_path.processing_speed = *processing_speed;
+                pb.signal_path.clipping = *clipping;
+            }
             CoreEvent::QueueUpdated(q) => {
                 *self.shared.queue.lock().unwrap() = q.clone();
             }
@@ -522,6 +536,12 @@ impl CoreRuntime {
         }
         let _ = self.shared.evt_bcast.send(ev.clone());
         let _ = self.evt_tx.send(ev);
+    }
+
+    fn flush_dsp_if_dirty(&mut self) {
+        if self.dsp_dirty_at.take().is_some() {
+            self.persist_dsp();
+        }
     }
 
     fn make_playback_cb(&self) -> Arc<dyn Fn(PlaybackState) + Send + Sync> {
@@ -1187,8 +1207,8 @@ impl CoreRuntime {
                                     })
                                     .unwrap_or(false);
                                 if should_snap {
-                                    if let Ok(snap) = db.snapshot() {
-                                        let _ = tx.send(CoreEvent::LibraryUpdated(snap));
+                                    if let Ok(stats) = db.stats() {
+                                        let _ = tx.send(CoreEvent::StatsUpdated(stats));
                                     }
                                 }
                             },
@@ -1248,13 +1268,9 @@ impl CoreRuntime {
                 self.emit_queue();
             }
             CoreCommand::PlayTracks { paths, start_index } => {
-                if start_index == 0 && !paths.is_empty() {
+                if start_index < paths.len() {
                     self.cancel_radio();
-                    self.audio.open_files(paths);
-                    self.emit_queue();
-                } else if start_index < paths.len() {
-                    self.cancel_radio();
-                    self.audio.open_files(paths[start_index..].to_vec());
+                    self.audio.open_slice(&paths[start_index..]);
                     self.emit_queue();
                 }
             }
@@ -1449,10 +1465,11 @@ impl CoreRuntime {
             CoreCommand::SetDspConfig(cfg) => {
                 self.dsp_config = cfg.clone();
                 self.audio.set_dsp_config(cfg);
-                self.persist_dsp();
+                self.dsp_dirty_at = Some(Instant::now());
                 self.emit_dsp();
             }
             CoreCommand::SaveDspPreset { name, config } => {
+                self.flush_dsp_if_dirty();
                 let id = name
                     .trim()
                     .to_ascii_lowercase()
@@ -1489,6 +1506,7 @@ impl CoreRuntime {
                     self.dsp_config.opra_eq.gain_db = prof.gain_db;
                     self.dsp_config.opra_eq.bands = prof.bands;
                     self.audio.set_dsp_config(self.dsp_config.clone());
+                    self.dsp_dirty_at = None;
                     self.persist_dsp();
                     self.emit_dsp();
                 }
@@ -1528,14 +1546,28 @@ impl CoreRuntime {
             CoreCommand::RemoveWatchedFolder(id) => match self.library.db().remove_root(id) {
                 Ok(()) => {
                     self.restart_watcher();
-                    self.emit_library();
+                    let db = self.library.db().clone();
+                    let tx = self.evt_tx.clone();
+                    tokio::task::spawn_blocking(move || {
+                        if let Ok(snap) = db.snapshot() {
+                            let _ = tx.send(CoreEvent::LibraryUpdated(snap));
+                        }
+                    });
                 }
                 Err(e) => {
                     let _ = self.evt_tx.send(CoreEvent::Error(e.to_string()));
                 }
             },
             CoreCommand::RescanLibrary => self.spawn_scan(),
-            CoreCommand::LoadLibrary => self.emit_library(),
+            CoreCommand::LoadLibrary => {
+                let db = self.library.db().clone();
+                let tx = self.evt_tx.clone();
+                tokio::task::spawn_blocking(move || {
+                    if let Ok(snap) = db.snapshot() {
+                        let _ = tx.send(CoreEvent::LibraryUpdated(snap));
+                    }
+                });
+            }
             CoreCommand::LoadAlbumDetail {
                 album_id,
                 version_id,
@@ -1556,9 +1588,9 @@ impl CoreRuntime {
                     return;
                 }
                 if let Ok(detail) = self.library.db().album_detail(album_id, Some(version_id)) {
+                    let _ = self.evt_tx.send(CoreEvent::AlbumSummaryUpdated(detail.summary.clone()));
                     let _ = self.evt_tx.send(CoreEvent::AlbumDetailLoaded(detail));
                 }
-                self.emit_library();
             }
             CoreCommand::LoadArtistDetail(artist_id) => {
                 match self.library.db().artist_detail(artist_id) {
@@ -1580,22 +1612,30 @@ impl CoreRuntime {
                     }
                 }
             }
-            CoreCommand::SearchLibrary(query) => match self.library.db().search(&query, 20) {
-                Ok(results) => {
-                    let _ = self.evt_tx.send(CoreEvent::SearchResultsLoaded(results));
-                }
-                Err(e) => {
-                    let _ = self.evt_tx.send(CoreEvent::Error(e.to_string()));
-                }
-            },
-            CoreCommand::ApplyFocus(query) => match self.library.db().execute_focus(&query, 500) {
-                Ok(res) => {
-                    let _ = self.evt_tx.send(CoreEvent::FocusResultsLoaded(res));
-                }
-                Err(e) => {
-                    let _ = self.evt_tx.send(CoreEvent::Error(e.to_string()));
-                }
-            },
+            CoreCommand::SearchLibrary(query) => {
+                let db = self.library.db().clone();
+                let tx = self.evt_tx.clone();
+                tokio::task::spawn_blocking(move || match db.search(&query, 20) {
+                    Ok(results) => {
+                        let _ = tx.send(CoreEvent::SearchResultsLoaded(results));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(CoreEvent::Error(e.to_string()));
+                    }
+                });
+            }
+            CoreCommand::ApplyFocus(query) => {
+                let db = self.library.db().clone();
+                let tx = self.evt_tx.clone();
+                tokio::task::spawn_blocking(move || match db.execute_focus(&query, 500) {
+                    Ok(res) => {
+                        let _ = tx.send(CoreEvent::FocusResultsLoaded(res));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(CoreEvent::Error(e.to_string()));
+                    }
+                });
+            }
             CoreCommand::SaveBookmark { name, route, focus } => {
                 if let Err(e) = self.library.db().save_bookmark(name, route, focus) {
                     let _ = self.evt_tx.send(CoreEvent::Error(e.to_string()));
@@ -1704,8 +1744,11 @@ impl CoreRuntime {
                 }
             }
             CoreCommand::ToggleTrackFavorite(track_id) => {
-                let _ = self.library.db().toggle_track_favorite(track_id);
-                self.emit_library();
+                if self.library.db().toggle_track_favorite(track_id).is_ok() {
+                    if let Ok(Some(row)) = self.library.db().track_by_id(track_id) {
+                        let _ = self.evt_tx.send(CoreEvent::TrackUpdated(row));
+                    }
+                }
             }
             CoreCommand::SearchRadio(query) => {
                 let enricher = self.enricher.clone();
@@ -1872,37 +1915,73 @@ impl CoreRuntime {
                     .as_secs();
                 let dest = custom_dest
                     .unwrap_or_else(|| self.data_dir.join("backups").join(format!("retrono-backup-{ts}.db")));
-                match self.library.db().backup_to(dest) {
-                    Ok(info) => self.emit(CoreEvent::BackupCompleted(info)),
-                    Err(e) => self.emit(CoreEvent::Error(format!("backup failed: {e}"))),
-                }
+                let db = self.library.db().clone();
+                let tx = self.evt_tx.clone();
+                tokio::task::spawn_blocking(move || match db.backup_to(dest) {
+                    Ok(info) => {
+                        let _ = tx.send(CoreEvent::BackupCompleted(info));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(CoreEvent::Error(format!("backup failed: {e}")));
+                    }
+                });
             }
-            CoreCommand::RestoreDatabase(src) => match self.library.db().restore_from(src.clone()) {
-                Ok(()) => {
-                    self.emit(CoreEvent::RestoreCompleted(src));
-                    self.emit_library();
-                    self.emit_user_state();
-                    self.emit_graph_state();
-                }
-                Err(e) => self.emit(CoreEvent::Error(format!("restore failed: {e}"))),
-            },
+            CoreCommand::RestoreDatabase(src) => {
+                let db = self.library.db().clone();
+                let tx = self.evt_tx.clone();
+                let profile_id = self.active_profile_id;
+                let local_radio = self.local_radio_enabled;
+                let meta_settings = self.metadata_settings.clone();
+                let play_actions = self.play_actions.clone();
+                tokio::task::spawn_blocking(move || match db.restore_from(src.clone()) {
+                    Ok(()) => {
+                        let _ = tx.send(CoreEvent::RestoreCompleted(src));
+                        if let Ok(snap) = db.snapshot() {
+                            let _ = tx.send(CoreEvent::LibraryUpdated(snap));
+                        }
+                        let us = build_user_state_from_db(&db, profile_id, play_actions);
+                        let _ = tx.send(CoreEvent::UserStateUpdated(us));
+                        let gs = build_graph_state_from_db(&db, profile_id, local_radio, meta_settings);
+                        let _ = tx.send(CoreEvent::GraphStateUpdated(gs));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(CoreEvent::Error(format!("restore failed: {e}")));
+                    }
+                });
+            }
             CoreCommand::PreviewLibraryCleanup => {
                 let art_dir = self.data_dir.join("artwork");
-                match self.library.db().preview_cleanup(art_dir) {
-                    Ok(rep) => self.emit(CoreEvent::CleanupReportLoaded(rep)),
-                    Err(e) => self.emit(CoreEvent::Error(format!("cleanup preview failed: {e}"))),
-                }
+                let db = self.library.db().clone();
+                let tx = self.evt_tx.clone();
+                tokio::task::spawn_blocking(move || match db.preview_cleanup(art_dir) {
+                    Ok(rep) => {
+                        let _ = tx.send(CoreEvent::CleanupReportLoaded(rep));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(CoreEvent::Error(format!("cleanup preview failed: {e}")));
+                    }
+                });
             }
             CoreCommand::ExecuteLibraryCleanup => {
                 let art_dir = self.data_dir.join("artwork");
-                match self.library.db().execute_cleanup(art_dir) {
+                let db = self.library.db().clone();
+                let tx = self.evt_tx.clone();
+                let profile_id = self.active_profile_id;
+                let local_radio = self.local_radio_enabled;
+                let meta_settings = self.metadata_settings.clone();
+                tokio::task::spawn_blocking(move || match db.execute_cleanup(art_dir) {
                     Ok(rep) => {
-                        self.emit(CoreEvent::CleanupReportLoaded(rep));
-                        self.emit_library();
-                        self.emit_graph_state();
+                        let _ = tx.send(CoreEvent::CleanupReportLoaded(rep));
+                        if let Ok(snap) = db.snapshot() {
+                            let _ = tx.send(CoreEvent::LibraryUpdated(snap));
+                        }
+                        let gs = build_graph_state_from_db(&db, profile_id, local_radio, meta_settings);
+                        let _ = tx.send(CoreEvent::GraphStateUpdated(gs));
                     }
-                    Err(e) => self.emit(CoreEvent::Error(format!("cleanup failed: {e}"))),
-                }
+                    Err(e) => {
+                        let _ = tx.send(CoreEvent::Error(format!("cleanup failed: {e}")));
+                    }
+                });
             }
             CoreCommand::SaveTrackTags(edit) => {
                 if edit.write_to_file {
@@ -1912,10 +1991,17 @@ impl CoreRuntime {
                     }
                 }
                 let path = edit.path.clone();
+                let track_id = edit.track_id;
                 match self.library.db().apply_track_tag_edit(edit) {
                     Ok(()) => {
                         self.meta_resolver.invalidate(&path);
-                        self.emit_library();
+                        if let Ok(Some(row)) = self.library.db().track_by_id(track_id) {
+                            let aid = row.album_id;
+                            let _ = self.evt_tx.send(CoreEvent::TrackUpdated(row));
+                            if let Ok(Some(summary)) = self.library.db().album_summary_by_id(aid) {
+                                let _ = self.evt_tx.send(CoreEvent::AlbumSummaryUpdated(summary));
+                            }
+                        }
                         self.emit_graph_state();
                     }
                     Err(e) => self.emit(CoreEvent::Error(format!("tag update failed: {e}"))),
@@ -1956,9 +2042,9 @@ impl CoreRuntime {
             {
                 Ok(()) => {
                     if let Ok(detail) = self.library.db().album_detail(album_id, None) {
+                        self.emit(CoreEvent::AlbumSummaryUpdated(detail.summary.clone()));
                         self.emit(CoreEvent::AlbumDetailLoaded(detail));
                     }
-                    self.emit_library();
                 }
                 Err(e) => self.emit(CoreEvent::Error(format!("apply album id failed: {e}"))),
             },
@@ -1978,6 +2064,47 @@ impl CoreRuntime {
                 self.emit(CoreEvent::ShortcutsUpdated(defs));
             }
         }
+    }
+}
+
+fn playback_key(state: &PlaybackState) -> (Option<PathBuf>, bool, usize, u32, bool, Option<String>, usize) {
+    (
+        state.current_track.as_ref().map(|t| t.path.clone()),
+        state.playing,
+        state.queue_len,
+        state.volume.to_bits(),
+        state.muted,
+        state.active_device.clone(),
+        state.signal_path.stages.len(),
+    )
+}
+
+fn build_user_state_from_db(
+    db: &SqliteStore,
+    profile_id: i64,
+    play_actions: PlayActionPrefs,
+) -> retrono_core::UserStateSnapshot {
+    db.user_state_snapshot(profile_id, play_actions)
+        .unwrap_or_default()
+}
+
+fn build_graph_state_from_db(
+    db: &SqliteStore,
+    profile_id: i64,
+    local_radio_enabled: bool,
+    metadata_settings: MetadataSettings,
+) -> GraphStateSnapshot {
+    GraphStateSnapshot {
+        composers: db.list_composers().unwrap_or_default(),
+        works: db.list_works().unwrap_or_default(),
+        tags: db.list_tags().unwrap_or_default(),
+        bookmarks: db.list_bookmarks().unwrap_or_default(),
+        smart_playlists: db.list_smart_playlists(profile_id).unwrap_or_default(),
+        radio_stations: db.list_radio_stations().unwrap_or_default(),
+        daily_mixes: db.generate_daily_mixes(4).unwrap_or_default(),
+        facets: db.focus_facets_summary().unwrap_or_default(),
+        local_radio_enabled,
+        metadata_settings,
     }
 }
 
@@ -2355,12 +2482,21 @@ fn start_with_config(cfg: ServerConfig) -> CoreResult<HeadlessServer> {
                         }
                         out
                     });
+                    let shared_resync = core.shared.clone();
+                    let resync_fn: Arc<dyn Fn() -> Vec<CoreEvent> + Send + Sync> = Arc::new(move || {
+                        vec![
+                            CoreEvent::PlaybackUpdated(shared_resync.playback.lock().unwrap().clone()),
+                            CoreEvent::QueueUpdated(shared_resync.queue.lock().unwrap().clone()),
+                            CoreEvent::ZonesUpdated(shared_resync.zones.lock().unwrap().clone()),
+                        ]
+                    });
                     let bind_orat = SocketAddr::new(cfg.bind_ip, cfg.network.orat_port);
                     if let Ok(srv) = OratRemoteServer::start(
                         bind_orat,
                         cmd_tx_c.clone(),
                         evt_bcast.clone(),
                         init_fn,
+                        resync_fn,
                     ) {
                         orat_addr = Some(srv.addr());
                         core.server_status.orat_listening = Some(srv.addr().to_string());
@@ -2376,26 +2512,23 @@ fn start_with_config(cfg: ServerConfig) -> CoreResult<HeadlessServer> {
 
                     if cfg.network.ws_rpc_enabled {
                         let shared_rpc = core.shared.clone();
-                        let state_fn: ws_rpc::RpcStateFn = Arc::new(move |search_q| {
-                            let stats = shared_rpc
-                                .db
-                                .snapshot()
-                                .map(|s| s.stats)
-                                .unwrap_or_default();
-                            let search = search_q.and_then(|q| shared_rpc.db.search(q, 20).ok());
-                            RpcStateSnapshot {
-                                playback: shared_rpc.playback.lock().unwrap().clone(),
-                                zones: shared_rpc.zones.lock().unwrap().clone(),
-                                queue: shared_rpc.queue.lock().unwrap().clone(),
-                                stats,
-                                search,
-                            }
-                        });
+                        let s_pb = shared_rpc.clone();
+                        let s_z = shared_rpc.clone();
+                        let s_q = shared_rpc.clone();
+                        let s_st = shared_rpc.clone();
+                        let s_sr = shared_rpc;
+                        let provider = RpcStateProvider {
+                            playback: Arc::new(move || s_pb.playback.lock().unwrap().clone()),
+                            zones: Arc::new(move || s_z.zones.lock().unwrap().clone()),
+                            queue: Arc::new(move || s_q.queue.lock().unwrap().clone()),
+                            stats: Arc::new(move || s_st.db.stats().unwrap_or_default()),
+                            search: Arc::new(move |q| s_sr.db.search(q, 20).ok()),
+                        };
                         let bind_ws = SocketAddr::new(cfg.bind_ip, cfg.network.ws_rpc_port);
                         if let Ok(srv) = WsRpcServer::start(
                             bind_ws,
                             cmd_tx_c.clone(),
-                            state_fn,
+                            provider,
                             evt_bcast.clone(),
                         ) {
                             ws_addr = Some(srv.addr());
@@ -2405,13 +2538,8 @@ fn start_with_config(cfg: ServerConfig) -> CoreResult<HeadlessServer> {
                     }
                 }
 
-                core.emit_devices();
-                core.emit_library();
                 core.emit_queue();
-                core.emit_user_state();
                 core.emit_dsp();
-                core.emit_opra("");
-                core.emit_graph_state();
                 core.emit_zones();
                 core.emit_network_status();
                 core.emit(CoreEvent::ShortcutsUpdated(core.shortcuts.clone()));
@@ -2419,6 +2547,36 @@ fn start_with_config(cfg: ServerConfig) -> CoreResult<HeadlessServer> {
                 core.meta_resolver.enrich(&mut init_state);
                 core.emit(CoreEvent::PlaybackUpdated(init_state));
                 let _ = ready_tx.send((orat_addr, slim_addr, slim_http_addr, ws_addr));
+
+                // Emit heavy startup snapshots asynchronously so core startup never blocks.
+                {
+                    let db = core.library.db().clone();
+                    let tx = evt_tx_c.clone();
+                    let opra = core.opra_catalog.clone();
+                    let profile_id = core.active_profile_id;
+                    let local_radio = core.local_radio_enabled;
+                    let meta_settings = core.metadata_settings.clone();
+                    let play_actions = core.play_actions.clone();
+                    let cmd_dev = cmd_tx_c.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let _ = cmd_dev.send(CoreCommand::RefreshDevices);
+                        if let Ok(snap) = db.snapshot() {
+                            let _ = tx.send(CoreEvent::LibraryUpdated(snap));
+                        }
+                        let us = build_user_state_from_db(&db, profile_id, play_actions);
+                        let _ = tx.send(CoreEvent::UserStateUpdated(us));
+                        {
+                            let cat = opra.lock().unwrap();
+                            let _ = tx.send(CoreEvent::OpraCatalogUpdated {
+                                syncing: false,
+                                total: cat.len(),
+                                results: search_opra(&cat, "", 40),
+                            });
+                        }
+                        let gs = build_graph_state_from_db(&db, profile_id, local_radio, meta_settings);
+                        let _ = tx.send(CoreEvent::GraphStateUpdated(gs));
+                    });
+                }
 
                 let mut tick = tokio::time::interval(Duration::from_millis(250));
                 loop {
@@ -2432,6 +2590,7 @@ fn start_with_config(cfg: ServerConfig) -> CoreResult<HeadlessServer> {
                             if let Ok(mut state) = pb {
                                 core.on_track_active(&state);
                                 core.meta_resolver.enrich(&mut state);
+                                core.last_full_playback_key = Some(playback_key(&state));
                                 core.emit(CoreEvent::PlaybackUpdated(state));
                             }
                         }
@@ -2444,6 +2603,9 @@ fn start_with_config(cfg: ServerConfig) -> CoreResult<HeadlessServer> {
                             }
                         }
                         _ = tick.tick() => {
+                            if core.dsp_dirty_at.is_some_and(|t| t.elapsed() >= Duration::from_millis(200)) {
+                                core.flush_dsp_if_dirty();
+                            }
                             if let Some(ref srv) = orat_srv {
                                 let count = srv.connected_clients();
                                 if count != core.server_status.connected_clients {
@@ -2463,13 +2625,24 @@ fn start_with_config(cfg: ServerConfig) -> CoreResult<HeadlessServer> {
                             }
                             let mut state = core.audio.state();
                             if state.playing {
-                                core.on_track_active(&state);
-                                core.meta_resolver.enrich(&mut state);
-                                core.emit(CoreEvent::PlaybackUpdated(state));
+                                let key = playback_key(&state);
+                                if core.last_full_playback_key.as_ref() == Some(&key) {
+                                    core.emit(CoreEvent::PlaybackPositionUpdated {
+                                        position_secs: state.position_secs,
+                                        processing_speed: state.signal_path.processing_speed,
+                                        clipping: state.signal_path.clipping,
+                                    });
+                                } else {
+                                    core.on_track_active(&state);
+                                    core.meta_resolver.enrich(&mut state);
+                                    core.last_full_playback_key = Some(playback_key(&state));
+                                    core.emit(CoreEvent::PlaybackUpdated(state));
+                                }
                             }
                         }
                     }
                 }
+                core.flush_dsp_if_dirty();
                 if let Some(mut s) = ws_srv {
                     s.shutdown();
                 }
@@ -2914,7 +3087,7 @@ mod tests {
                 lufs: None,
                 true_peak_db: None,
                 dynamic_range: None,
-                waveform: Vec::new(),
+                waveform: Arc::from([]),
                 format: fmt,
                 duration_secs: 10.0,
             }),
@@ -2937,7 +3110,7 @@ mod tests {
                 lufs: None,
                 true_peak_db: None,
                 dynamic_range: None,
-                waveform: Vec::new(),
+                waveform: Arc::from([]),
                 format: fmt,
                 duration_secs: 1.0,
             }),

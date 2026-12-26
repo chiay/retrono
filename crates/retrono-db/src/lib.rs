@@ -678,28 +678,63 @@ impl SqliteStore {
         rx.recv().map_err(|e| CoreError::Backend(e.to_string()))?
     }
 
+    fn run_cleanup(&self, artwork_dir: PathBuf, execute: bool) -> CoreResult<LibraryCleanupReport> {
+        let (files, orphaned_albums, referenced_art) = self.with_reader(|c| {
+            Ok((
+                queries::list_file_ids_and_paths(c)?,
+                queries::count_orphaned_albums(c)?,
+                queries::list_referenced_artwork(c)?,
+            ))
+        })?;
+
+        // Run filesystem stat/readdir/unlink work on the caller thread instead of blocking the SQLite writer.
+        let missing_file_ids: Vec<i64> = files
+            .into_iter()
+            .filter_map(|(id, p)| (!Path::new(&p).exists()).then_some(id))
+            .collect();
+
+        let mut stale_art = Vec::new();
+        let mut reclaimed_bytes = 0u64;
+        if artwork_dir.is_dir() {
+            for entry in std::fs::read_dir(&artwork_dir)?.flatten() {
+                let p = entry.path();
+                if p.is_file() && !referenced_art.contains(&p) {
+                    reclaimed_bytes += entry.metadata().map(|m| m.len()).unwrap_or(0);
+                    stale_art.push(p);
+                }
+            }
+        }
+
+        if execute {
+            let (tx, rx) = flume::bounded(1);
+            self.writer_tx
+                .send(WriteOp::DeleteFileIds {
+                    ids: missing_file_ids.clone(),
+                    run_orphan_cleanup: orphaned_albums > 0,
+                    ack: tx,
+                })
+                .map_err(|e| CoreError::Backend(e.to_string()))?;
+            rx.recv().map_err(|e| CoreError::Backend(e.to_string()))??;
+            for p in &stale_art {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+
+        Ok(LibraryCleanupReport {
+            missing_files: missing_file_ids.len(),
+            orphaned_albums,
+            stale_artwork_files: stale_art.len(),
+            reclaimed_bytes,
+            executed: execute,
+        })
+    }
+
     pub fn preview_cleanup(&self, artwork_dir: PathBuf) -> CoreResult<LibraryCleanupReport> {
-        let (tx, rx) = flume::bounded(1);
-        self.writer_tx
-            .send(WriteOp::CleanupLibrary {
-                artwork_dir,
-                execute: false,
-                ack: tx,
-            })
-            .map_err(|e| CoreError::Backend(e.to_string()))?;
-        rx.recv().map_err(|e| CoreError::Backend(e.to_string()))?
+        self.run_cleanup(artwork_dir, false)
     }
 
     pub fn execute_cleanup(&self, artwork_dir: PathBuf) -> CoreResult<LibraryCleanupReport> {
-        let (tx, rx) = flume::bounded(1);
-        self.writer_tx
-            .send(WriteOp::CleanupLibrary {
-                artwork_dir,
-                execute: true,
-                ack: tx,
-            })
-            .map_err(|e| CoreError::Backend(e.to_string()))?;
-        rx.recv().map_err(|e| CoreError::Backend(e.to_string()))?
+        self.run_cleanup(artwork_dir, true)
     }
 
     pub fn apply_track_tag_edit(&self, edit: TrackTagEdit) -> CoreResult<()> {

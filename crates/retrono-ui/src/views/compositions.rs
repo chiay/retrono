@@ -5,9 +5,11 @@ use gpui_kit::{
 };
 use retrono_core::{WorkDetail, WorkSummary};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 pub fn render_compositions(
-    works: &[WorkSummary],
+    works: Arc<[WorkSummary]>,
+    scroll_handle: &UniformListScrollHandle,
     layout: LayoutMetrics,
     palette: Palette,
     on_open_work: impl Fn(i64, &mut Window, &mut App) + Clone + 'static,
@@ -21,88 +23,98 @@ pub fn render_compositions(
         .into_any_element();
     }
 
-    let mut list = div()
-        .flex()
-        .flex_col()
-        .flex_1()
-        .min_h_0()
-        .gap_2();
+    let count = works.len();
+    let list_el = uniform_list("works-list", count, move |range, _, _| {
+        range
+            .map(|i| {
+                let w = &works[i];
+                let wid = w.id;
+                let cb = on_open_work.clone();
+                let sub = [
+                    Some(w.composer_name.clone()),
+                    w.catalog_no.clone(),
+                    w.musical_key.clone(),
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" · ");
 
-    for (i, w) in works.iter().enumerate() {
-        let wid = w.id;
-        let cb = on_open_work.clone();
-        let sub = [
-            Some(w.composer_name.clone()),
-            w.catalog_no.clone(),
-            w.musical_key.clone(),
-        ]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-        .join(" · ");
-
-        list = list.child(
-            div()
-                .id(("work-row", i))
-                .flex()
-                .flex_shrink_0()
-                .items_center()
-                .justify_between()
-                .w_full()
-                .min_w_0()
-                .gap_3()
-                .p_3()
-                .rounded_md()
-                .bg(palette.bg_surface)
-                .border_1()
-                .border_color(palette.border_subtle)
-                .cursor_pointer()
-                .hover(|s| s.bg(palette.bg_hover))
-                .on_click(move |_, w, cx| cb(wid, w, cx))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2p5()
-                        .min_w_0()
-                        .flex_1()
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .child(icon(IconName::BookOpen, 15.0, palette.accent_primary)),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .flex_1()
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(palette.text_primary)
-                                        .truncate()
-                                        .child(w.title.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(palette.text_secondary)
-                                        .truncate()
-                                        .child(sub),
-                                ),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .text_xs()
-                        .text_color(palette.text_secondary)
-                        .child(format!("{} perf", w.performance_count)),
-                ),
-        );
-    }
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_between()
+                    .w_full()
+                    .min_w_0()
+                    .h(px(64.0))
+                    .pb_2()
+                    .child(
+                        div()
+                            .id(("work-row", i))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .w_full()
+                            .h_full()
+                            .min_w_0()
+                            .gap_3()
+                            .px_3()
+                            .rounded_md()
+                            .bg(palette.bg_surface)
+                            .border_1()
+                            .border_color(palette.border_subtle)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(palette.bg_hover))
+                            .on_click(move |_, w, cx| cb(wid, w, cx))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2p5()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .child(icon(IconName::BookOpen, 15.0, palette.accent_primary)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(palette.text_primary)
+                                                    .truncate()
+                                                    .child(w.title.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(palette.text_secondary)
+                                                    .truncate()
+                                                    .child(sub),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .text_color(palette.text_secondary)
+                                    .child(format!("{} perf", w.performance_count)),
+                            ),
+                    )
+            })
+            .collect()
+    })
+    .size_full()
+    .track_scroll(scroll_handle);
 
     div()
         .flex()
@@ -113,12 +125,21 @@ pub fn render_compositions(
         .gap_4()
         .child(
             div()
+                .flex_shrink_0()
                 .text_2xl()
                 .font_weight(FontWeight::BOLD)
                 .text_color(palette.text_primary)
                 .child("Compositions"),
         )
-        .child(list.overflow_y_scrollbar().id("works-list"))
+        .child(
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .child(list_el)
+                .vertical_scrollbar(scroll_handle),
+        )
         .into_any_element()
 }
 
@@ -127,7 +148,7 @@ pub fn render_work_detail(
     layout: LayoutMetrics,
     palette: Palette,
     on_open_album: impl Fn(i64, &mut Window, &mut App) + Clone + 'static,
-    on_play: impl Fn(Vec<PathBuf>, usize, &mut Window, &mut App) + Clone + 'static,
+    on_play: impl Fn(Arc<[PathBuf]>, usize, &mut Window, &mut App) + Clone + 'static,
 ) -> impl IntoElement {
     let w = &detail.summary;
     let meta = [
@@ -142,7 +163,9 @@ pub fn render_work_detail(
 
     let mut perfs = div().flex().flex_col().gap_4();
     for (pi, p) in detail.performances.iter().enumerate() {
-        let paths: Vec<PathBuf> = p.tracks.iter().map(|t| t.path.clone()).collect();
+        let paths: Arc<[PathBuf]> = Arc::from(
+            p.tracks.iter().map(|t| t.path.clone()).collect::<Vec<_>>(),
+        );
         let cb_play_all = on_play.clone();
         let play_all_paths = paths.clone();
         let cb_alb = on_open_album.clone();

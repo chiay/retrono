@@ -1075,7 +1075,7 @@ fn run_pipeline(
                 lufs: None,
                 true_peak_db: None,
                 dynamic_range: None,
-                waveform: Vec::new(),
+                waveform: Arc::from([]),
                 format: src_fmt,
                 duration_secs,
             });

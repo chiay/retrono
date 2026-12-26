@@ -8,6 +8,7 @@ use gpui_kit::{
 };
 use retrono_core::{AlbumDetail, AlbumIdentificationCandidate, TagSummary, TrackTagEdit};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 pub struct TagEditorInputs<'a> {
     pub editing_track_id: Option<i64>,
@@ -26,7 +27,7 @@ pub fn render_album_detail(
     tag_editor: TagEditorInputs<'_>,
     layout: LayoutMetrics,
     palette: Palette,
-    on_play: impl Fn(Vec<PathBuf>, usize, &mut Window, &mut App) + Clone + 'static,
+    on_play: impl Fn(Arc<[PathBuf]>, usize, &mut Window, &mut App) + Clone + 'static,
     on_play_next: impl Fn(Vec<PathBuf>, &mut Window, &mut App) + 'static,
     on_add_queue: impl Fn(Vec<PathBuf>, &mut Window, &mut App) + 'static,
     on_listen_later: impl Fn(i64, &mut Window, &mut App) + 'static,
@@ -46,10 +47,11 @@ pub fn render_album_detail(
         .map(|[r, g, b]| rgba(((r as u32) << 24) | ((g as u32) << 16) | ((b as u32) << 8) | 0x38))
         .unwrap_or_else(|| palette.bg_surface.into());
 
-    let all_paths: Vec<PathBuf> = detail.tracks.iter().map(|t| t.path.clone()).collect();
+    let all_paths_vec: Vec<PathBuf> = detail.tracks.iter().map(|t| t.path.clone()).collect();
+    let all_paths: Arc<[PathBuf]> = Arc::from(all_paths_vec.as_slice());
     let play_all_paths = all_paths.clone();
-    let next_paths = all_paths.clone();
-    let add_q_paths = all_paths.clone();
+    let next_paths = all_paths_vec.clone();
+    let add_q_paths = all_paths_vec;
     let ll_album_id = album.id;
     let cb_play_all = on_play.clone();
 

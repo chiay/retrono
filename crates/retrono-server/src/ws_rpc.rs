@@ -11,15 +11,14 @@ use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 use tokio_tungstenite::tungstenite::Message;
 
-pub struct RpcStateSnapshot {
-    pub playback: PlaybackState,
-    pub zones: ZonesSnapshot,
-    pub queue: QueueSnapshot,
-    pub stats: LibraryStats,
-    pub search: Option<SearchResults>,
+#[derive(Clone)]
+pub struct RpcStateProvider {
+    pub playback: Arc<dyn Fn() -> PlaybackState + Send + Sync>,
+    pub zones: Arc<dyn Fn() -> ZonesSnapshot + Send + Sync>,
+    pub queue: Arc<dyn Fn() -> QueueSnapshot + Send + Sync>,
+    pub stats: Arc<dyn Fn() -> LibraryStats + Send + Sync>,
+    pub search: Arc<dyn Fn(&str) -> Option<SearchResults> + Send + Sync>,
 }
-
-pub type RpcStateFn = Arc<dyn Fn(Option<&str>) -> RpcStateSnapshot + Send + Sync>;
 
 pub struct WsRpcServer {
     addr: SocketAddr,
@@ -31,7 +30,7 @@ impl WsRpcServer {
     pub fn start(
         bind_addr: SocketAddr,
         cmd_tx: flume::Sender<CoreCommand>,
-        state_fn: RpcStateFn,
+        state: RpcStateProvider,
         evt_tx: broadcast::Sender<CoreEvent>,
     ) -> CoreResult<Self> {
         let std_listener = std::net::TcpListener::bind(bind_addr)?;
@@ -49,7 +48,7 @@ impl WsRpcServer {
                 match listener.accept().await {
                     Ok((stream, _)) => {
                         let c_tx = cmd_tx.clone();
-                        let s_fn = state_fn.clone();
+                        let s_fn = state.clone();
                         let e_rx = evt_tx.subscribe();
                         tokio::spawn(async move {
                             let _ = handle_ws_client(stream, c_tx, s_fn, e_rx).await;
@@ -88,7 +87,7 @@ impl Drop for WsRpcServer {
 async fn handle_ws_client(
     stream: tokio::net::TcpStream,
     cmd_tx: flume::Sender<CoreCommand>,
-    state_fn: RpcStateFn,
+    state: RpcStateProvider,
     mut evt_rx: broadcast::Receiver<CoreEvent>,
 ) -> CoreResult<()> {
     let ws = tokio_tungstenite::accept_async(stream)
@@ -105,7 +104,7 @@ async fn handle_ws_client(
                 };
                 match msg {
                     Message::Text(txt) => {
-                        let resp = handle_json_rpc(&txt, &cmd_tx, &state_fn, &mut subscribed);
+                        let resp = handle_json_rpc(&txt, &cmd_tx, &state, &mut subscribed).await;
                         if ws_tx.send(Message::Text(resp.into())).await.is_err() {
                             break;
                         }
@@ -124,6 +123,20 @@ async fn handle_ws_client(
                             "jsonrpc": "2.0",
                             "method": "playback.updated",
                             "params": st,
+                        });
+                        if ws_tx.send(Message::Text(notif.to_string().into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(CoreEvent::PlaybackPositionUpdated { position_secs, processing_speed, clipping }) => {
+                        let notif = json!({
+                            "jsonrpc": "2.0",
+                            "method": "playback.position",
+                            "params": {
+                                "position_secs": position_secs,
+                                "processing_speed": processing_speed,
+                                "clipping": clipping,
+                            },
                         });
                         if ws_tx.send(Message::Text(notif.to_string().into())).await.is_err() {
                             break;
@@ -150,7 +163,30 @@ async fn handle_ws_client(
                         }
                     }
                     Ok(_) => {}
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        let msgs = [
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "playback.updated",
+                                "params": (state.playback)(),
+                            }),
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "zones.updated",
+                                "params": (state.zones)(),
+                            }),
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "queue.updated",
+                                "params": (state.queue)(),
+                            }),
+                        ];
+                        for notif in msgs {
+                            if ws_tx.send(Message::Text(notif.to_string().into())).await.is_err() {
+                                return Ok(());
+                            }
+                        }
+                    }
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
@@ -177,10 +213,10 @@ fn rpc_err(id: Value, code: i32, message: &str) -> String {
     .to_string()
 }
 
-fn handle_json_rpc(
+async fn handle_json_rpc(
     raw: &str,
     cmd_tx: &flume::Sender<CoreCommand>,
-    state_fn: &RpcStateFn,
+    state: &RpcStateProvider,
     subscribed: &mut bool,
 ) -> String {
     let Ok(req) = serde_json::from_str::<Value>(raw) else {
@@ -231,10 +267,7 @@ fn handle_json_rpc(
             let _ = cmd_tx.send(CoreCommand::ToggleMute);
             rpc_ok(id, json!({ "ok": true }))
         }
-        "zones.list" => {
-            let snap = (state_fn)(None);
-            rpc_ok(id, serde_json::to_value(snap.zones).unwrap_or(Value::Null))
-        }
+        "zones.list" => rpc_ok(id, serde_json::to_value((state.zones)()).unwrap_or(Value::Null)),
         "zones.select" => {
             let zone_id = params
                 .get("zone_id")
@@ -293,24 +326,28 @@ fn handle_json_rpc(
             rpc_ok(id, json!({ "ok": true }))
         }
         "playback.get_state" => {
-            let snap = (state_fn)(None);
-            rpc_ok(
-                id,
-                serde_json::to_value(snap.playback).unwrap_or(Value::Null),
-            )
+            rpc_ok(id, serde_json::to_value((state.playback)()).unwrap_or(Value::Null))
         }
-        "queue.get" => {
-            let snap = (state_fn)(None);
-            rpc_ok(id, serde_json::to_value(snap.queue).unwrap_or(Value::Null))
-        }
+        "queue.get" => rpc_ok(id, serde_json::to_value((state.queue)()).unwrap_or(Value::Null)),
         "library.stats" => {
-            let snap = (state_fn)(None);
-            rpc_ok(id, serde_json::to_value(snap.stats).unwrap_or(Value::Null))
+            let getter = state.stats.clone();
+            let stats = tokio::task::spawn_blocking(move || (getter)())
+                .await
+                .unwrap_or_default();
+            rpc_ok(id, serde_json::to_value(stats).unwrap_or(Value::Null))
         }
         "library.search" => {
-            let q = params.get("query").and_then(Value::as_str).unwrap_or("");
-            let snap = (state_fn)(Some(q));
-            rpc_ok(id, serde_json::to_value(snap.search).unwrap_or(Value::Null))
+            let q = params
+                .get("query")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let getter = state.search.clone();
+            let res = tokio::task::spawn_blocking(move || (getter)(&q))
+                .await
+                .ok()
+                .flatten();
+            rpc_ok(id, serde_json::to_value(res).unwrap_or(Value::Null))
         }
         _ => rpc_err(id, -32601, "method not found"),
     }

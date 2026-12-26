@@ -4,7 +4,8 @@ use crate::analysis::{
 use crate::audio::{DeviceInfo, OutputConfig, PlaybackState};
 use crate::dsp::{DspConfig, DspPreset, OpraProfile};
 use crate::library::{
-    AlbumDetail, AlbumSummary, ArtistDetail, FolderEntry, LibrarySnapshot, SearchResults, TrackRow,
+    AlbumDetail, AlbumSummary, ArtistDetail, FolderEntry, LibrarySnapshot, LibraryStats,
+    SearchResults, TrackRow,
 };
 use crate::metadata::{
     FocusQuery, FocusResult, GraphStateSnapshot, MetadataSettings, NowPlayingEnrichment,
@@ -17,13 +18,14 @@ use crate::settings::{
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum CoreCommand {
     OpenFiles(Vec<PathBuf>),
     QueueNext(PathBuf),
     PlayTracks {
-        paths: Vec<PathBuf>,
+        paths: Arc<[PathBuf]>,
         start_index: usize,
     },
     TogglePlayPause,
@@ -172,6 +174,14 @@ pub enum CoreCommand {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum CoreEvent {
     PlaybackUpdated(PlaybackState),
+    PlaybackPositionUpdated {
+        position_secs: f64,
+        processing_speed: Option<f32>,
+        clipping: bool,
+    },
+    StatsUpdated(LibraryStats),
+    TrackUpdated(TrackRow),
+    AlbumSummaryUpdated(AlbumSummary),
     DevicesUpdated(Vec<DeviceInfo>),
     LibraryUpdated(LibrarySnapshot),
     AlbumDetailLoaded(AlbumDetail),

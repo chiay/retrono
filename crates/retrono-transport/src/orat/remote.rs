@@ -20,6 +20,7 @@ impl OratRemoteServer {
         cmd_tx: flume::Sender<CoreCommand>,
         evt_tx: broadcast::Sender<CoreEvent>,
         initial_events: Arc<dyn Fn() -> Vec<CoreEvent> + Send + Sync>,
+        resync_events: Arc<dyn Fn() -> Vec<CoreEvent> + Send + Sync>,
     ) -> CoreResult<Self> {
         let std_listener = std::net::TcpListener::bind(bind_addr)?;
         std_listener.set_nonblocking(true)?;
@@ -41,10 +42,11 @@ impl OratRemoteServer {
                         let c_tx = cmd_tx.clone();
                         let e_rx = evt_tx.subscribe();
                         let init = (initial_events)();
+                        let resync_fn = resync_events.clone();
                         let cnt = conn_c.clone();
                         cnt.fetch_add(1, Ordering::Relaxed);
                         tokio::spawn(async move {
-                            let _ = handle_remote_client(stream, c_tx, e_rx, init).await;
+                            let _ = handle_remote_client(stream, c_tx, e_rx, init, resync_fn).await;
                             cnt.fetch_sub(1, Ordering::Relaxed);
                         });
                     }
@@ -90,6 +92,7 @@ async fn handle_remote_client(
     cmd_tx: flume::Sender<CoreCommand>,
     mut evt_rx: broadcast::Receiver<CoreEvent>,
     initial_events: Vec<CoreEvent>,
+    resync_events: Arc<dyn Fn() -> Vec<CoreEvent> + Send + Sync>,
 ) -> CoreResult<()> {
     let _ = stream.set_nodelay(true);
     let (mut reader, mut writer) = stream.into_split();
@@ -109,7 +112,16 @@ async fn handle_remote_client(
                         break;
                     }
                 }
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    for ev in (resync_events)() {
+                        if write_frame(&mut writer, &OratRemoteMsg::Event(ev))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                }
                 Err(broadcast::error::RecvError::Closed) => break,
             }
         }

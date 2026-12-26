@@ -1,6 +1,7 @@
 use crate::metadata::{AlbumWorkGroup, ArtistCreditAppearance, CreditEntry, TagSummary, WorkSummary};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StorageRoot {
@@ -137,9 +138,9 @@ pub struct LibrarySnapshot {
     pub stats: LibraryStats,
     pub roots: Vec<StorageRoot>,
     pub recent_albums: Vec<AlbumSummary>,
-    pub albums: Vec<AlbumSummary>,
-    pub tracks: Vec<TrackRow>,
-    pub artists: Vec<ArtistSummary>,
+    pub albums: Arc<[AlbumSummary]>,
+    pub tracks: Arc<[TrackRow]>,
+    pub artists: Arc<[ArtistSummary]>,
     pub genres: Vec<GenreSummary>,
 }
 
@@ -149,9 +150,9 @@ impl Default for LibrarySnapshot {
             stats: LibraryStats::default(),
             roots: Vec::new(),
             recent_albums: Vec::new(),
-            albums: Vec::new(),
-            tracks: Vec::new(),
-            artists: Vec::new(),
+            albums: Arc::from([]),
+            tracks: Arc::from([]),
+            artists: Arc::from([]),
             genres: Vec::new(),
         }
     }

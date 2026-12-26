@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Codec {
@@ -174,7 +175,7 @@ pub struct TrackMeta {
     #[serde(default)]
     pub dynamic_range: Option<f64>,
     #[serde(default)]
-    pub waveform: Vec<u8>,
+    pub waveform: Arc<[u8]>,
     pub format: AudioFormat,
     pub duration_secs: f64,
 }

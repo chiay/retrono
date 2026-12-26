@@ -5,6 +5,7 @@ use gpui_kit::{
 use retrono_core::PlaybackState;
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::Arc;
 
 fn fmt_time(secs: f64) -> String {
     let total = secs.max(0.0).floor() as u64;
@@ -62,14 +63,14 @@ pub fn render_playbar(
                 track.title.clone(),
                 sub,
                 track.artwork_path.as_deref(),
-                track.waveform.as_slice(),
+                track.waveform.clone(),
             )
         }
         None => (
             "Nothing Playing".into(),
             "Open an audio file to begin".into(),
             None,
-            &[][..],
+            Arc::from([]),
         ),
     };
     let base_zone = playback
