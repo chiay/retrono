@@ -70,21 +70,21 @@ fn enumerate_hw_playback_devices() -> Vec<AlsaHwEntry> {
     entries
 }
 
-fn alsa_format_candidates(bit_depth: u8) -> &'static [(Format, u16)] {
+fn alsa_format_candidates(bit_depth: u8) -> [(Format, u16); 4] {
     match bit_depth {
-        1..=16 => &[
+        1..=16 => [
             (Format::s16(), 16),
             (Format::s24_3(), 24),
             (Format::s24(), 24),
             (Format::s32(), 32),
         ],
-        17..=24 => &[
+        17..=24 => [
             (Format::s24_3(), 24),
             (Format::s24(), 24),
             (Format::s32(), 32),
             (Format::s16(), 16),
         ],
-        _ => &[
+        _ => [
             (Format::s32(), 32),
             (Format::s24_3(), 24),
             (Format::s24(), 24),
@@ -113,7 +113,7 @@ fn try_open_pcm(device_id: &str, format: AudioFormat) -> CoreResult<(PCM, Format
             )));
         }
         let mut negotiated = None;
-        for &(cand, bits) in alsa_format_candidates(format.bit_depth) {
+        for (cand, bits) in alsa_format_candidates(format.bit_depth) {
             if hwp.set_format(cand).is_ok() {
                 negotiated = Some((cand, bits));
                 break;
@@ -134,7 +134,7 @@ fn try_open_pcm(device_id: &str, format: AudioFormat) -> CoreResult<(PCM, Format
 }
 
 fn recover_alsa_write_err(pcm: &PCM, err: alsa::Error) -> bool {
-    match err.errno() {
+    match err.errno().abs() {
         4 => true, // EINTR
         32 => pcm.prepare().is_ok(), // EPIPE (xrun)
         86 => {
@@ -142,7 +142,7 @@ fn recover_alsa_write_err(pcm: &PCM, err: alsa::Error) -> bool {
             for _ in 0..20 {
                 match pcm.resume() {
                     Ok(()) => return true,
-                    Err(e) if e.errno() == 11 => {
+                    Err(e) if e.errno().abs() == 11 => {
                         std::thread::sleep(std::time::Duration::from_millis(10));
                     }
                     Err(_) => break,
