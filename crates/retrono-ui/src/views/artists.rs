@@ -1,11 +1,12 @@
 use super::{artwork_box, empty_state};
 use crate::{layout::LayoutMetrics, theme::Palette};
-use gpui_kit::*;
+use gpui_kit::{component::scroll::ScrollableElement as _, *};
 use retrono_core::ArtistSummary;
 use std::sync::Arc;
 
 pub fn render_artists(
     artists: Arc<[ArtistSummary]>,
+    scroll_handle: &UniformListScrollHandle,
     layout: LayoutMetrics,
     palette: Palette,
     on_open_artist: impl Fn(i64, &mut Window, &mut App) + Clone + 'static,
@@ -55,60 +56,67 @@ pub fn render_artists(
                 ),
         )
         .child(
-            uniform_list("artists-grid", rows, move |range, _, _| {
-                range
-                    .map(|row_idx| {
-                        let start = row_idx * cols;
-                        let end = (start + cols).min(artists.len());
-                        let mut row = div().flex().w_full().gap(px(gap)).pb(px(gap));
-                        for i in start..end {
-                            let a = &artists[i];
-                            let id = a.id;
-                            let cb = on_open_artist.clone();
-                            row = row.child(
-                                div()
-                                    .id(("artist", i))
-                                    .flex()
-                                    .flex_col()
-                                    .flex_shrink_0()
-                                    .overflow_hidden()
-                                    .items_center()
-                                    .w(px(card_w))
-                                    .p_3()
-                                    .gap_2()
-                                    .rounded_lg()
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(palette.bg_hover))
-                                    .on_click(move |_, w, cx| cb(id, w, cx))
-                                    .child(artwork_box(a.artwork_path.as_deref(), avatar_size, true, palette))
-                                    .child(
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .child(
+                    uniform_list("artists-grid", rows, move |range, _, _| {
+                        range
+                            .map(|row_idx| {
+                                let start = row_idx * cols;
+                                let end = (start + cols).min(artists.len());
+                                let mut row = div().flex().w_full().gap(px(gap)).pb(px(gap));
+                                for i in start..end {
+                                    let a = &artists[i];
+                                    let id = a.id;
+                                    let cb = on_open_artist.clone();
+                                    row = row.child(
                                         div()
-                                            .w_full()
-                                            .text_center()
-                                            .text_sm()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(palette.text_primary)
-                                            .truncate()
-                                            .child(a.name.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .text_center()
-                                            .truncate()
-                                            .text_xs()
-                                            .text_color(palette.text_secondary)
-                                            .child(format!("{} albums · {} tracks", a.album_count, a.track_count)),
-                                    ),
-                            );
-                        }
-                        row
+                                            .id(("artist", i))
+                                            .flex()
+                                            .flex_col()
+                                            .flex_shrink_0()
+                                            .overflow_hidden()
+                                            .items_center()
+                                            .w(px(card_w))
+                                            .p_3()
+                                            .gap_2()
+                                            .rounded_lg()
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(palette.bg_hover))
+                                            .on_click(move |_, w, cx| cb(id, w, cx))
+                                            .child(artwork_box(a.artwork_path.as_deref(), avatar_size, true, palette))
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .text_center()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(palette.text_primary)
+                                                    .truncate()
+                                                    .child(a.name.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .text_center()
+                                                    .truncate()
+                                                    .text_xs()
+                                                    .text_color(palette.text_secondary)
+                                                    .child(format!("{} albums · {} tracks", a.album_count, a.track_count)),
+                                            ),
+                                    );
+                                }
+                                row
+                            })
+                            .collect()
                     })
-                    .collect()
-            })
-            .w_full()
-            .flex_1()
-            .min_h_0(),
+                    .track_scroll(scroll_handle)
+                    .size_full(),
+                )
+                .vertical_scrollbar(scroll_handle),
         )
         .into_any_element()
 }

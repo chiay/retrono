@@ -1,5 +1,7 @@
 use crate::{icons::icon, theme::Palette};
-use gpui_kit::{assets::IconName, prelude::FluentBuilder, *};
+use gpui_kit::{
+    assets::IconName, component::scroll::ScrollableElement as _, prelude::FluentBuilder, *,
+};
 use retrono_core::{DeviceInfo, DsdStrategy, OutputConfig, OutputMode, ZonesSnapshot};
 
 const RESYNC_PRESETS_MS: &[u32] = &[0, 100, 500, 1000];
@@ -143,12 +145,10 @@ pub fn render_device_picker(
     let zones_section = if zones.zones.len() > 1 {
         let active_id = zones.active_zone_id.clone();
         let mut zlist = div()
-            .id("dp-zones-list")
             .flex()
             .flex_col()
             .flex_shrink_0()
             .max_h(px(zones_max_h))
-            .overflow_y_scroll()
             .gap_1();
         for (zi, z) in zones.zones.iter().enumerate() {
             let is_active = z.id == active_id;
@@ -207,7 +207,7 @@ pub fn render_device_picker(
                                     .truncate()
                                     .text_xs()
                                     .text_color(if is_active {
-                                        palette.accent_primary
+                                        palette.accent_text
                                     } else {
                                         palette.text_primary
                                     })
@@ -249,7 +249,7 @@ pub fn render_device_picker(
                                 .cursor_pointer()
                                 .text_xs()
                                 .bg(palette.bg_surface)
-                                .text_color(palette.accent_primary)
+                                .text_color(palette.accent_text)
                                 .on_click(move |_, w, cx| cb_ungrp(zid_ungrp.clone(), w, cx))
                                 .child("Ungroup")
                                 .into_any_element()
@@ -297,13 +297,11 @@ pub fn render_device_picker(
     };
 
     let mut list = div()
-        .id("dp-device-list")
         .flex()
         .flex_col()
         .when(outer_scroll, |el| el.h(px(140.0)).flex_shrink_0())
         .when(!outer_scroll, |el| el.flex_1().min_h(px(96.0)))
         .w_full()
-        .overflow_y_scroll()
         .gap_1()
         .pr_1();
 
@@ -356,7 +354,7 @@ pub fn render_device_picker(
                                 IconName::Speaker,
                                 14.0,
                                 if active {
-                                    palette.accent_primary
+                                    palette.accent_text
                                 } else {
                                     palette.text_secondary
                                 },
@@ -368,7 +366,7 @@ pub fn render_device_picker(
                                     .text_sm()
                                     .truncate()
                                     .text_color(if active {
-                                        palette.accent_primary
+                                        palette.accent_text
                                     } else {
                                         palette.text_primary
                                     })
@@ -389,14 +387,14 @@ pub fn render_device_picker(
                                     .text_xs()
                                     .bg(palette.bg_sidebar)
                                     .text_color(if dev_is_asio {
-                                        palette.accent_primary
+                                        palette.accent_text
                                     } else {
                                         palette.text_secondary
                                     })
                                     .child(dev.backend.clone()),
                             )
                             .when(active, |el| {
-                                el.child(icon(IconName::Check, 13.0, palette.accent_primary))
+                                el.child(icon(IconName::Check, 13.0, palette.accent_text))
                             }),
                     ),
             );
@@ -541,7 +539,7 @@ pub fn render_device_picker(
                     .border_1()
                     .border_color(palette.border_subtle)
                     .text_xs()
-                    .text_color(palette.accent_primary)
+                    .text_color(palette.accent_text)
                     .hover(|s| s.bg(palette.bg_hover))
                     .on_click(move |_, w, cx| cb_panel(dev_id.clone(), w, cx))
                     .child("Open ASIO Control Panel"),
@@ -648,19 +646,21 @@ pub fn render_device_picker(
     if outer_scroll {
         card.child(
             div()
-                .id("dp-scroll-body")
                 .flex()
                 .flex_col()
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scroll()
                 .gap_2p5()
                 .children(zones_section)
-                .child(list)
-                .child(footer),
+                .child(list.overflow_y_scrollbar().id("dp-device-list"))
+                .child(footer)
+                .overflow_y_scrollbar()
+                .id("dp-scroll-body"),
         )
     } else {
-        card.children(zones_section).child(list).child(footer)
+        card.children(zones_section)
+            .child(list.overflow_y_scrollbar().id("dp-device-list"))
+            .child(footer)
     }
 }
 

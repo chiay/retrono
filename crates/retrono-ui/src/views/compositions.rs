@@ -1,6 +1,8 @@
 use super::{artwork_box, empty_state, fmt_duration};
 use crate::{icons::icon, layout::LayoutMetrics, theme::Palette};
-use gpui_kit::{assets::IconName, prelude::FluentBuilder, *};
+use gpui_kit::{
+    assets::IconName, component::scroll::ScrollableElement as _, prelude::FluentBuilder, *,
+};
 use retrono_core::{WorkDetail, WorkSummary};
 use std::path::PathBuf;
 
@@ -20,12 +22,10 @@ pub fn render_compositions(
     }
 
     let mut list = div()
-        .id("works-list")
         .flex()
         .flex_col()
         .flex_1()
         .min_h_0()
-        .overflow_y_scroll()
         .gap_2();
 
     for (i, w) in works.iter().enumerate() {
@@ -118,7 +118,7 @@ pub fn render_compositions(
                 .text_color(palette.text_primary)
                 .child("Compositions"),
         )
-        .child(list)
+        .child(list.overflow_y_scrollbar().id("works-list"))
         .into_any_element()
 }
 
@@ -281,17 +281,16 @@ pub fn render_work_detail(
     }
 
     div()
-        .id("view-work-detail")
         .flex()
         .flex_col()
         .flex_1()
         .min_h_0()
-        .overflow_y_scroll()
         .p(px(layout.hero_pad()))
         .gap_5()
         .child(
             div()
                 .flex()
+                .flex_shrink_0()
                 .flex_col()
                 .gap_1()
                 .child(
@@ -308,5 +307,7 @@ pub fn render_work_detail(
                         .child(meta),
                 ),
         )
-        .child(perfs)
+        .child(perfs.flex_shrink_0())
+        .overflow_y_scrollbar()
+        .id("view-work-detail")
 }

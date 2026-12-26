@@ -1,5 +1,5 @@
 use crate::{icons::icon, theme::Palette};
-use gpui_kit::{assets::IconName, prelude::FluentBuilder, *};
+use gpui_kit::{assets::IconName, component::scroll::ScrollableElement as _, prelude::FluentBuilder, *};
 use retrono_core::SignalPath;
 
 fn compute_card_height(stage_count: usize, has_footer: bool, max_height: f32) -> f32 {
@@ -29,12 +29,10 @@ pub fn render_signal_path_popover(
     let card_h = compute_card_height(path.stages.len(), has_footer, max_height);
 
     let mut body = div()
-        .id("sp-body")
         .flex()
         .flex_col()
         .flex_1()
         .min_h_0()
-        .overflow_y_scroll()
         .gap_2();
     if path.stages.is_empty() {
         body = body.child(
@@ -146,7 +144,7 @@ pub fn render_signal_path_popover(
                         .child(icon(IconName::X, 14.0, palette.text_secondary)),
                 ),
         )
-        .child(body)
+        .child(body.overflow_y_scrollbar().id("sp-body"))
         .when(has_footer, |el| {
             let mut footer = div()
                 .flex_shrink_0()
@@ -168,7 +166,7 @@ pub fn render_signal_path_popover(
                 footer = footer.child(
                     div()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(0xF04E58))
+                        .text_color(palette.error_text)
                         .child("CLIPPING"),
                 );
             }

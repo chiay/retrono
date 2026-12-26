@@ -1,5 +1,7 @@
 use crate::{icons::icon, theme::Palette, waveform::render_waveform_seekbar};
-use gpui_kit::{assets::IconName, prelude::FluentBuilder, *};
+use gpui_kit::{
+    assets::IconName, component::tooltip::Tooltip, prelude::FluentBuilder, *,
+};
 use retrono_core::PlaybackState;
 use std::cell::Cell;
 use std::rc::Rc;
@@ -154,9 +156,16 @@ pub fn render_playbar(
                         .flex()
                         .items_center()
                         .gap_3()
-                        .child(transport_btn("pb-prev", IconName::SkipBack, false, palette, on_prev))
-                        .child(transport_btn("pb-play", play_icon, true, palette, on_toggle_play))
-                        .child(transport_btn("pb-next", IconName::SkipForward, false, palette, on_next)),
+                        .child(transport_btn("pb-prev", IconName::SkipBack, false, "Previous Track", palette, on_prev))
+                        .child(transport_btn(
+                            "pb-play",
+                            play_icon,
+                            true,
+                            if playback.playing { "Pause (Space)" } else { "Play (Space)" },
+                            palette,
+                            on_toggle_play,
+                        ))
+                        .child(transport_btn("pb-next", IconName::SkipForward, false, "Next Track", palette, on_next)),
                 )
                 .child(
                     div()
@@ -215,6 +224,7 @@ pub fn render_playbar(
                         .border_1()
                         .border_color(palette.border_subtle)
                         .hover(|s| s.bg(palette.bg_hover))
+                        .tooltip(|w, cx| Tooltip::new("Signal Path").build(w, cx))
                         .on_click(move |_, w, cx| on_toggle_signal_path(w, cx))
                         .child(div().size(px(8.0)).rounded_full().bg(led_color))
                         .child(icon(IconName::AudioWaveform, 14.0, palette.text_primary)),
@@ -229,6 +239,7 @@ pub fn render_playbar(
                         .size(px(28.0))
                         .rounded_md()
                         .cursor_pointer()
+                        .tooltip(|w, cx| Tooltip::new("Retrono DSP").build(w, cx))
                         .when(dsp_active, |el| el.bg(palette.accent_primary))
                         .when(!dsp_active, |el| {
                             el.bg(palette.bg_surface)
@@ -254,7 +265,7 @@ pub fn render_playbar(
                                     .right(px(2.0))
                                     .size(px(6.0))
                                     .rounded_full()
-                                    .bg(rgb(0xF04E58)),
+                                    .bg(palette.error_bg),
                             )
                         }),
                 )
@@ -267,6 +278,7 @@ pub fn render_playbar(
                         .size(px(28.0))
                         .rounded_md()
                         .cursor_pointer()
+                        .tooltip(|w, cx| Tooltip::new("Play Queue").build(w, cx))
                         .when(queue_open, |el| el.bg(palette.accent_primary))
                         .when(!queue_open, |el| {
                             el.bg(palette.bg_surface)
@@ -298,6 +310,7 @@ pub fn render_playbar(
                         .border_1()
                         .border_color(palette.border_subtle)
                         .hover(|s| s.bg(palette.bg_hover))
+                        .tooltip(|w, cx| Tooltip::new("Display Mode").build(w, cx))
                         .on_click(move |_, w, cx| on_open_display(w, cx))
                         .child(icon(IconName::Monitor, 14.0, palette.text_primary)),
                 )
@@ -310,6 +323,7 @@ pub fn render_playbar(
                         .size(px(28.0))
                         .rounded_md()
                         .cursor_pointer()
+                        .tooltip(|w, cx| Tooltip::new("Volume (Right-click to Mute)").build(w, cx))
                         .when(vol_open, |el| el.bg(palette.accent_primary))
                         .when(!vol_open, |el| {
                             el.bg(palette.bg_surface)
@@ -328,7 +342,7 @@ pub fn render_playbar(
                             if vol_open {
                                 rgb(0xFFFFFF)
                             } else if playback.muted {
-                                palette.accent_primary
+                                palette.accent_text
                             } else {
                                 palette.text_primary
                             },
@@ -352,6 +366,7 @@ pub fn render_playbar(
                         .text_xs()
                         .text_color(palette.text_primary)
                         .hover(|s| s.bg(palette.bg_hover))
+                        .tooltip(|w, cx| Tooltip::new("Audio Output Zone").build(w, cx))
                         .on_click(move |_, w, cx| on_toggle_devices(w, cx))
                         .child(
                             div()
@@ -367,6 +382,7 @@ fn transport_btn(
     id: &'static str,
     name: IconName,
     primary: bool,
+    tooltip: &'static str,
     palette: Palette,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
@@ -384,6 +400,7 @@ fn transport_btn(
         .size(px(btn_size))
         .rounded_full()
         .cursor_pointer()
+        .tooltip(move |w, cx| Tooltip::new(tooltip).build(w, cx))
         .when(primary, |el| el.bg(palette.accent_primary))
         .when(!primary, |el| {
             el.bg(palette.bg_surface)
@@ -491,10 +508,22 @@ pub fn render_volume_popover(
         .w(px(240.0))
         .occlude()
         .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+        .on_mouse_move(move |ev, w, cx| {
+            if !dragging || ev.pressed_button != Some(MouseButton::Left) {
+                return;
+            }
+            let b = b_move.get();
+            let pad = 7.0f32;
+            let usable = (f32::from(b.size.width) - pad * 2.0).max(1.0);
+            let r = ((f32::from(ev.position.x) - f32::from(b.origin.x) - pad) / usable)
+                .clamp(0.0, 1.0);
+            cb_move(r, w, cx);
+        })
         .on_mouse_up(MouseButton::Left, move |_, w, cx| {
             cx.stop_propagation();
             cb_drag_up(false, w, cx);
         })
+        .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
         .on_mouse_up_out(MouseButton::Left, move |_, w, cx| {
             cb_drag_out(false, w, cx);
         })
@@ -546,7 +575,7 @@ pub fn render_volume_popover(
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(if playback.muted {
-                                    palette.accent_primary
+                                    palette.accent_text
                                 } else {
                                     palette.text_secondary
                                 })
@@ -583,17 +612,6 @@ pub fn render_volume_popover(
                         .clamp(0.0, 1.0);
                     cb_drag_down(true, w, cx);
                     cb_down(r, w, cx);
-                })
-                .on_mouse_move(move |ev, w, cx| {
-                    if !dragging {
-                        return;
-                    }
-                    let b = b_move.get();
-                    let pad = 7.0f32;
-                    let usable = (f32::from(b.size.width) - pad * 2.0).max(1.0);
-                    let r = ((f32::from(ev.position.x) - f32::from(b.origin.x) - pad) / usable)
-                        .clamp(0.0, 1.0);
-                    cb_move(r, w, cx);
                 })
                 .child(slider_canvas),
         )

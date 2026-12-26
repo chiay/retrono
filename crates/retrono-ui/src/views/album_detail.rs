@@ -2,7 +2,7 @@ use super::{artwork_box, fmt_duration};
 use crate::{icons::icon, layout::LayoutMetrics, theme::Palette};
 use gpui_kit::{
     assets::IconName,
-    component::input::{Input, InputState},
+    component::{input::{Input, InputState}, scroll::ScrollableElement as _},
     prelude::FluentBuilder,
     *,
 };
@@ -103,7 +103,7 @@ pub fn render_album_detail(
                         .rounded_sm()
                         .cursor_pointer()
                         .text_xs()
-                        .text_color(palette.accent_primary)
+                        .text_color(palette.accent_text)
                         .hover(|s| s.bg(palette.bg_hover))
                         .on_click(move |_, w, cx| cb_prim(album_id, ver_id, w, cx))
                         .child("Set Primary"),
@@ -213,14 +213,15 @@ pub fn render_album_detail(
                         .child(
                             div()
                                 .id(("ad-edit", idx))
-                                .px_1p5()
-                                .py_0p5()
+                                .px_2()
+                                .py_1()
+                                .min_h(px(22.0))
                                 .rounded_sm()
                                 .flex_shrink_0()
                                 .cursor_pointer()
                                 .text_xs()
                                 .text_color(palette.text_secondary)
-                                .hover(|s| s.bg(palette.bg_surface).text_color(palette.accent_primary))
+                                .hover(|s| s.bg(palette.bg_surface).text_color(palette.accent_text))
                                 .on_click(move |_, w, cx| {
                                     cx.stop_propagation();
                                     cb_edit(Some((tid_edit, edit_seed.clone())), w, cx);
@@ -333,15 +334,14 @@ pub fn render_album_detail(
     let page_pad = layout.page_pad();
 
     div()
-        .id("view-album-detail")
         .flex()
         .flex_col()
         .flex_1()
         .min_h_0()
-        .overflow_y_scroll()
         .child(
             div()
                 .flex()
+                .flex_shrink_0()
                 .when(stack_hero, |el| el.flex_col().items_start())
                 .when(!stack_hero, |el| el.items_end())
                 .gap_6()
@@ -370,7 +370,7 @@ pub fn render_album_detail(
                                 .id("ad-artist-link")
                                 .flex()
                                 .text_base()
-                                .text_color(palette.accent_primary)
+                                .text_color(palette.accent_text)
                                 .when_some(album.artist_id, |el, aid| {
                                     el.cursor_pointer()
                                         .on_click(move |_, w, cx| cb_art(aid, w, cx))
@@ -506,6 +506,7 @@ pub fn render_album_detail(
         .child(
             div()
                 .flex()
+                .flex_shrink_0()
                 .flex_col()
                 .p(px(page_pad))
                 .gap_4()
@@ -584,7 +585,8 @@ pub fn render_album_detail(
                                 .overflow_hidden()
                                 .truncate()
                                 .px_2()
-                                .py_0p5()
+                                .py_1()
+                                .min_h(px(22.0))
                                 .rounded_full()
                                 .cursor_pointer()
                                 .text_xs()
@@ -622,7 +624,7 @@ pub fn render_album_detail(
                                 .border_1()
                                 .border_color(palette.border_subtle)
                                 .text_xs()
-                                .text_color(palette.accent_primary)
+                                .text_color(palette.accent_text)
                                 .when(wid > 0, |e| {
                                     e.cursor_pointer()
                                         .hover(|s| s.bg(palette.bg_hover))
@@ -655,6 +657,8 @@ pub fn render_album_detail(
                         cr_row = cr_row.child(
                             div()
                                 .id(("ad-cr", ci))
+                                .max_w_full()
+                                .overflow_hidden()
                                 .px_2p5()
                                 .py_1()
                                 .rounded_md()
@@ -668,9 +672,21 @@ pub fn render_album_detail(
                                 .child(
                                     div()
                                         .flex()
+                                        .min_w_0()
                                         .gap_1()
-                                        .child(div().text_color(palette.accent_primary).child(c.person_name.clone()))
-                                        .child(div().text_color(palette.text_secondary).child(format!("({})", c.role_name))),
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_color(palette.accent_text)
+                                                .child(c.person_name.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_color(palette.text_secondary)
+                                                .child(format!("({})", c.role_name)),
+                                        ),
                                 ),
                         );
                     }
@@ -693,6 +709,8 @@ pub fn render_album_detail(
                     )
                 }),
         )
+        .overflow_y_scrollbar()
+        .id("view-album-detail")
 }
 
 fn tag_field(

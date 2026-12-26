@@ -1,5 +1,7 @@
 use crate::{icons::icon, layout::LayoutMetrics, theme::Palette};
-use gpui_kit::{assets::IconName, prelude::FluentBuilder, *};
+use gpui_kit::{
+    assets::IconName, component::scroll::ScrollableElement as _, prelude::FluentBuilder, *,
+};
 use retrono_core::{
     BackupInfo, LibraryCleanupReport, MetadataSettings, NetworkSettings, PlayAction, ServerStatus,
     ShortcutAction, ShortcutBinding, StorageRoot, UserStateSnapshot, VolumeLevelingConfig,
@@ -96,7 +98,7 @@ pub fn render_settings(
                             .gap_2p5()
                             .flex_1()
                             .min_w_0()
-                            .child(icon(IconName::Folder, 16.0, palette.accent_primary))
+                            .child(icon(IconName::Folder, 16.0, palette.accent_text))
                             .child(
                                 div()
                                     .flex_1()
@@ -196,16 +198,17 @@ pub fn render_settings(
             .border_1()
             .border_color(palette.border_subtle)
             .text_xs()
-            .text_color(palette.accent_primary)
+            .text_color(palette.accent_text)
             .hover(|s| s.bg(palette.bg_hover))
             .on_click(move |_, w, cx| on_create_profile(w, cx))
-            .child(icon(IconName::Plus, 13.0, palette.accent_primary))
+            .child(icon(IconName::Plus, 13.0, palette.accent_text))
             .child("New Profile"),
     );
 
     let pad = layout.hero_pad();
     let content = div()
         .flex()
+        .flex_shrink_0()
         .flex_col()
         .w_full()
         .max_w(px(960.0))
@@ -471,7 +474,7 @@ pub fn render_settings(
                                 .bg(palette.bg_sidebar)
                                 .border_1()
                                 .border_color(palette.border_subtle)
-                                .text_color(palette.accent_primary)
+                                .text_color(palette.accent_text)
                                 .child(if server_status.is_portable {
                                     "Mode: Portable (Single Folder)"
                                 } else {
@@ -606,7 +609,7 @@ pub fn render_settings(
                         .child(
                             div()
                                 .id("about-repo-link")
-                                .text_color(palette.accent_primary)
+                                .text_color(palette.accent_text)
                                 .cursor_pointer()
                                 .hover(|s| s.underline())
                                 .on_click(|_, _, cx| cx.open_url("https://github.com/chiay/retrono"))
@@ -680,14 +683,14 @@ pub fn render_settings(
         .into_any_element();
 
     div()
-        .id("view-settings")
         .flex()
         .flex_col()
         .flex_1()
         .min_h_0()
-        .overflow_y_scroll()
         .p(px(pad))
         .child(content)
+        .overflow_y_scrollbar()
+        .id("view-settings")
 }
 
 fn section_card(title: &'static str, palette: Palette, body: impl IntoElement) -> impl IntoElement {
@@ -730,6 +733,9 @@ fn chip_btn(
 ) -> impl IntoElement {
     div()
         .id(id)
+        .max_w(px(220.0))
+        .overflow_hidden()
+        .truncate()
         .px_2p5()
         .py_1()
         .rounded_md()

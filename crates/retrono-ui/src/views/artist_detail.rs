@@ -1,6 +1,6 @@
 use super::{artwork_box, fmt_duration, render_album_grid_rows};
 use crate::{layout::LayoutMetrics, theme::Palette};
-use gpui_kit::{prelude::FluentBuilder, *};
+use gpui_kit::{component::scroll::ScrollableElement as _, prelude::FluentBuilder, *};
 use retrono_core::ArtistDetail;
 use std::path::PathBuf;
 
@@ -77,17 +77,16 @@ pub fn render_artist_detail(
     }
 
     div()
-        .id("view-artist-detail")
         .flex()
         .flex_col()
         .flex_1()
         .min_h_0()
-        .overflow_y_scroll()
         .p(px(pad))
         .gap_6()
         .child(
             div()
                 .flex()
+                .flex_shrink_0()
                 .items_center()
                 .gap_5()
                 .child(artwork_box(artist.artwork_path.as_deref(), avatar_size, true, palette))
@@ -122,6 +121,7 @@ pub fn render_artist_detail(
             el.child(
                 div()
                     .flex()
+                    .flex_shrink_0()
                     .flex_col()
                     .gap_2()
                     .p_4()
@@ -147,7 +147,7 @@ pub fn render_artist_detail(
                             .child(
                                 div()
                                     .id("artist-wiki-link")
-                                    .text_color(palette.accent_primary)
+                                    .text_color(palette.accent_text)
                                     .cursor_pointer()
                                     .hover(|s| s.underline())
                                     .on_click(move |_, _, cx| cx.open_url(&wiki_url))
@@ -157,7 +157,7 @@ pub fn render_artist_detail(
                             .child(
                                 div()
                                     .id("artist-wiki-license-link")
-                                    .text_color(palette.accent_primary)
+                                    .text_color(palette.accent_text)
                                     .cursor_pointer()
                                     .hover(|s| s.underline())
                                     .on_click(|_, _, cx| cx.open_url(super::CC_BY_SA_4_URL))
@@ -262,6 +262,7 @@ pub fn render_artist_detail(
             el.child(
                 div()
                     .flex()
+                    .flex_shrink_0()
                     .flex_col()
                     .gap_2()
                     .child(
@@ -277,6 +278,7 @@ pub fn render_artist_detail(
         .child(
             div()
                 .flex()
+                .flex_shrink_0()
                 .flex_col()
                 .gap_2()
                 .child(
@@ -288,4 +290,6 @@ pub fn render_artist_detail(
                 )
                 .child(tracks),
         )
+        .overflow_y_scrollbar()
+        .id("view-artist-detail")
 }

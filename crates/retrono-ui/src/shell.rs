@@ -37,6 +37,8 @@ use gpui_kit::{
     component::{
         TitleBar,
         input::{Input, InputEvent, InputState},
+        scroll::ScrollableElement as _,
+        tooltip::Tooltip,
     },
     prelude::FluentBuilder,
     *,
@@ -44,7 +46,7 @@ use gpui_kit::{
 use retrono_core::{
     AlbumDetail, AlbumIdentificationCandidate, AlbumSummary, ArtistDetail, ArtistSummary,
     BackupInfo, CoreCommand, CoreEvent, DeviceInfo, DspConfig, DspPreset, DspStageKind,
-    FocusLogic, FocusQuery, FocusResult, FolderEntry, GraphStateSnapshot, KeyBinding,
+    FocusFacet, FocusLogic, FocusQuery, FocusResult, FolderEntry, GraphStateSnapshot, KeyBinding,
     LibraryCleanupReport, LibrarySnapshot, NetworkSettings, NowPlayingEnrichment, OpraProfile,
     PlayActionPrefs, PlaybackState, QueueSnapshot, RadioStation, Route, SearchResults,
     ServerStatus, ShortcutAction, ShortcutBinding, ThemeMode, TrackRow, TrackTagEdit,
@@ -198,7 +200,7 @@ impl Render for StatusBadgeEntity {
                 .rounded_sm()
                 .bg(palette.bg_surface)
                 .text_xs()
-                .text_color(palette.accent_primary)
+                .text_color(palette.accent_text)
                 .child(label)
                 .into_any_element();
         }
@@ -303,6 +305,10 @@ pub struct ShellView {
     tag_genre_input: Entity<InputState>,
     playbar_entity: Entity<PlaybarEntity>,
     status_entity: Entity<StatusBadgeEntity>,
+    focus_handle: FocusHandle,
+    albums_scroll: UniformListScrollHandle,
+    artists_scroll: UniformListScrollHandle,
+    tracks_scroll: UniformListScrollHandle,
     media_controls: OsMediaControls,
     _event_task: Task<()>,
     _search_sub: Subscription,
@@ -316,6 +322,11 @@ impl ShellView {
     pub fn new(core: CoreHandle, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let theme_mode = ThemeMode::Dark;
         apply_kit_theme(theme_mode, window, cx);
+        let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle, cx);
+        let albums_scroll = UniformListScrollHandle::new();
+        let artists_scroll = UniformListScrollHandle::new();
+        let tracks_scroll = UniformListScrollHandle::new();
 
         let shell_weak = cx.entity().downgrade();
         let playbar_entity = cx.new(|_| PlaybarEntity {
@@ -649,6 +660,10 @@ impl ShellView {
             tag_genre_input,
             playbar_entity,
             status_entity,
+            focus_handle,
+            albums_scroll,
+            artists_scroll,
+            tracks_scroll,
             media_controls,
             _event_task: event_task,
             _search_sub: search_sub,
@@ -683,12 +698,27 @@ impl ShellView {
         self.album_id_candidates.clear();
         match route {
             Route::Folders => self.send_cmd(CoreCommand::LoadFolder(self.folder_current.clone())),
-            Route::AlbumDetail(id) => self.send_cmd(CoreCommand::LoadAlbumDetail {
-                album_id: id,
-                version_id: None,
-            }),
-            Route::ArtistDetail(id) => self.send_cmd(CoreCommand::LoadArtistDetail(id)),
-            Route::CompositionDetail(id) => self.send_cmd(CoreCommand::LoadWorkDetail(id)),
+            Route::AlbumDetail(id) => {
+                if self.album_detail.as_ref().is_some_and(|d| d.summary.id != id) {
+                    self.album_detail = None;
+                }
+                self.send_cmd(CoreCommand::LoadAlbumDetail {
+                    album_id: id,
+                    version_id: None,
+                });
+            }
+            Route::ArtistDetail(id) => {
+                if self.artist_detail.as_ref().is_some_and(|d| d.summary.id != id) {
+                    self.artist_detail = None;
+                }
+                self.send_cmd(CoreCommand::LoadArtistDetail(id));
+            }
+            Route::CompositionDetail(id) => {
+                if self.work_detail.as_ref().is_some_and(|d| d.summary.id != id) {
+                    self.work_detail = None;
+                }
+                self.send_cmd(CoreCommand::LoadWorkDetail(id));
+            }
             _ => {}
         }
     }
@@ -696,6 +726,9 @@ impl ShellView {
     fn navigate(&mut self, next: Route, cx: &mut Context<Self>) {
         if next == self.route {
             return;
+        }
+        if next == Route::DisplayMode && self.popover != ActivePopover::None {
+            self.toggle_popover(ActivePopover::None, cx);
         }
         self.back_stack.push(self.route);
         self.forward_stack.clear();
@@ -706,6 +739,9 @@ impl ShellView {
 
     fn go_back(&mut self, cx: &mut Context<Self>) {
         if let Some(prev) = self.back_stack.pop() {
+            if prev == Route::DisplayMode && self.popover != ActivePopover::None {
+                self.toggle_popover(ActivePopover::None, cx);
+            }
             self.forward_stack.push(self.route);
             self.route = prev;
             self.load_route_data(prev);
@@ -715,6 +751,9 @@ impl ShellView {
 
     fn go_forward(&mut self, cx: &mut Context<Self>) {
         if let Some(next) = self.forward_stack.pop() {
+            if next == Route::DisplayMode && self.popover != ActivePopover::None {
+                self.toggle_popover(ActivePopover::None, cx);
+            }
             self.back_stack.push(self.route);
             self.route = next;
             self.load_route_data(next);
@@ -735,6 +774,7 @@ impl ShellView {
             } else if self.editing_track_id.take().is_some() {
                 cx.notify();
             }
+            self.focus_handle.focus(window, cx);
             return;
         }
         if let Some(act) = self.rebinding_action.take() {
@@ -752,7 +792,8 @@ impl ShellView {
             cx.notify();
             return;
         }
-        if !has_mod && window.focused(cx).is_some() {
+        let other_focused = window.focused(cx).is_some_and(|h| h != self.focus_handle);
+        if !has_mod && other_focused {
             return;
         }
         let Some(matched) = self
@@ -1017,9 +1058,15 @@ impl ShellView {
                     .flex_1()
                     .min_h_0()
                     .child(div().px(px(pad)).pt_4().child(focus_el))
-                    .child(render_albums(albums_src, layout, palette, move |album_id, _, cx| {
-                        let _ = v_alb.update(cx, |this, cx| this.navigate(Route::AlbumDetail(album_id), cx));
-                    }))
+                    .child(render_albums(
+                        albums_src,
+                        &self.albums_scroll,
+                        layout,
+                        palette,
+                        move |album_id, _, cx| {
+                            let _ = v_alb.update(cx, |this, cx| this.navigate(Route::AlbumDetail(album_id), cx));
+                        },
+                    ))
                     .into_any_element()
             }
             Route::Tracks => {
@@ -1043,6 +1090,7 @@ impl ShellView {
                     .child(render_tracks(
                         tracks_src,
                         paths_src,
+                        &self.tracks_scroll,
                         layout,
                         palette,
                         move |paths, idx, _, cx| {
@@ -1058,9 +1106,15 @@ impl ShellView {
             }
             Route::Artists => {
                 let v_art = view;
-                render_artists(self.artists_arc.clone(), layout, palette, move |artist_id, _, cx| {
-                    let _ = v_art.update(cx, |this, cx| this.navigate(Route::ArtistDetail(artist_id), cx));
-                })
+                render_artists(
+                    self.artists_arc.clone(),
+                    &self.artists_scroll,
+                    layout,
+                    palette,
+                    move |artist_id, _, cx| {
+                        let _ = v_art.update(cx, |this, cx| this.navigate(Route::ArtistDetail(artist_id), cx));
+                    },
+                )
                 .into_any_element()
             }
             Route::Composers => {
@@ -1180,7 +1234,19 @@ impl ShellView {
                 )
                 .into_any_element()
             }
-            Route::Genres => render_genres(&self.library.genres, layout, palette).into_any_element(),
+            Route::Genres => {
+                let v_gn = view;
+                render_genres(&self.library.genres, layout, palette, move |genre, _, cx| {
+                    let _ = v_gn.update(cx, |this, cx| {
+                        this.focus_query = FocusQuery::default();
+                        this.focus_query.cycle_facet(FocusFacet::Genre(genre));
+                        this.focus_open = true;
+                        this.send_cmd(CoreCommand::ApplyFocus(this.focus_query.clone()));
+                        this.navigate(Route::Albums, cx);
+                    });
+                })
+                .into_any_element()
+            }
             Route::Folders => {
                 let v_dir = view.clone();
                 let v_file = view;
@@ -1608,11 +1674,12 @@ impl ShellView {
                             this.send_cmd(CoreCommand::ExecuteLibraryCleanup);
                         });
                     },
-                    move |act, _, cx| {
+                    move |act, window, cx| {
                         let _ = v_rebind.update(cx, |this, cx| {
                             this.rebinding_action = if this.rebinding_action == Some(act) {
                                 None
                             } else {
+                                this.focus_handle.focus(window, cx);
                                 Some(act)
                             };
                             cx.notify();
@@ -1730,6 +1797,9 @@ impl ShellView {
 
 impl Render for ShellView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if window.focused(cx).is_none() {
+            window.focus(&self.focus_handle, cx);
+        }
         let palette = Palette::for_mode(self.theme_mode, window.appearance());
         let layout = LayoutMetrics::from_viewport(window.viewport_size(), self.sidebar_override);
         let view = cx.entity().downgrade();
@@ -1741,6 +1811,7 @@ impl Render for ShellView {
             let v_hov = view;
             return div()
                 .size_full()
+                .track_focus(&self.focus_handle)
                 .on_key_down(move |ev: &KeyDownEvent, window, cx| {
                     let _ = v_keys.update(cx, |this, cx| this.handle_key_down(ev, window, cx));
                 })
@@ -1987,13 +2058,12 @@ impl Render for ShellView {
             }
             ActivePopover::Bookmarks => {
                 let (bm_w, bm_h) = layout.popover_size(300.0, 420.0);
+                let bm_card_h = compute_bookmarks_height(self.graph.bookmarks.len(), bm_h);
                 let mut list = div()
-                    .id("bm-list")
                     .flex()
                     .flex_col()
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
                     .gap_1();
                 if self.graph.bookmarks.is_empty() {
                     list = list.child(
@@ -2068,11 +2138,12 @@ impl Render for ShellView {
                 let col = div()
                     .id("bm-popover")
                     .w(px(bm_w))
-                    .max_h(px(bm_h))
+                    .h(px(bm_card_h))
                     .overflow_hidden()
                     .occlude()
                     .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
                     .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                     .on_scroll(|_, _, cx| cx.stop_propagation())
                     .p_3()
                     .rounded_lg()
@@ -2116,7 +2187,7 @@ impl Render for ShellView {
                                     .child(icon(IconName::X, 14.0, palette.text_secondary)),
                             ),
                     )
-                    .child(list);
+                    .child(list.overflow_y_scrollbar().id("bm-list"));
                 Some(col.into_any_element())
             }
             ActivePopover::Volume => Some(
@@ -2155,15 +2226,30 @@ impl Render for ShellView {
         let active_popover = self.popover;
         let popover_el = popover_card.map(|card| {
             let positioned = match active_popover {
-                ActivePopover::Bookmarks => div()
-                    .absolute()
-                    .top(px(40.0))
-                    .right(px(if cfg!(target_os = "windows") && layout.viewport_w >= 560.0 {
-                        140.0
+                ActivePopover::Bookmarks => {
+                    let (bm_w, _) = layout.popover_size(300.0, 420.0);
+                    let ideal: f32 = if cfg!(target_os = "windows") {
+                        if layout.viewport_w >= 960.0 {
+                            260.0
+                        } else if layout.viewport_w >= 560.0 {
+                            196.0
+                        } else {
+                            16.0
+                        }
+                    } else if layout.viewport_w >= 960.0 {
+                        150.0
+                    } else if layout.viewport_w >= 560.0 {
+                        96.0
                     } else {
                         16.0
-                    }))
-                    .child(card),
+                    };
+                    let bm_right = ideal.min((layout.viewport_w - bm_w - 16.0).max(16.0));
+                    div()
+                        .absolute()
+                        .top(px(40.0))
+                        .right(px(bm_right))
+                        .child(card)
+                }
                 ActivePopover::Volume => div()
                     .absolute()
                     .bottom(px(84.0))
@@ -2181,10 +2267,11 @@ impl Render for ShellView {
                     .inset_0()
                     .bg(rgba(0x00000033))
                     .occlude()
-                    .on_any_mouse_down(move |_, _, cx| {
+                    .on_any_mouse_down(move |_, window, cx| {
                         cx.stop_propagation();
                         let _ = view_backdrop_close.update(cx, |this, cx| {
                             this.toggle_popover(ActivePopover::None, cx);
+                            this.focus_handle.focus(window, cx);
                         });
                     })
                     .on_scroll(|_, _, cx| cx.stop_propagation())
@@ -2195,6 +2282,7 @@ impl Render for ShellView {
 
         let view_keys = cx.entity().downgrade();
         let view_err_close = cx.entity().downgrade();
+        let search_focused = self.search_input.read(cx).focus_handle(cx).is_focused(window);
         div()
             .relative()
             .flex()
@@ -2202,6 +2290,7 @@ impl Render for ShellView {
             .size_full()
             .bg(palette.bg_base)
             .text_color(palette.text_primary)
+            .track_focus(&self.focus_handle)
             .on_key_down(move |ev: &KeyDownEvent, window, cx| {
                 let _ = view_keys.update(cx, |this, cx| this.handle_key_down(ev, window, cx));
             })
@@ -2216,6 +2305,8 @@ impl Render for ShellView {
                             .items_center()
                             .justify_between()
                             .w_full()
+                            .min_w_0()
+                            .overflow_hidden()
                             .pr_3()
                             .gap_3()
                             .child(
@@ -2224,7 +2315,7 @@ impl Render for ShellView {
                                     .flex_shrink_0()
                                     .items_center()
                                     .gap_1p5()
-                                    .child(topbar_icon_btn("tb-sidebar", IconName::PanelLeft, true, palette, move |window, cx| {
+                                    .child(topbar_icon_btn("tb-sidebar", IconName::PanelLeft, "Toggle Sidebar", true, palette, move |window, cx| {
                                         let _ = view_collapse.update(cx, |this, cx| {
                                             let current = LayoutMetrics::from_viewport(
                                                 window.viewport_size(),
@@ -2235,10 +2326,10 @@ impl Render for ShellView {
                                             cx.notify();
                                         });
                                     }))
-                                    .child(topbar_icon_btn("tb-back", IconName::ChevronLeft, can_back, palette, move |_, cx| {
+                                    .child(topbar_icon_btn("tb-back", IconName::ChevronLeft, "Back", can_back, palette, move |_, cx| {
                                         let _ = view_back.update(cx, |this, cx| this.go_back(cx));
                                     }))
-                                    .child(topbar_icon_btn("tb-fwd", IconName::ChevronRight, can_fwd, palette, move |_, cx| {
+                                    .child(topbar_icon_btn("tb-fwd", IconName::ChevronRight, "Forward", can_fwd, palette, move |_, cx| {
                                         let _ = view_fwd.update(cx, |this, cx| this.go_forward(cx));
                                     }))
                                     .when(layout.viewport_w >= 840.0, |el| {
@@ -2264,9 +2355,15 @@ impl Render for ShellView {
                                     .rounded_md()
                                     .bg(palette.bg_surface)
                                     .border_1()
-                                    .border_color(palette.border_subtle)
-                                    .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                    .border_color(if search_focused {
+                                        palette.focus_ring
+                                    } else {
+                                        palette.border_subtle
+                                    })
+                                    .occlude()
+                                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
                                         window.prevent_default();
+                                        cx.stop_propagation();
                                     })
                                     .child(
                                         Input::new(&self.search_input)
@@ -2282,7 +2379,7 @@ impl Render for ShellView {
                                     .flex_shrink_0()
                                     .gap_1p5()
                                     .child(self.status_entity.clone())
-                                    .child(topbar_icon_btn("tb-bookmarks", IconName::Bookmark, true, palette, move |_, cx| {
+                                    .child(topbar_icon_btn("tb-bookmarks", IconName::Bookmark, "Bookmarks", true, palette, move |_, cx| {
                                         let _ = view_bm_btn.update(cx, |this, cx| {
                                             this.toggle_popover(ActivePopover::Bookmarks, cx);
                                         });
@@ -2300,10 +2397,11 @@ impl Render for ShellView {
                                             .bg(palette.bg_surface)
                                             .text_xs()
                                             .text_color(palette.text_secondary)
+                                            .occlude()
                                             .hover(|s| s.bg(palette.bg_hover))
-                                            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                            .tooltip(|w, cx| Tooltip::new("Profile & Settings").build(w, cx))
+                                            .on_mouse_down(MouseButton::Left, |_, window, _| {
                                                 window.prevent_default();
-                                                cx.stop_propagation();
                                             })
                                             .on_click(move |_, _, cx| {
                                                 let _ = view_profile.update(cx, |this, cx| {
@@ -2332,10 +2430,11 @@ impl Render for ShellView {
                                             .cursor_pointer()
                                             .text_xs()
                                             .text_color(palette.text_primary)
+                                            .occlude()
                                             .hover(|s| s.bg(palette.bg_hover))
-                                            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                            .tooltip(|w, cx| Tooltip::new("Open Audio Files").build(w, cx))
+                                            .on_mouse_down(MouseButton::Left, |_, window, _| {
                                                 window.prevent_default();
-                                                cx.stop_propagation();
                                             })
                                             .on_click(move |_, _, cx| {
                                                 let _ = view_open.update(cx, |this, cx| {
@@ -2345,7 +2444,7 @@ impl Render for ShellView {
                                             .child(icon(IconName::FolderOpen, 13.0, palette.text_primary))
                                             .when(layout.viewport_w >= 960.0, |el| el.child("Open")),
                                     )
-                                    .child(topbar_icon_btn("tb-theme", theme_icon, true, palette, move |window, cx| {
+                                    .child(topbar_icon_btn("tb-theme", theme_icon, "Toggle Light / Dark Theme", true, palette, move |window, cx| {
                                         let _ = view_theme.update(cx, |this, cx| {
                                             this.toggle_theme(window, cx);
                                         });
@@ -2388,15 +2487,20 @@ impl Render for ShellView {
                                         .bg(palette.bg_sidebar)
                                         .border_t_1()
                                         .border_color(palette.border_subtle)
-                                        .child(
+                                        .child({
+                                            let err_full = err.clone();
                                             div()
+                                                .id("err-msg")
                                                 .flex_1()
                                                 .min_w_0()
                                                 .truncate()
                                                 .text_xs()
-                                                .text_color(rgb(0xF04E58))
-                                                .child(format!("Error: {err}")),
-                                        )
+                                                .text_color(palette.error_text)
+                                                .tooltip(move |w, cx| {
+                                                    Tooltip::new(err_full.clone()).build(w, cx)
+                                                })
+                                                .child(format!("Error: {err}"))
+                                        })
                                         .child(
                                             div()
                                                 .id("err-dismiss")
@@ -2426,9 +2530,23 @@ impl Render for ShellView {
     }
 }
 
+fn compute_bookmarks_height(count: usize, max_h: f32) -> f32 {
+    let header_h = 32.0;
+    let body_h = if count == 0 {
+        36.0
+    } else {
+        count as f32 * 30.0 + count.saturating_sub(1) as f32 * 4.0
+    };
+    let padding = 36.0;
+    (header_h + body_h + padding)
+        .min(max_h)
+        .max(120.0_f32.min(max_h))
+}
+
 fn topbar_icon_btn(
     id: &'static str,
     name: IconName,
+    tooltip: &'static str,
     enabled: bool,
     palette: Palette,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
@@ -2446,9 +2564,10 @@ fn topbar_icon_btn(
         .justify_center()
         .size(px(24.0))
         .rounded_sm()
-        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+        .occlude()
+        .tooltip(move |w, cx| Tooltip::new(tooltip).build(w, cx))
+        .on_mouse_down(MouseButton::Left, |_, window, _| {
             window.prevent_default();
-            cx.stop_propagation();
         })
         .when(enabled, |el| {
             el.cursor_pointer()
@@ -2457,4 +2576,18 @@ fn topbar_icon_btn(
         })
         .when(!enabled, |el| el.opacity(0.4))
         .child(icon(name, 14.0, color))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_bookmarks_height;
+
+    #[test]
+    fn bookmarks_height_clamps_and_never_collapses() {
+        assert_eq!(compute_bookmarks_height(0, 420.0), 120.0);
+        assert_eq!(compute_bookmarks_height(20, 420.0), 420.0);
+        let mid = compute_bookmarks_height(4, 420.0);
+        assert!(mid > 120.0 && mid < 420.0);
+        assert_eq!(compute_bookmarks_height(0, 96.0), 96.0);
+    }
 }

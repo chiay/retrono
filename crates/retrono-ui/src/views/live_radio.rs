@@ -1,7 +1,7 @@
 use crate::{icons::icon, layout::LayoutMetrics, theme::Palette};
 use gpui_kit::{
     assets::IconName,
-    component::input::{Input, InputState},
+    component::{input::{Input, InputState}, scroll::ScrollableElement as _},
     prelude::FluentBuilder,
     *,
 };
@@ -13,7 +13,15 @@ fn partition_radio_stations<'a>(
 ) -> (Vec<&'a RadioStation>, Vec<&'a RadioStation>) {
     let favs: Vec<&RadioStation> = saved.iter().filter(|s| s.is_favorite).collect();
     let list_src: Vec<&RadioStation> = if !directory.is_empty() {
-        directory.iter().collect()
+        directory
+            .iter()
+            .filter(|d| {
+                !favs.iter().any(|f| {
+                    (d.id > 0 && d.id == f.id)
+                        || d.stream_url.trim().eq_ignore_ascii_case(f.stream_url.trim())
+                })
+            })
+            .collect()
     } else {
         saved.iter().filter(|s| !s.is_favorite).collect()
     };
@@ -62,17 +70,16 @@ pub fn render_live_radio(
     let search_w = if layout.is_compact() { 180.0 } else { 240.0 };
     let cb_add = on_add_url;
     div()
-        .id("view-live-radio")
         .flex()
         .flex_col()
         .flex_1()
         .min_h_0()
-        .overflow_y_scroll()
         .p(px(pad))
         .gap_5()
         .child(
             div()
                 .flex()
+                .flex_shrink_0()
                 .flex_wrap()
                 .items_center()
                 .justify_between()
@@ -143,6 +150,7 @@ pub fn render_live_radio(
             el.child(
                 div()
                     .flex()
+                    .flex_shrink_0()
                     .flex_col()
                     .gap_2()
                     .child(
@@ -159,6 +167,7 @@ pub fn render_live_radio(
             el.child(
                 div()
                     .flex()
+                    .flex_shrink_0()
                     .flex_col()
                     .gap_2()
                     .child(
@@ -171,6 +180,19 @@ pub fn render_live_radio(
                     .child(dir_section),
             )
         })
+        .when(favs.is_empty() && list_src.is_empty(), |el| {
+            el.child(
+                div()
+                    .flex_shrink_0()
+                    .child(super::empty_state(
+                        "No Stations Found",
+                        "Search the directory above or add a custom stream URL.",
+                        palette,
+                    )),
+            )
+        })
+        .overflow_y_scrollbar()
+        .id("view-live-radio")
 }
 
 fn station_row(
@@ -237,7 +259,7 @@ fn station_row(
                 .child(
                     div()
                         .flex_shrink_0()
-                        .child(icon(IconName::Radio, 16.0, palette.accent_primary)),
+                        .child(icon(IconName::Radio, 16.0, palette.accent_text)),
                 )
                 .child(
                     div()
@@ -342,10 +364,16 @@ mod tests {
         assert_eq!(list_src.len(), 1);
         assert_eq!(list_src[0].id, 2);
 
-        let dir = vec![mk(10, "Dir Station", false)];
+        let dir = vec![mk(1, "Fav One Dup", false), mk(10, "Dir Station", false)];
         let (favs2, list_src2) = partition_radio_stations(&saved, &dir);
         assert_eq!(favs2.len(), 1);
         assert_eq!(list_src2.len(), 1);
         assert_eq!(list_src2[0].id, 10);
+
+        let dir_url_dup = vec![mk(99, "Fav URL Dup", false)];
+        let mut dup = dir_url_dup;
+        dup[0].stream_url = saved[0].stream_url.clone();
+        let (_, list_src3) = partition_radio_stations(&saved, &dup);
+        assert!(list_src3.is_empty(), "favorite URL should be deduplicated from directory");
     }
 }

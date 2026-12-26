@@ -1,6 +1,6 @@
 use super::{artwork_box, empty_state, fmt_duration, render_album_grid_rows};
 use crate::{layout::LayoutMetrics, theme::Palette};
-use gpui_kit::*;
+use gpui_kit::{component::scroll::ScrollableElement as _, *};
 use retrono_core::SearchResults;
 use std::path::PathBuf;
 
@@ -25,16 +25,18 @@ pub fn render_search_results(
     let artist_col_w = if layout.is_compact() { 130.0 } else { 180.0 };
 
     let mut content = div()
-        .id("view-search")
         .flex()
         .flex_col()
         .flex_1()
         .min_h_0()
-        .overflow_y_scroll()
         .p(px(pad))
         .gap_6()
         .child(
             div()
+                .flex_shrink_0()
+                .w_full()
+                .min_w_0()
+                .truncate()
                 .text_2xl()
                 .font_weight(FontWeight::BOLD)
                 .text_color(palette.text_primary)
@@ -51,6 +53,8 @@ pub fn render_search_results(
                     .id(("sr-artist", idx))
                     .flex()
                     .items_center()
+                    .max_w(px(220.0))
+                    .overflow_hidden()
                     .gap_2p5()
                     .px_3()
                     .py_2()
@@ -62,12 +66,20 @@ pub fn render_search_results(
                     .hover(|s| s.bg(palette.bg_hover))
                     .on_click(move |_, w, cx| cb(id, w, cx))
                     .child(artwork_box(a.artwork_path.as_deref(), 36.0, true, palette))
-                    .child(div().text_sm().text_color(palette.text_primary).child(a.name.clone())),
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .text_color(palette.text_primary)
+                            .child(a.name.clone()),
+                    ),
             );
         }
         content = content.child(
             div()
                 .flex()
+                .flex_shrink_0()
                 .flex_col()
                 .gap_2()
                 .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(palette.text_secondary).child("ARTISTS"))
@@ -86,6 +98,7 @@ pub fn render_search_results(
         content = content.child(
             div()
                 .flex()
+                .flex_shrink_0()
                 .flex_col()
                 .gap_2()
                 .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(palette.text_secondary).child("ALBUMS"))
@@ -121,6 +134,7 @@ pub fn render_search_results(
         content = content.child(
             div()
                 .flex()
+                .flex_shrink_0()
                 .flex_col()
                 .gap_2()
                 .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(palette.text_secondary).child("TRACKS"))
@@ -128,5 +142,5 @@ pub fn render_search_results(
         );
     }
 
-    content.into_any_element()
+    content.overflow_y_scrollbar().id("view-search").into_any_element()
 }

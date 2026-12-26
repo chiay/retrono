@@ -1,6 +1,8 @@
 use super::{empty_state, fmt_duration};
 use crate::{icons::icon, layout::LayoutMetrics, theme::Palette};
-use gpui_kit::{assets::IconName, prelude::FluentBuilder, *};
+use gpui_kit::{
+    assets::IconName, component::scroll::ScrollableElement as _, prelude::FluentBuilder, *,
+};
 use retrono_core::FolderEntry;
 use std::path::PathBuf;
 
@@ -82,12 +84,10 @@ pub fn render_folders(
         .into_any_element()
     } else {
         let mut list = div()
-            .id("fld-list")
             .flex()
             .flex_col()
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
             .gap_0p5();
         for (idx, entry) in entries.iter().enumerate() {
             let p = entry.path.clone();
@@ -178,7 +178,7 @@ pub fn render_folders(
                 );
             }
         }
-        list.into_any_element()
+        list.overflow_y_scrollbar().id("fld-list").into_any_element()
     };
 
     div()

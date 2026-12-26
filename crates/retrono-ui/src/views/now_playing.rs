@@ -1,6 +1,8 @@
 use super::{artwork_box, fmt_duration};
 use crate::{icons::icon, layout::LayoutMetrics, theme::Palette, waveform::render_waveform_seekbar};
-use gpui_kit::{assets::IconName, prelude::FluentBuilder, *};
+use gpui_kit::{
+    assets::IconName, component::scroll::ScrollableElement as _, prelude::FluentBuilder, *,
+};
 use retrono_core::{NowPlayingEnrichment, PlaybackState};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -195,19 +197,12 @@ pub fn render_now_playing(
                         .rposition(|l| l.time_ms <= pos_ms)
                         .unwrap_or(0);
                     let mut col = div()
-                        .id("np-lyrics-scroll")
                         .flex()
                         .flex_col()
-                        .w_full()
-                        .max_w(px(620.0))
-                        .max_h(px(340.0))
-                        .overflow_y_scroll()
+                        .flex_1()
+                        .min_h_0()
                         .p_5()
-                        .gap_2()
-                        .rounded_lg()
-                        .bg(palette.bg_surface)
-                        .border_1()
-                        .border_color(palette.border_subtle);
+                        .gap_2();
                     for (li, line) in lyr.synced.iter().enumerate() {
                         let secs = line.time_ms as f64 / 1000.0;
                         let cb_seek = on_seek.clone();
@@ -215,9 +210,10 @@ pub fn render_now_playing(
                         col = col.child(
                             div()
                                 .id(("lrc-ln", li))
+                                .flex_shrink_0()
                                 .cursor_pointer()
                                 .text_color(if active {
-                                    palette.accent_primary
+                                    palette.accent_text
                                 } else {
                                     palette.text_secondary
                                 })
@@ -227,23 +223,28 @@ pub fn render_now_playing(
                                 .child(line.text.clone()),
                         );
                     }
-                    col.into_any_element()
-                }
-                Some(lyr) if lyr.plain.as_deref().is_some_and(|s| !s.trim().is_empty()) => {
-                    let mut col = div()
-                        .id("np-plain-lyrics-scroll")
+                    div()
                         .flex()
                         .flex_col()
                         .w_full()
                         .max_w(px(620.0))
                         .max_h(px(340.0))
-                        .overflow_y_scroll()
-                        .p_5()
-                        .gap_1p5()
+                        .overflow_hidden()
                         .rounded_lg()
                         .bg(palette.bg_surface)
                         .border_1()
-                        .border_color(palette.border_subtle);
+                        .border_color(palette.border_subtle)
+                        .child(col.overflow_y_scrollbar().id("np-lyrics-scroll"))
+                        .into_any_element()
+                }
+                Some(lyr) if lyr.plain.as_deref().is_some_and(|s| !s.trim().is_empty()) => {
+                    let mut col = div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h_0()
+                        .p_5()
+                        .gap_1p5();
                     for line in lyr.plain.as_deref().unwrap_or("").lines() {
                         col = col.child(
                             div()
@@ -257,7 +258,19 @@ pub fn render_now_playing(
                                 }),
                         );
                     }
-                    col.into_any_element()
+                    div()
+                        .flex()
+                        .flex_col()
+                        .w_full()
+                        .max_w(px(620.0))
+                        .max_h(px(340.0))
+                        .overflow_hidden()
+                        .rounded_lg()
+                        .bg(palette.bg_surface)
+                        .border_1()
+                        .border_color(palette.border_subtle)
+                        .child(col.overflow_y_scrollbar().id("np-plain-lyrics-scroll"))
+                        .into_any_element()
                 }
                 _ => info_panel(
                     "Lyrics",
@@ -289,7 +302,7 @@ pub fn render_now_playing(
                     div()
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(palette.accent_primary)
+                        .text_color(palette.accent_text)
                         .child("Biography"),
                 )
                 .child(
@@ -312,7 +325,7 @@ pub fn render_now_playing(
                             .child(
                                 div()
                                     .id("np-wiki-link")
-                                    .text_color(palette.accent_primary)
+                                    .text_color(palette.accent_text)
                                     .cursor_pointer()
                                     .hover(|s| s.underline())
                                     .on_click(move |_, _, cx| cx.open_url(&wiki_url))
@@ -322,7 +335,7 @@ pub fn render_now_playing(
                             .child(
                                 div()
                                     .id("np-wiki-license-link")
-                                    .text_color(palette.accent_primary)
+                                    .text_color(palette.accent_text)
                                     .cursor_pointer()
                                     .hover(|s| s.underline())
                                     .on_click(|_, _, cx| cx.open_url(super::CC_BY_SA_4_URL))
@@ -344,19 +357,12 @@ pub fn render_now_playing(
                 .into_any_element()
             } else {
                 let mut col = div()
-                    .id("np-credits-scroll")
                     .flex()
                     .flex_col()
-                    .w_full()
-                    .max_w(px(560.0))
-                    .max_h(px(340.0))
-                    .overflow_y_scroll()
+                    .flex_1()
+                    .min_h_0()
                     .p_5()
-                    .gap_1p5()
-                    .rounded_lg()
-                    .bg(palette.bg_surface)
-                    .border_1()
-                    .border_color(palette.border_subtle);
+                    .gap_1p5();
                 for c in creds {
                     col = col.child(
                         div()
@@ -385,23 +391,34 @@ pub fn render_now_playing(
                             ),
                     );
                 }
-                col.into_any_element()
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .max_w(px(560.0))
+                    .max_h(px(340.0))
+                    .overflow_hidden()
+                    .rounded_lg()
+                    .bg(palette.bg_surface)
+                    .border_1()
+                    .border_color(palette.border_subtle)
+                    .child(col.overflow_y_scrollbar().id("np-credits-scroll"))
+                    .into_any_element()
             }
         }
     };
 
     div()
-        .id("view-now-playing")
         .flex()
         .flex_col()
         .flex_1()
         .min_h_0()
-        .overflow_y_scroll()
         .p(px(np_pad))
         .gap_6()
         .child(
             div()
                 .flex()
+                .flex_shrink_0()
                 .flex_wrap()
                 .items_center()
                 .justify_between()
@@ -441,10 +458,17 @@ pub fn render_now_playing(
                     div()
                         .flex()
                         .flex_col()
+                        .w_full()
+                        .min_w_0()
                         .items_center()
                         .gap_1()
                         .child(
                             div()
+                                .w_full()
+                                .max_w_full()
+                                .overflow_hidden()
+                                .text_center()
+                                .truncate()
                                 .text_2xl()
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(palette.text_primary)
@@ -452,6 +476,11 @@ pub fn render_now_playing(
                         )
                         .child(
                             div()
+                                .w_full()
+                                .max_w_full()
+                                .overflow_hidden()
+                                .text_center()
+                                .truncate()
                                 .text_sm()
                                 .text_color(palette.text_secondary)
                                 .child(
@@ -468,6 +497,8 @@ pub fn render_now_playing(
                         ),
                 ),
         )
+        .overflow_y_scrollbar()
+        .id("view-now-playing")
         .into_any_element()
 }
 
@@ -483,9 +514,9 @@ pub fn render_display_mode(
     let stack = layout.viewport_w < 860.0;
     let dm_pad = if stack { 24.0 } else { 40.0 };
     let dm_art_size = if stack {
-        (layout.viewport_h - 260.0)
-            .min(layout.viewport_w * 0.42)
-            .clamp(140.0, 260.0)
+        (layout.viewport_h - 320.0)
+            .min(layout.viewport_w * 0.38)
+            .clamp(130.0, 240.0)
     } else {
         (layout.viewport_h - 240.0)
             .min(layout.viewport_w * 0.36)
@@ -673,7 +704,7 @@ fn info_panel(
             div()
                 .text_xs()
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(palette.accent_primary)
+                .text_color(palette.accent_text)
                 .child(heading),
         )
         .child(

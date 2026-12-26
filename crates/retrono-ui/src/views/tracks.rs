@@ -1,6 +1,6 @@
 use super::{empty_state, fmt_duration};
 use crate::{layout::LayoutMetrics, theme::Palette};
-use gpui_kit::{prelude::FluentBuilder, *};
+use gpui_kit::{component::scroll::ScrollableElement as _, prelude::FluentBuilder, *};
 use retrono_core::TrackRow;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -8,6 +8,7 @@ use std::sync::Arc;
 pub fn render_tracks(
     tracks: Arc<[TrackRow]>,
     paths: Arc<[PathBuf]>,
+    scroll_handle: &UniformListScrollHandle,
     layout: LayoutMetrics,
     palette: Palette,
     on_play: impl Fn(Vec<PathBuf>, usize, &mut Window, &mut App) + Clone + 'static,
@@ -117,7 +118,13 @@ pub fn render_tracks(
                 ),
         )
         .child(
-            uniform_list("tracks-list", count, move |range, _, _| {
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .child(
+                    uniform_list("tracks-list", count, move |range, _, _| {
                 range
                     .map(|idx| {
                         let t = &tracks[idx];
@@ -208,9 +215,10 @@ pub fn render_tracks(
                     })
                     .collect()
             })
-            .w_full()
-            .flex_1()
-            .min_h_0(),
+            .track_scroll(scroll_handle)
+            .size_full(),
+                )
+                .vertical_scrollbar(scroll_handle),
         )
         .into_any_element()
 }

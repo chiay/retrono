@@ -1,6 +1,6 @@
 use super::{artwork_box, empty_state, fmt_duration};
 use crate::{layout::LayoutMetrics, theme::Palette};
-use gpui_kit::{prelude::FluentBuilder, *};
+use gpui_kit::{component::scroll::ScrollableElement as _, prelude::FluentBuilder, *};
 use retrono_core::HistoryEntry;
 use std::path::PathBuf;
 
@@ -26,12 +26,10 @@ pub fn render_history(
     let pad = layout.page_pad();
 
     let mut list = div()
-        .id("hist-list")
         .flex()
         .flex_col()
         .flex_1()
         .min_h_0()
-        .overflow_y_scroll()
         .gap_0p5();
 
     for (idx, h) in entries.iter().enumerate() {
@@ -133,6 +131,6 @@ pub fn render_history(
                         .child("Clear History"),
                 ),
         )
-        .child(list)
+        .child(list.overflow_y_scrollbar().id("hist-list"))
         .into_any_element()
 }

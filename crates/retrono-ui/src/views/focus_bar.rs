@@ -1,5 +1,7 @@
 use crate::{icons::icon, layout::LayoutMetrics, theme::Palette};
-use gpui_kit::{assets::IconName, prelude::FluentBuilder, *};
+use gpui_kit::{
+    assets::IconName, component::scroll::ScrollableElement as _, prelude::FluentBuilder, *,
+};
 use retrono_core::{FocusFacet, FocusFacetsSummary, FocusLogic, FocusQuery};
 
 fn focus_body_max_h(viewport_h: f32) -> f32 {
@@ -210,7 +212,7 @@ pub fn render_focus_bar(
         let cb = on_cycle_facet.clone();
         let bar_col = match state {
             Some(false) => palette.accent_primary,
-            Some(true) => rgb(0xF04E58),
+            Some(true) => palette.error_bg,
             None => palette.border_subtle,
         };
         hist = hist.child(
@@ -244,33 +246,41 @@ pub fn render_focus_bar(
         .child(header)
         .child(
             div()
-                .id("focus-body")
-                .flex()
-                .flex_col()
                 .max_h(px(focus_body_max_h(layout.viewport_h)))
-                .overflow_y_scroll()
-                .gap_2()
-                .p_3()
                 .rounded_lg()
                 .bg(palette.bg_surface)
                 .border_1()
                 .border_color(palette.border_subtle)
+                .overflow_hidden()
+                .flex()
+                .flex_col()
                 .child(
                     div()
                         .flex()
-                        .flex_shrink_0()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_between()
+                        .flex_col()
+                        .flex_1()
+                        .min_h_0()
                         .gap_2()
-                        .child(format_row)
-                        .child(div().text_xs().text_color(palette.text_secondary).child(logic_hint)),
-                )
-                .child(tech_row.flex_shrink_0())
-                .when(!facets.genres.is_empty() || !facets.tags.is_empty(), |el| {
-                    el.child(genre_row.flex_shrink_0())
-                })
-                .when(!decades.is_empty(), |el| el.child(hist.flex_shrink_0())),
+                        .p_3()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_shrink_0()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(format_row)
+                                .child(div().text_xs().text_color(palette.text_secondary).child(logic_hint)),
+                        )
+                        .child(tech_row.flex_shrink_0())
+                        .when(!facets.genres.is_empty() || !facets.tags.is_empty(), |el| {
+                            el.child(genre_row.flex_shrink_0())
+                        })
+                        .when(!decades.is_empty(), |el| el.child(hist.flex_shrink_0()))
+                        .overflow_y_scrollbar()
+                        .id("focus-body"),
+                ),
         )
 }
 
@@ -304,7 +314,8 @@ fn small_btn(
     div()
         .id(id)
         .px_2()
-        .py_0p5()
+        .py_1()
+        .min_h(px(22.0))
         .rounded_sm()
         .cursor_pointer()
         .text_xs()
@@ -312,7 +323,7 @@ fn small_btn(
             el.bg(palette.accent_primary).text_color(rgb(0xFFFFFF))
         })
         .when(excluded, |el| {
-            el.bg(rgb(0xF04E58)).text_color(rgb(0xFFFFFF))
+            el.bg(palette.error_bg).text_color(rgb(0xFFFFFF))
         })
         .when(!active && !excluded, |el| {
             el.bg(palette.bg_sidebar)

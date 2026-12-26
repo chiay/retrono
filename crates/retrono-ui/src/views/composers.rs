@@ -1,6 +1,6 @@
 use super::empty_state;
 use crate::{icons::icon, layout::LayoutMetrics, theme::Palette};
-use gpui_kit::{assets::IconName, *};
+use gpui_kit::{assets::IconName, component::scroll::ScrollableElement as _, *};
 use retrono_core::ComposerSummary;
 
 pub fn render_composers(
@@ -19,12 +19,10 @@ pub fn render_composers(
     }
 
     let mut list = div()
-        .id("composers-list")
         .flex()
         .flex_col()
         .flex_1()
         .min_h_0()
-        .overflow_y_scroll()
         .gap_2();
 
     for (i, c) in composers.iter().enumerate() {
@@ -98,6 +96,6 @@ pub fn render_composers(
                 .text_color(palette.text_primary)
                 .child("Composers"),
         )
-        .child(list)
+        .child(list.overflow_y_scrollbar().id("composers-list"))
         .into_any_element()
 }

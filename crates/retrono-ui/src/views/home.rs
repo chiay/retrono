@@ -1,6 +1,8 @@
 use super::{artwork_box, fmt_total_hours, render_album_grid_rows};
 use crate::{icons::icon, layout::LayoutMetrics, theme::Palette};
-use gpui_kit::{assets::IconName, prelude::FluentBuilder, *};
+use gpui_kit::{
+    assets::IconName, component::scroll::ScrollableElement as _, prelude::FluentBuilder, *,
+};
 use retrono_core::{DailyMix, LibrarySnapshot};
 
 pub fn render_home(
@@ -24,17 +26,16 @@ pub fn render_home(
     let mix_grid = layout.card_grid(pad, 12.0, 230.0, 190.0, 320.0, 1, 4);
 
     div()
-        .id("view-home")
         .flex()
         .flex_col()
         .flex_1()
         .min_h_0()
-        .overflow_y_scroll()
         .p(px(pad))
         .gap_6()
         .child(
             div()
                 .flex()
+                .flex_shrink_0()
                 .flex_wrap()
                 .items_center()
                 .justify_between()
@@ -58,6 +59,7 @@ pub fn render_home(
         .child(
             div()
                 .flex()
+                .flex_shrink_0()
                 .flex_wrap()
                 .gap_3()
                 .child(stat_card("Albums", lib.stats.albums.to_string(), palette))
@@ -73,6 +75,7 @@ pub fn render_home(
         .child(
             div()
                 .flex()
+                .flex_shrink_0()
                 .flex_col()
                 .gap_3()
                 .child(
@@ -145,6 +148,7 @@ pub fn render_home(
             el.child(
                 div()
                     .flex()
+                    .flex_shrink_0()
                     .flex_col()
                     .gap_3()
                     .child(
@@ -157,6 +161,8 @@ pub fn render_home(
                     .child(mix_row),
             )
         })
+        .overflow_y_scrollbar()
+        .id("view-home")
 }
 
 fn stat_card(label: &'static str, value: String, palette: Palette) -> impl IntoElement {

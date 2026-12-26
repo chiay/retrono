@@ -2,7 +2,7 @@ use super::{fmt_duration, render_album_grid_rows};
 use crate::{icons::icon, layout::LayoutMetrics, theme::Palette};
 use gpui_kit::{
     assets::IconName,
-    component::input::{Input, InputState},
+    component::{input::{Input, InputState}, scroll::ScrollableElement as _},
     prelude::FluentBuilder,
     *,
 };
@@ -145,17 +145,16 @@ pub fn render_tags(
     }
 
     div()
-        .id("view-tags")
         .flex()
         .flex_col()
         .flex_1()
         .min_h_0()
-        .overflow_y_scroll()
         .p(px(pad))
         .gap_5()
         .child(
             div()
                 .flex()
+                .flex_shrink_0()
                 .flex_wrap()
                 .items_center()
                 .justify_between()
@@ -200,13 +199,18 @@ pub fn render_tags(
         )
         .child(if tags.is_empty() {
             div()
+                .flex_shrink_0()
                 .text_sm()
                 .text_color(palette.text_secondary)
                 .child("Create a tag above, then attach it to albums inside Album Detail.")
                 .into_any_element()
         } else {
-            chip_row.into_any_element()
+            chip_row.flex_shrink_0().into_any_element()
         })
-        .when(!tagged_albums.is_empty(), |el| el.child(albums_grid))
-        .when(!tagged_tracks.is_empty(), |el| el.child(track_list))
+        .when(!tagged_albums.is_empty(), |el| {
+            el.child(div().flex_shrink_0().child(albums_grid))
+        })
+        .when(!tagged_tracks.is_empty(), |el| el.child(track_list.flex_shrink_0()))
+        .overflow_y_scrollbar()
+        .id("view-tags")
 }

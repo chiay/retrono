@@ -1,6 +1,8 @@
 use super::empty_state;
 use crate::{icons::icon, layout::LayoutMetrics, theme::Palette};
-use gpui_kit::{assets::IconName, prelude::FluentBuilder, *};
+use gpui_kit::{
+    assets::IconName, component::scroll::ScrollableElement as _, prelude::FluentBuilder, *,
+};
 use retrono_core::{PlaylistSummary, SmartPlaylistSummary};
 
 pub fn render_playlists(
@@ -22,12 +24,10 @@ pub fn render_playlists(
     }
 
     let mut list = div()
-        .id("pl-list")
         .flex()
         .flex_col()
         .flex_1()
         .min_h_0()
-        .overflow_y_scroll()
         .gap_2();
 
     if !smart_playlists.is_empty() {
@@ -205,6 +205,6 @@ pub fn render_playlists(
                     .child("Playlists"),
             )
         })
-        .child(list)
+        .child(list.overflow_y_scrollbar().id("pl-list"))
         .into_any_element()
 }

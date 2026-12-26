@@ -1,5 +1,7 @@
 use crate::{icons::icon, theme::Palette, views::artwork_box, views::fmt_duration};
-use gpui_kit::{assets::IconName, prelude::FluentBuilder, *};
+use gpui_kit::{
+    assets::IconName, component::scroll::ScrollableElement as _, prelude::FluentBuilder, *,
+};
 use retrono_core::{QueueEntry, QueueSnapshot, RepeatMode};
 
 #[derive(Clone)]
@@ -54,12 +56,10 @@ pub fn render_queue_panel(
     };
 
     let mut body = div()
-        .id("qp-scroll")
         .flex()
         .flex_col()
         .flex_1()
         .min_h_0()
-        .overflow_y_scroll()
         .gap_1();
 
     if !queue.history.is_empty() {
@@ -86,7 +86,7 @@ pub fn render_queue_panel(
                 .pt_2()
                 .text_xs()
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(palette.accent_primary)
+                .text_color(palette.accent_text)
                 .child("NOW PLAYING"),
         );
         body = body.child(
@@ -332,7 +332,7 @@ pub fn render_queue_panel(
                         .child(ctrl_chip("qp-clear", IconName::X, Some("Clear"), false, palette, on_clear)),
                 ),
         )
-        .child(body)
+        .child(body.overflow_y_scrollbar().id("qp-scroll"))
 }
 
 fn static_row(entry: &QueueEntry, muted: bool, palette: Palette) -> impl IntoElement {
@@ -426,7 +426,7 @@ fn small_icon_btn(
         .flex()
         .items_center()
         .justify_center()
-        .size(px(20.0))
+        .size(px(22.0))
         .rounded_sm()
         .cursor_pointer()
         .hover(|s| s.bg(palette.bg_sidebar))

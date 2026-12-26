@@ -1,6 +1,6 @@
 use super::{artwork_box, empty_state};
 use crate::{icons::icon, layout::LayoutMetrics, theme::Palette};
-use gpui_kit::{assets::IconName, *};
+use gpui_kit::{assets::IconName, component::scroll::ScrollableElement as _, *};
 use retrono_core::ListenLaterItem;
 
 pub fn render_listen_later(
@@ -20,12 +20,10 @@ pub fn render_listen_later(
     }
 
     let mut list = div()
-        .id("ll-list")
         .flex()
         .flex_col()
         .flex_1()
         .min_h_0()
-        .overflow_y_scroll()
         .gap_2();
 
     for (idx, item) in items.iter().enumerate() {
@@ -113,6 +111,6 @@ pub fn render_listen_later(
                 .text_color(palette.text_primary)
                 .child("Listen Later"),
         )
-        .child(list)
+        .child(list.overflow_y_scrollbar().id("ll-list"))
         .into_any_element()
 }

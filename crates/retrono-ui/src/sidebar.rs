@@ -1,5 +1,5 @@
 use crate::{icons::{icon, route_icon}, theme::Palette};
-use gpui_kit::{prelude::FluentBuilder, *};
+use gpui_kit::{component::scroll::ScrollableElement as _, prelude::FluentBuilder, *};
 use retrono_core::Route;
 
 const LIBRARY_ROUTES: &[Route] = &[
@@ -43,17 +43,17 @@ pub fn render_sidebar(
         .gap_1()
         .child(
             div()
-                .id("sidebar-nav")
                 .flex()
                 .flex_col()
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scroll()
                 .gap_1()
                 .child(nav_item(Route::Home, active, collapsed, palette, on_select.clone()))
                 .child(section_group("MY LIBRARY", LIBRARY_ROUTES, active, collapsed, palette, on_select.clone()))
                 .child(section_group("MY STUFF", MY_STUFF_ROUTES, active, collapsed, palette, on_select.clone()))
-                .child(section_group("BROWSE", BROWSE_ROUTES, active, collapsed, palette, on_select.clone())),
+                .child(section_group("BROWSE", BROWSE_ROUTES, active, collapsed, palette, on_select.clone()))
+                .overflow_y_scrollbar()
+                .id("sidebar-nav"),
         )
         .child(
             div()
@@ -111,7 +111,7 @@ fn nav_item(
 ) -> impl IntoElement {
     let is_active = route == active;
     let color = if is_active {
-        palette.accent_primary
+        palette.accent_text
     } else {
         palette.text_secondary
     };
@@ -137,7 +137,7 @@ fn nav_item(
         })
         .when(is_active, |el| {
             el.bg(palette.bg_hover)
-                .text_color(palette.accent_primary)
+                .text_color(palette.accent_text)
                 .font_weight(FontWeight::MEDIUM)
         })
         .when(!is_active, |el| {

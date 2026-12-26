@@ -1,7 +1,7 @@
 use crate::{icons::icon, layout::LayoutMetrics, theme::Palette, views::dsp_eq_canvas::render_eq_canvas};
 use gpui_kit::{
     assets::IconName,
-    component::input::{Input, InputState},
+    component::{input::{Input, InputState}, scroll::ScrollableElement as _},
     prelude::FluentBuilder,
     *,
 };
@@ -60,10 +60,10 @@ pub fn render_dsp(
             .border_1()
             .border_color(palette.border_subtle)
             .text_xs()
-            .text_color(palette.accent_primary)
+            .text_color(palette.accent_text)
             .hover(|s| s.bg(palette.bg_hover))
             .on_click(move |_, w, cx| on_save_preset(w, cx))
-            .child(icon(IconName::Plus, 12.0, palette.accent_primary))
+            .child(icon(IconName::Plus, 12.0, palette.accent_text))
             .child("Save Preset"),
     );
 
@@ -281,17 +281,16 @@ pub fn render_dsp(
     };
 
     div()
-        .id("view-dsp")
         .flex()
         .flex_col()
         .flex_1()
         .min_h_0()
-        .overflow_y_scroll()
         .p(px(pad))
         .gap_5()
         .child(
             div()
                 .flex()
+                .flex_shrink_0()
                 .flex_wrap()
                 .items_center()
                 .justify_between()
@@ -345,7 +344,7 @@ pub fn render_dsp(
                                     .px_2p5()
                                     .py_1()
                                     .rounded_md()
-                                    .bg(rgb(0xF04E58))
+                                    .bg(palette.error_bg)
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(0xFFFFFF))
@@ -358,6 +357,7 @@ pub fn render_dsp(
         .child(
             div()
                 .flex()
+                .flex_shrink_0()
                 .when(stacked, |el| el.flex_col().items_stretch())
                 .when(!stacked, |el| el.items_start())
                 .gap_5()
@@ -379,6 +379,8 @@ pub fn render_dsp(
                         .child(detail),
                 ),
         )
+        .overflow_y_scrollbar()
+        .id("view-dsp")
 }
 
 fn render_headroom_panel(
@@ -776,11 +778,9 @@ fn render_opra_panel(
     tog.opra_eq.enabled = !tog.opra_eq.enabled;
 
     let mut list = div()
-        .id("opra-list")
         .flex()
         .flex_col()
         .max_h(px(300.0))
-        .overflow_y_scroll()
         .gap_1p5();
     if results.is_empty() {
         list = list.child(
@@ -901,7 +901,7 @@ fn render_opra_panel(
             el.child(
                 div()
                     .text_xs()
-                    .text_color(palette.accent_primary)
+                    .text_color(palette.accent_text)
                     .child(format!(
                         "Active profile: {name} ({} bands, preamp {:+.1} dB) — via OPRA (CC BY-SA 4.0)",
                         config.opra_eq.bands.len(),
@@ -909,7 +909,7 @@ fn render_opra_panel(
                     )),
             )
         })
-        .child(list)
+        .child(list.overflow_y_scrollbar().id("opra-list"))
         .child(
             div()
                 .flex()
@@ -938,7 +938,7 @@ fn render_opra_panel(
                 .child(
                     div()
                         .id("opra-license-link")
-                        .text_color(palette.accent_primary)
+                        .text_color(palette.accent_text)
                         .cursor_pointer()
                         .hover(|s| s.underline())
                         .on_click(|_, _, cx| cx.open_url(super::CC_BY_SA_4_URL))
@@ -948,7 +948,7 @@ fn render_opra_panel(
                 .child(
                     div()
                         .id("opra-repo-link")
-                        .text_color(palette.accent_primary)
+                        .text_color(palette.accent_text)
                         .cursor_pointer()
                         .hover(|s| s.underline())
                         .on_click(|_, _, cx| cx.open_url(super::OPRA_REPO_URL))
@@ -1393,16 +1393,21 @@ fn panel_header(
         .flex()
         .items_center()
         .justify_between()
+        .w_full()
+        .min_w_0()
         .gap_3()
         .child(
             div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
                 .text_base()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(palette.text_primary)
                 .child(title),
         )
         .child(chip_btn(
-            ("ph-tog", title.len()).into(),
+            ElementId::Name(format!("ph-tog-{title}").into()),
             if enabled { "On" } else { "Off" },
             enabled,
             palette,
