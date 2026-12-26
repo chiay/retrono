@@ -159,6 +159,10 @@ impl OutputBackend for AlsaBackend {
         "ALSA"
     }
 
+    fn negotiated_valid_bits(&self) -> Option<u8> {
+        Some(self.valid_bits.min(u8::MAX as u16) as u8)
+    }
+
     fn list_devices(&self) -> CoreResult<Vec<DeviceInfo>> {
         Ok(build_alsa_device_list(&enumerate_hw_playback_devices()))
     }

@@ -650,3 +650,161 @@ async fn orat_bridge_device_routing_advertisement_and_fallback() {
     assert_eq!(sha256_i32(&captured_fb.lock().unwrap()), expected_hash);
     ep_fb.shutdown();
 }
+
+#[test]
+fn group_output_backend_never_duplicates_frames_on_partial_writes() {
+    use std::sync::Mutex;
+
+    struct LimitedSink {
+        max_frames: usize,
+        captured: Arc<Mutex<Vec<i32>>>,
+    }
+    impl OutputBackend for LimitedSink {
+        fn name(&self) -> &'static str { "Limited" }
+        fn list_devices(&self) -> retrono_core::CoreResult<Vec<retrono_core::DeviceInfo>> { Ok(Vec::new()) }
+        fn open(
+            &mut self,
+            format: AudioFormat,
+            _config: &OutputConfig,
+        ) -> retrono_core::CoreResult<retrono_core::SignalStage> {
+            Ok(retrono_core::SignalStage {
+                name: "Limited".into(),
+                detail: format.display_badge(),
+                quality: retrono_core::SignalQuality::Lossless,
+            })
+        }
+        fn write_i32(&mut self, samples: &[i32], channels: usize) -> retrono_core::CoreResult<usize> {
+            let ch = channels.max(1);
+            let take = (samples.len() / ch).min(self.max_frames);
+            self.captured.lock().unwrap().extend_from_slice(&samples[..take * ch]);
+            Ok(take)
+        }
+        fn drain(&mut self) {}
+        fn close(&mut self) {}
+    }
+
+    let cap_slow = Arc::new(Mutex::new(Vec::new()));
+    let cap_fast = Arc::new(Mutex::new(Vec::new()));
+    let mut group = GroupOutputBackend::new(
+        "Mixed Group".into(),
+        vec![
+            ("Slow".into(), Box::new(LimitedSink { max_frames: 64, captured: cap_slow.clone() })),
+            ("Fast".into(), Box::new(LimitedSink { max_frames: 8192, captured: cap_fast.clone() })),
+        ],
+        Arc::new(AtomicU64::new(0)),
+        false,
+    );
+    group.open(pcm_format(48_000, 24), &OutputConfig::default()).unwrap();
+
+    let samples: Vec<i32> = (0..4096 * 2).map(|i| (i * 17_321) & !0xFF).collect();
+    let expected_sha = sha256_i32(&samples);
+    let mut pos = 0;
+    while pos < samples.len() {
+        let w = group.write_i32(&samples[pos..], 2).unwrap();
+        pos += w * 2;
+    }
+    group.drain();
+    group.close();
+
+    let got_slow = cap_slow.lock().unwrap();
+    let got_fast = cap_fast.lock().unwrap();
+    assert_eq!(got_slow.len(), samples.len());
+    assert_eq!(got_fast.len(), samples.len());
+    assert_eq!(sha256_i32(&got_slow), expected_sha);
+    assert_eq!(sha256_i32(&got_fast), expected_sha);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn orat_long_stream_flow_control_and_partial_dac_writes_are_bit_exact() {
+    use std::sync::Mutex;
+
+    struct PartialSink {
+        captured: Arc<Mutex<Vec<i32>>>,
+        calls: u64,
+    }
+    impl OutputBackend for PartialSink {
+        fn name(&self) -> &'static str { "Partial" }
+        fn list_devices(&self) -> retrono_core::CoreResult<Vec<retrono_core::DeviceInfo>> { Ok(Vec::new()) }
+        fn open(
+            &mut self,
+            format: AudioFormat,
+            _config: &OutputConfig,
+        ) -> retrono_core::CoreResult<retrono_core::SignalStage> {
+            Ok(retrono_core::SignalStage {
+                name: "Partial".into(),
+                detail: format.display_badge(),
+                quality: retrono_core::SignalQuality::HighQuality,
+            })
+        }
+        fn write_i32(&mut self, samples: &[i32], channels: usize) -> retrono_core::CoreResult<usize> {
+            self.calls += 1;
+            if self.calls % 3 == 0 {
+                return Ok(0);
+            }
+            let ch = channels.max(1);
+            let take = (samples.len() / ch).min(128);
+            self.captured.lock().unwrap().extend_from_slice(&samples[..take * ch]);
+            Ok(take)
+        }
+        fn drain(&mut self) {}
+        fn close(&mut self) {}
+    }
+
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let cap_f = captured.clone();
+    let ep = OratEndpointServer::start(
+        OratEndpointConfig {
+            id: "ep-long".into(),
+            name: "Long Room".into(),
+            control_bind: "127.0.0.1:0".parse().unwrap(),
+            audio_bind: "127.0.0.1:0".parse().unwrap(),
+            enable_mdns: false,
+            jitter_target_ms: 40,
+            max_jitter_packets: 512,
+            ..Default::default()
+        },
+        Arc::new(move || {
+            Box::new(PartialSink {
+                captured: cap_f.clone(),
+                calls: 0,
+            })
+        }),
+    )
+    .await
+    .unwrap();
+
+    let total_frames = 40_000usize;
+    let samples: Vec<i32> = (0..total_frames * 2).map(|i| (i as i32).wrapping_mul(11_003)).collect();
+    let expected_sha = sha256_i32(&samples);
+    let addr = ep.control_addr().to_string();
+    let samples_tx = samples.clone();
+
+    let opened_stage = tokio::task::spawn_blocking(move || {
+        let mut client = OratOutputBackend::new("ep-long".into(), "Long Room".into(), addr);
+        let stage = client.open(pcm_format(48_000, 24), &OutputConfig::default()).unwrap();
+        let mut pos = 0usize;
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while pos < samples_tx.len() && std::time::Instant::now() < deadline {
+            let w = client.write_i32(&samples_tx[pos..], 2).unwrap();
+            if w == 0 {
+                std::thread::sleep(Duration::from_millis(5));
+            } else {
+                pos += w * 2;
+            }
+        }
+        assert_eq!(pos, samples_tx.len(), "timed out pushing frames under flow control");
+        client.drain();
+        client.close();
+        stage
+    })
+    .await
+    .unwrap();
+
+    // Propagated remote SignalStage quality must remain HighQuality (not hardcoded Lossless).
+    assert_eq!(opened_stage.quality, retrono_core::SignalQuality::HighQuality);
+
+    let got = captured.lock().unwrap();
+    assert_eq!(got.len(), samples.len(), "ORAT dropped samples on long partial-write stream");
+    assert_eq!(sha256_i32(&got), expected_sha, "ORAT bit-exact SHA mismatch on long stream");
+    ep.shutdown();
+}

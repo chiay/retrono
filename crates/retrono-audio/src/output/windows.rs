@@ -81,6 +81,20 @@ impl OutputBackend for WindowsMultiBackend {
         self.wasapi.set_dop_mode(is_dop);
     }
 
+    fn negotiated_valid_bits(&self) -> Option<u8> {
+        match self.active {
+            ActiveWinBackend::Wasapi => self.wasapi.negotiated_valid_bits(),
+            ActiveWinBackend::Asio => self.asio.negotiated_valid_bits(),
+        }
+    }
+
+    fn max_sample_rate(&self) -> u32 {
+        match self.active {
+            ActiveWinBackend::Wasapi => self.wasapi.max_sample_rate(),
+            ActiveWinBackend::Asio => self.asio.max_sample_rate(),
+        }
+    }
+
     fn write_dsd_bytes(&mut self, bytes: &[u8], channels: usize) -> CoreResult<usize> {
         match self.active {
             ActiveWinBackend::Wasapi => Ok(0),

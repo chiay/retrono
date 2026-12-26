@@ -176,7 +176,7 @@ impl DriftCompensator {
             return;
         };
         let ch = self.channels;
-        let scale = i32::MAX as f64;
+        let scale = i32::MAX as f64 + 1.0;
         self.fifo.extend(input.iter().map(|&s| s as f64 / scale));
 
         let need_frames = DRIFT_CHUNK;
@@ -197,10 +197,54 @@ impl DriftCompensator {
                     out.extend(
                         self.out_f64[..written * ch]
                             .iter()
-                            .map(|&s| (s.clamp(-1.0, 1.0) * scale).round() as i32),
+                            .map(|&s| (s * scale).clamp(i32::MIN as f64, i32::MAX as f64).round() as i32),
                     );
                 }
             }
         }
+    }
+
+    pub fn flush_i32(&mut self, out: &mut Vec<i32>) {
+        out.clear();
+        if self.fifo.is_empty() {
+            return;
+        }
+        let ch = self.channels.max(1);
+        let scale = i32::MAX as f64 + 1.0;
+        if let Some(rs) = self.resampler.as_mut() {
+            let need_frames = DRIFT_CHUNK;
+            let need_samples = need_frames * ch;
+            let rem_frames = (self.fifo.len() / ch).min(need_frames);
+            if rem_frames > 0 {
+                let take = rem_frames * ch;
+                self.in_f64[..take].copy_from_slice(&self.fifo[..take]);
+                self.in_f64[take..need_samples].fill(0.0);
+                let out_cap_frames = rs.output_frames_next();
+                let out_cap_samples = out_cap_frames * ch;
+                if self.out_f64.len() < out_cap_samples {
+                    self.out_f64.resize(out_cap_samples, 0.0);
+                }
+                let idx = rubato::Indexing::new().partial_len(rem_frames);
+                if let (Ok(in_ad), Ok(mut out_ad)) = (
+                    InterleavedSlice::new(&self.in_f64[..need_samples], ch, need_frames),
+                    InterleavedSlice::new_mut(&mut self.out_f64[..out_cap_samples], ch, out_cap_frames),
+                ) {
+                    if let Ok((_, written)) = rs.process_into_buffer(&in_ad, &mut out_ad, Some(&idx)) {
+                        out.extend(
+                            self.out_f64[..written * ch]
+                                .iter()
+                                .map(|&s| (s * scale).clamp(i32::MIN as f64, i32::MAX as f64).round() as i32),
+                        );
+                    }
+                }
+            }
+        } else {
+            out.extend(
+                self.fifo
+                    .iter()
+                    .map(|&s| (s * scale).clamp(i32::MIN as f64, i32::MAX as f64).round() as i32),
+            );
+        }
+        self.fifo.clear();
     }
 }

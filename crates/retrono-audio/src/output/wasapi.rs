@@ -338,6 +338,10 @@ impl retrono_core::OutputBackend for WasapiBackend {
         self.dop_pad_toggle = false;
     }
 
+    fn negotiated_valid_bits(&self) -> Option<u8> {
+        Some(self.valid_bits.min(u8::MAX as u16) as u8)
+    }
+
     fn open(&mut self, format: AudioFormat, config: &OutputConfig) -> CoreResult<SignalStage> {
         self.close();
         Self::ensure_com()?;

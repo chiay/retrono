@@ -9,6 +9,9 @@ use std::sync::Arc;
 pub struct GroupOutputBackend {
     group_name: String,
     members: Vec<(String, Box<dyn OutputBackend>)>,
+    pending_pcm: Vec<(Vec<i32>, usize)>,
+    pending_dsd: Vec<(Vec<u8>, usize)>,
+    channels: usize,
     shared_play_at_ns: Arc<AtomicU64>,
     lead_in_ns: u64,
     has_slave: bool,
@@ -21,9 +24,13 @@ impl GroupOutputBackend {
         shared_play_at_ns: Arc<AtomicU64>,
         has_slave: bool,
     ) -> Self {
+        let count = members.len();
         Self {
             group_name,
             members,
+            pending_pcm: (0..count).map(|_| (Vec::new(), 0)).collect(),
+            pending_dsd: (0..count).map(|_| (Vec::new(), 0)).collect(),
+            channels: 2,
             shared_play_at_ns,
             lead_in_ns: 120_000_000,
             has_slave,
@@ -61,11 +68,16 @@ impl OutputBackend for GroupOutputBackend {
         }
         let target_ns = monotonic_ns().saturating_add(self.lead_in_ns);
         self.shared_play_at_ns.store(target_ns, Ordering::Release);
+        self.channels = format.channels.max(1) as usize;
 
         let mut worst_quality = SignalQuality::Lossless;
         let mut opened = 0usize;
         let mut last_err = None;
-        for (name, backend) in &mut self.members {
+        for (idx, (name, backend)) in self.members.iter_mut().enumerate() {
+            self.pending_pcm[idx].0.clear();
+            self.pending_pcm[idx].1 = 0;
+            self.pending_dsd[idx].0.clear();
+            self.pending_dsd[idx].1 = 0;
             match backend.open(format, config) {
                 Ok(stage) => {
                     if stage.quality > worst_quality {
@@ -94,14 +106,47 @@ impl OutputBackend for GroupOutputBackend {
         })
     }
 
-    fn write_i32(&mut self, samples: &[i32], channels: usize) -> CoreResult<usize> {
-        let mut min_written = samples.len() / channels.max(1);
+    fn set_dop_mode(&mut self, is_dop: bool) {
         for (_, backend) in &mut self.members {
-            if let Ok(n) = backend.write_i32(samples, channels) {
-                min_written = min_written.min(n);
+            backend.set_dop_mode(is_dop);
+        }
+    }
+
+    fn write_i32(&mut self, samples: &[i32], channels: usize) -> CoreResult<usize> {
+        let ch = channels.max(1);
+        let in_frames = samples.len() / ch;
+        let mut any_pending = false;
+
+        // First drain any per-member remainder buffers so faster zones never receive duplicate frames.
+        for (idx, (_, backend)) in self.members.iter_mut().enumerate() {
+            let (buf, pos) = &mut self.pending_pcm[idx];
+            if *pos < buf.len() {
+                if let Ok(written) = backend.write_i32(&buf[*pos..], ch) {
+                    *pos = (*pos + written * ch).min(buf.len());
+                }
+                if *pos < buf.len() {
+                    any_pending = true;
+                } else {
+                    buf.clear();
+                    *pos = 0;
+                }
             }
         }
-        Ok(min_written)
+        if any_pending || in_frames == 0 {
+            return Ok(0);
+        }
+
+        // Accept the full incoming slice exactly once across all members, stashing any partial tails.
+        for (idx, (_, backend)) in self.members.iter_mut().enumerate() {
+            let written = backend.write_i32(samples, ch).unwrap_or(0).min(in_frames);
+            if written < in_frames {
+                let (buf, pos) = &mut self.pending_pcm[idx];
+                buf.clear();
+                buf.extend_from_slice(&samples[written * ch..in_frames * ch]);
+                *pos = 0;
+            }
+        }
+        Ok(in_frames)
     }
 
     fn supports_native_dsd(&self) -> bool {
@@ -109,13 +154,35 @@ impl OutputBackend for GroupOutputBackend {
     }
 
     fn write_dsd_bytes(&mut self, bytes: &[u8], channels: usize) -> CoreResult<usize> {
-        let mut min_written = bytes.len();
-        for (_, backend) in &mut self.members {
-            if let Ok(n) = backend.write_dsd_bytes(bytes, channels) {
-                min_written = min_written.min(n);
+        let mut any_pending = false;
+        for (idx, (_, backend)) in self.members.iter_mut().enumerate() {
+            let (buf, pos) = &mut self.pending_dsd[idx];
+            if *pos < buf.len() {
+                if let Ok(written) = backend.write_dsd_bytes(&buf[*pos..], channels) {
+                    *pos = (*pos + written).min(buf.len());
+                }
+                if *pos < buf.len() {
+                    any_pending = true;
+                } else {
+                    buf.clear();
+                    *pos = 0;
+                }
             }
         }
-        Ok(min_written)
+        if any_pending || bytes.is_empty() {
+            return Ok(0);
+        }
+
+        for (idx, (_, backend)) in self.members.iter_mut().enumerate() {
+            let written = backend.write_dsd_bytes(bytes, channels).unwrap_or(0).min(bytes.len());
+            if written < bytes.len() {
+                let (buf, pos) = &mut self.pending_dsd[idx];
+                buf.clear();
+                buf.extend_from_slice(&bytes[written..]);
+                *pos = 0;
+            }
+        }
+        Ok(bytes.len())
     }
 
     fn pause(&mut self) {
@@ -131,13 +198,51 @@ impl OutputBackend for GroupOutputBackend {
     }
 
     fn drain(&mut self) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            let mut remaining = false;
+            for (idx, (_, backend)) in self.members.iter_mut().enumerate() {
+                let (buf, pos) = &mut self.pending_pcm[idx];
+                if *pos < buf.len() {
+                    if let Ok(w) = backend.write_i32(&buf[*pos..], self.channels) {
+                        *pos = (*pos + w * self.channels).min(buf.len());
+                    }
+                    if *pos < buf.len() {
+                        remaining = true;
+                    } else {
+                        buf.clear();
+                        *pos = 0;
+                    }
+                }
+                let (dbuf, dpos) = &mut self.pending_dsd[idx];
+                if *dpos < dbuf.len() {
+                    if let Ok(w) = backend.write_dsd_bytes(&dbuf[*dpos..], self.channels) {
+                        *dpos = (*dpos + w).min(dbuf.len());
+                    }
+                    if *dpos < dbuf.len() {
+                        remaining = true;
+                    } else {
+                        dbuf.clear();
+                        *dpos = 0;
+                    }
+                }
+            }
+            if !remaining {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
         for (_, backend) in &mut self.members {
             backend.drain();
         }
     }
 
     fn close(&mut self) {
-        for (_, backend) in &mut self.members {
+        for (idx, (_, backend)) in self.members.iter_mut().enumerate() {
+            self.pending_pcm[idx].0.clear();
+            self.pending_pcm[idx].1 = 0;
+            self.pending_dsd[idx].0.clear();
+            self.pending_dsd[idx].1 = 0;
             backend.close();
         }
     }

@@ -18,6 +18,7 @@ pub type CoreResult<T> = Result<T, CoreError>;
 #[derive(Debug, Clone)]
 pub enum DecodedChunk {
     PcmI32(Vec<i32>),
+    PcmF64(Vec<f64>),
     DsdBytes(Vec<u8>),
 }
 
@@ -39,6 +40,14 @@ pub trait OutputBackend: Send {
     }
     /// Optional hint from the pipeline before `open()` indicating whether PCM `i32` frames carry DoP markers.
     fn set_dop_mode(&mut self, _is_dop: bool) {}
+    /// Negotiated valid integer bit depth after `open()`, when known.
+    fn negotiated_valid_bits(&self) -> Option<u8> {
+        None
+    }
+    /// Maximum PCM sample rate supported by the active backend/device.
+    fn max_sample_rate(&self) -> u32 {
+        384_000
+    }
     fn write_dsd_bytes(&mut self, _bytes: &[u8], _channels: usize) -> CoreResult<usize> {
         Ok(0)
     }

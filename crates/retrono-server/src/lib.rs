@@ -235,6 +235,7 @@ struct CoreRuntime {
     active_profile_id: i64,
     play_actions: PlayActionPrefs,
     volume_leveling: VolumeLevelingConfig,
+    volume_leveling_shared: Arc<Mutex<VolumeLevelingConfig>>,
     dsp_config: DspConfig,
     dsp_presets: Vec<DspPreset>,
     opra_catalog: Arc<Mutex<Vec<OpraProfile>>>,
@@ -279,6 +280,15 @@ impl CoreRuntime {
             .and_then(|s| s.parse::<i64>().ok())
             .unwrap_or(1);
         let play_actions = PlayActionPrefs::default();
+        let target_lufs = library
+            .db()
+            .get_pref("volume_leveling_target_lufs")
+            .ok()
+            .flatten()
+            .and_then(|s| s.parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(-30.0, -5.0))
+            .unwrap_or(-14.0);
         let volume_leveling = library
             .db()
             .get_pref("volume_leveling_mode")
@@ -292,9 +302,13 @@ impl CoreRuntime {
             })
             .map(|mode| VolumeLevelingConfig {
                 mode,
-                ..Default::default()
+                target_lufs,
             })
-            .unwrap_or_default();
+            .unwrap_or(VolumeLevelingConfig {
+                target_lufs,
+                ..Default::default()
+            });
+        let volume_leveling_shared = Arc::new(Mutex::new(volume_leveling.clone()));
         let crossfade_secs = library
             .db()
             .get_pref("crossfade_secs")
@@ -363,6 +377,22 @@ impl CoreRuntime {
         });
 
         let mut audio = AudioEngine::new(on_update);
+        {
+            let lvl_resolver_meta = meta_resolver.clone();
+            let lvl_resolver_cfg = volume_leveling_shared.clone();
+            audio.set_leveling_resolver(Arc::new(move |path| {
+                let cfg = lvl_resolver_cfg.lock().unwrap().clone();
+                if cfg.mode == VolumeLevelingMode::Off {
+                    return 0.0;
+                }
+                let fallback = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Unknown");
+                let resolved = lvl_resolver_meta.resolve(path, fallback);
+                compute_leveling_gain(&resolved, &cfg)
+            }));
+        }
         audio.set_crossfade_secs(crossfade_secs);
         audio.set_dsp_config(dsp_config.clone());
         if let Some(cfg) = saved_output_cfg {
@@ -413,6 +443,7 @@ impl CoreRuntime {
             active_profile_id,
             play_actions,
             volume_leveling,
+            volume_leveling_shared,
             dsp_config,
             dsp_presets,
             opra_catalog: Arc::new(Mutex::new(initial_opra)),
@@ -1322,11 +1353,16 @@ impl CoreRuntime {
                     VolumeLevelingMode::Album => "album",
                     VolumeLevelingMode::Auto => "auto",
                 };
-                self.volume_leveling = cfg;
+                self.volume_leveling = cfg.clone();
+                *self.volume_leveling_shared.lock().unwrap() = cfg.clone();
                 let _ = self
                     .library
                     .db()
                     .set_pref("volume_leveling_mode".into(), mode_str.into());
+                let _ = self.library.db().set_pref(
+                    "volume_leveling_target_lufs".into(),
+                    format!("{:.2}", cfg.target_lufs),
+                );
                 self.apply_current_leveling();
                 self.emit_queue();
             }
@@ -2676,9 +2712,29 @@ mod tests {
         let track2 = dir.join("t2.wav");
         let track3 = dir.join("t3.wav");
         std::fs::create_dir_all(&dir).unwrap();
-        write_minimal_wav(&track1);
-        write_minimal_wav(&track2);
-        write_minimal_wav(&track3);
+        let write_1s_wav = |path: &Path| {
+            let sr = 44_100u32;
+            let samples = sr as usize; // 1.0s mono 16-bit
+            let data_bytes = (samples * 2) as u32;
+            let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+            wav.extend_from_slice(b"RIFF");
+            wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+            wav.extend_from_slice(b"WAVEfmt ");
+            wav.extend_from_slice(&16u32.to_le_bytes());
+            wav.extend_from_slice(&1u16.to_le_bytes());
+            wav.extend_from_slice(&1u16.to_le_bytes());
+            wav.extend_from_slice(&sr.to_le_bytes());
+            wav.extend_from_slice(&(sr * 2).to_le_bytes());
+            wav.extend_from_slice(&2u16.to_le_bytes());
+            wav.extend_from_slice(&16u16.to_le_bytes());
+            wav.extend_from_slice(b"data");
+            wav.extend_from_slice(&data_bytes.to_le_bytes());
+            wav.resize(44 + data_bytes as usize, 0);
+            std::fs::write(path, wav).unwrap();
+        };
+        write_1s_wav(&track1);
+        write_1s_wav(&track2);
+        write_1s_wav(&track3);
 
         let (playback_tx, _playback_rx) = flume::bounded::<PlaybackState>(64);
         let (evt_tx, _evt_rx) = flume::unbounded::<CoreEvent>();
@@ -2704,6 +2760,7 @@ mod tests {
         });
         core.sync_discovered_zones();
 
+        // Keep Zone A actively on track1 while exercising transfer handoff (LoopbackSink drains instantaneously).
         core.audio
             .set_backend_factory(Arc::new(|| Box::new(retrono_audio::output::LoopbackSink::new().0)));
         if let Some(zb) = core.zone_engines.get_mut("zone-b") {
@@ -2711,7 +2768,8 @@ mod tests {
         }
 
         core.audio.open_files(vec![track1.clone(), track2.clone(), track3.clone()]);
-        core.audio.seek(0.004);
+        core.audio.toggle_play_pause();
+        core.audio.seek(0.25);
         std::thread::sleep(Duration::from_millis(40));
 
         core.transfer_zone("local", "zone-b");

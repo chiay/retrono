@@ -226,6 +226,21 @@ impl RampedBiquad {
         self.ramp_remaining = RAMP_SAMPLES;
     }
 
+    /// Snaps coefficients immediately and clears filter memory (used on sample-rate or filter-type changes).
+    pub fn snap_and_reset(&mut self, target: BiquadCoeffs) {
+        self.cur = target;
+        self.target = target;
+        self.step = BiquadCoeffs {
+            b0: 0.0,
+            b1: 0.0,
+            b2: 0.0,
+            a1: 0.0,
+            a2: 0.0,
+        };
+        self.ramp_remaining = 0;
+        self.reset_state();
+    }
+
     #[inline]
     fn tick_coeffs(&mut self) -> BiquadCoeffs {
         if self.ramp_remaining > 0 {

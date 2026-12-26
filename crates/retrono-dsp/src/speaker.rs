@@ -24,9 +24,16 @@ impl SpeakerStage {
         }
     }
 
+    pub fn reset(&mut self) {
+        self.buf_l.fill(0.0);
+        self.buf_r.fill(0.0);
+        self.pos = 0;
+    }
+
     pub fn process(&mut self, samples: &mut [f64], channels: usize, sample_rate: u32, cfg: &SpeakerSetupConfig) {
         if channels < 2 {
-            let gain = 10_f64.powf(cfg.left_gain_db / 20.0) * if cfg.invert_left { -1.0 } else { 1.0 };
+            let gain = 10_f64.powf(cfg.left_gain_db.clamp(-24.0, 12.0) / 20.0)
+                * if cfg.invert_left { -1.0 } else { 1.0 };
             for s in samples {
                 *s *= gain;
             }

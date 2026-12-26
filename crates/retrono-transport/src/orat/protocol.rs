@@ -1,4 +1,6 @@
-use retrono_core::{AudioFormat, CoreCommand, CoreEvent, DeviceInfo, EndpointCapabilities, OutputMode};
+use retrono_core::{
+    AudioFormat, CoreCommand, CoreEvent, DeviceInfo, EndpointCapabilities, OutputMode, SignalStage,
+};
 use serde::{Deserialize, Serialize};
 
 pub const ORAT_MAGIC: [u8; 2] = *b"OR";
@@ -36,6 +38,7 @@ pub enum OratControlMsg {
     StreamOpened {
         stream_id: u32,
         audio_port: u16,
+        output_stage: Option<SignalStage>,
     },
     StreamError {
         stream_id: u32,
@@ -48,6 +51,10 @@ pub enum OratControlMsg {
         stream_id: u32,
     },
     Drain {
+        stream_id: u32,
+        final_seq: u32,
+    },
+    DrainComplete {
         stream_id: u32,
     },
     CloseStream {

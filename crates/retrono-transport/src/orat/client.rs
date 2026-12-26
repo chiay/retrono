@@ -28,9 +28,12 @@ impl NetworkTransport for OratTransport {
 struct SharedClientState {
     offset_ns: AtomicI64,
     buffered_frames: AtomicU64,
+    consumed_frames: AtomicU64,
     target_frames: AtomicU64,
     drop_every_n: AtomicU32,
     running: AtomicBool,
+    drain_done: AtomicBool,
+    opened_stage: Mutex<Option<SignalStage>>,
     retx_ring: Mutex<VecDeque<(u32, Vec<u8>)>>,
 }
 
@@ -45,6 +48,7 @@ pub struct OratOutputBackend {
     stream_id: u32,
     seq: u32,
     frame_offset: u64,
+    sent_frames: u64,
     channels: usize,
     is_dsd: bool,
     is_dop: bool,
@@ -70,6 +74,7 @@ impl OratOutputBackend {
             stream_id: 1,
             seq: 0,
             frame_offset: 0,
+            sent_frames: 0,
             channels: 2,
             is_dsd: false,
             is_dop: false,
@@ -80,9 +85,12 @@ impl OratOutputBackend {
             shared: Arc::new(SharedClientState {
                 offset_ns: AtomicI64::new(0),
                 buffered_frames: AtomicU64::new(0),
+                consumed_frames: AtomicU64::new(0),
                 target_frames: AtomicU64::new(4096),
                 drop_every_n: AtomicU32::new(0),
                 running: AtomicBool::new(false),
+                drain_done: AtomicBool::new(false),
+                opened_stage: Mutex::new(None),
                 retx_ring: Mutex::new(VecDeque::with_capacity(RETX_RING_CAP)),
             }),
             pkt_scratch: Vec::with_capacity(ORAT_MAX_PAYLOAD + 32),
@@ -227,6 +235,11 @@ impl OutputBackend for OratOutputBackend {
         self.channels = format.channels.max(1) as usize;
         self.seq = 0;
         self.frame_offset = 0;
+        self.sent_frames = 0;
+        self.shared.buffered_frames.store(0, Ordering::Relaxed);
+        self.shared.consumed_frames.store(0, Ordering::Relaxed);
+        self.shared.drain_done.store(false, Ordering::Release);
+        *self.shared.opened_stage.lock().unwrap() = None;
         self.shared.drop_every_n.store(self.drop_every_n, Ordering::Relaxed);
         self.shared.retx_ring.lock().unwrap().clear();
         let req_device_id = config
@@ -370,9 +383,10 @@ impl OutputBackend for OratOutputBackend {
                                     break;
                                 };
                                 match msg {
-                                    OratControlMsg::StreamOpened { .. } => {
+                                    OratControlMsg::StreamOpened { output_stage, .. } => {
                                         if !opened_notified {
                                             opened_notified = true;
+                                            *shared.opened_stage.lock().unwrap() = output_stage;
                                             let _ = open_ack_tx.send(Ok(udp_target));
                                         }
                                     }
@@ -388,11 +402,16 @@ impl OutputBackend for OratOutputBackend {
                                     }
                                     OratControlMsg::BufferFeedback {
                                         buffered_frames,
+                                        consumed_frames,
                                         target_frames,
                                         ..
                                     } => {
                                         shared.buffered_frames.store(buffered_frames, Ordering::Relaxed);
+                                        shared.consumed_frames.store(consumed_frames, Ordering::Relaxed);
                                         shared.target_frames.store(target_frames.max(1024), Ordering::Relaxed);
+                                    }
+                                    OratControlMsg::DrainComplete { .. } => {
+                                        shared.drain_done.store(true, Ordering::Release);
                                     }
                                     OratControlMsg::Nack { missing_seqs, .. } => {
                                         let to_resend: Vec<Vec<u8>> = {
@@ -447,19 +466,31 @@ impl OutputBackend for OratOutputBackend {
         self.udp_target = Some(udp_target);
         self.worker = Some(worker);
 
-        let detail = if is_group_slave {
-            format!("ORAT · {} · Synced slave", format.display_badge())
+        let remote_stage = self.shared.opened_stage.lock().unwrap().clone();
+        let (detail, quality) = if let Some(rs) = remote_stage {
+            let q = if is_group_slave && !self.is_dop && rs.quality == SignalQuality::Lossless {
+                SignalQuality::Enhanced
+            } else {
+                rs.quality
+            };
+            (format!("ORAT -> {}", rs.detail), q)
         } else {
-            format!("ORAT · {} · Clock-slave UDP", format.display_badge())
+            let d = if is_group_slave {
+                format!("ORAT · {} · Synced slave", format.display_badge())
+            } else {
+                format!("ORAT · {} · Clock-slave UDP", format.display_badge())
+            };
+            let q = if is_group_slave && !self.is_dop {
+                SignalQuality::Enhanced
+            } else {
+                SignalQuality::Lossless
+            };
+            (d, q)
         };
         Ok(SignalStage {
             name: self.endpoint_name.clone(),
             detail,
-            quality: if is_group_slave {
-                SignalQuality::Enhanced
-            } else {
-                SignalQuality::Lossless
-            },
+            quality,
         })
     }
 
@@ -468,6 +499,16 @@ impl OutputBackend for OratOutputBackend {
         let frame_bytes = ch * 4;
         let max_frames = (ORAT_MAX_PAYLOAD / frame_bytes).max(1);
         let total_frames = samples.len() / ch;
+        let target = self.shared.target_frames.load(Ordering::Relaxed).max(4096);
+        let high_water = (target * 4).max(16_384);
+        let buffered = self.shared.buffered_frames.load(Ordering::Relaxed);
+        let consumed = self.shared.consumed_frames.load(Ordering::Relaxed);
+        let in_flight = self.sent_frames.saturating_sub(consumed);
+        if buffered >= high_water || in_flight >= high_water {
+            return Ok(0);
+        }
+        let budget = high_water.saturating_sub(in_flight.max(buffered)) as usize;
+        let limit_frames = total_frames.min(budget.max(1));
         let mut written = 0usize;
 
         let flags = if self.is_dop {
@@ -475,8 +516,8 @@ impl OutputBackend for OratOutputBackend {
         } else {
             FLAG_PCM_I32
         };
-        while written < total_frames {
-            let take_frames = (total_frames - written).min(max_frames);
+        while written < limit_frames {
+            let take_frames = (limit_frames - written).min(max_frames);
             let start = written * ch;
             let end = start + take_frames * ch;
             let mut payload = Vec::with_capacity(take_frames * frame_bytes);
@@ -484,6 +525,7 @@ impl OutputBackend for OratOutputBackend {
                 payload.extend_from_slice(&s.to_le_bytes());
             }
             self.send_packet(flags, payload, take_frames as u64)?;
+            self.sent_frames += take_frames as u64;
             written += take_frames;
         }
         Ok(written)
@@ -500,12 +542,21 @@ impl OutputBackend for OratOutputBackend {
     fn write_dsd_bytes(&mut self, bytes: &[u8], channels: usize) -> CoreResult<usize> {
         let ch = channels.max(1);
         let pair_bytes = ch * 2;
+        let target = self.shared.target_frames.load(Ordering::Relaxed).max(4096);
+        let high_water = (target * 4).max(16_384);
+        let buffered = self.shared.buffered_frames.load(Ordering::Relaxed);
+        let consumed = self.shared.consumed_frames.load(Ordering::Relaxed);
+        let in_flight = self.sent_frames.saturating_sub(consumed);
+        if buffered >= high_water || in_flight >= high_water {
+            return Ok(0);
+        }
         let max_chunk = (ORAT_MAX_PAYLOAD / pair_bytes).max(1) * pair_bytes;
         let mut pos = 0usize;
         while pos < bytes.len() {
             let end = (pos + max_chunk).min(bytes.len());
             let frames = ((end - pos) / pair_bytes) as u64;
             self.send_packet(FLAG_DSD, bytes[pos..end].to_vec(), frames)?;
+            self.sent_frames += frames;
             pos = end;
         }
         Ok(pos)
@@ -528,12 +579,20 @@ impl OutputBackend for OratOutputBackend {
     }
 
     fn drain(&mut self) {
+        self.shared.drain_done.store(false, Ordering::Release);
         if let Some(tx) = self.ctrl_tx.as_ref() {
             let _ = tx.try_send(OratControlMsg::Drain {
                 stream_id: self.stream_id,
+                final_seq: self.seq,
             });
         }
-        std::thread::sleep(Duration::from_millis(60));
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !self.shared.drain_done.load(Ordering::Acquire)
+            && self.shared.running.load(Ordering::Acquire)
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     fn close(&mut self) {

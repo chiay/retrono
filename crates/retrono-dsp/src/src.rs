@@ -1,14 +1,16 @@
 use audioadapter_buffers::direct::InterleavedSlice;
-use retrono_core::{SrcConfig, SrcSteepness};
+use retrono_core::{SrcConfig, SrcPhase, SrcSteepness};
 use rubato::{Fft, FixedSync, Resampler, WindowFunction};
 use std::f64::consts::PI;
 
 const SRC_CHUNK: usize = 1024;
+const SRC_CHUNK_MIN_PHASE: usize = 512;
 
 pub struct SrcStage {
     in_rate: u32,
     out_rate: u32,
     channels: usize,
+    phase: SrcPhase,
     steepness: SrcSteepness,
     resampler: Option<Fft<f64>>,
     in_fifo: Vec<f64>,
@@ -29,6 +31,7 @@ impl SrcStage {
             in_rate: 0,
             out_rate: 0,
             channels: 0,
+            phase: SrcPhase::Linear,
             steepness: SrcSteepness::Precise,
             resampler: None,
             in_fifo: Vec::with_capacity(SRC_CHUNK * 8),
@@ -38,6 +41,12 @@ impl SrcStage {
         }
     }
 
+    pub fn reset(&mut self) {
+        self.in_fifo.clear();
+        self.out_accum.clear();
+        self.resampler = None;
+    }
+
     pub fn ensure(&mut self, in_rate: u32, out_rate: u32, channels: usize, cfg: &SrcConfig) {
         let ch = channels.max(1);
         if in_rate == out_rate || in_rate == 0 || out_rate == 0 {
@@ -45,31 +54,39 @@ impl SrcStage {
             self.in_rate = in_rate;
             self.out_rate = out_rate;
             self.channels = ch;
+            self.phase = cfg.filter_phase;
             self.in_fifo.clear();
             return;
         }
         if self.in_rate == in_rate
             && self.out_rate == out_rate
             && self.channels == ch
+            && self.phase == cfg.filter_phase
             && self.steepness == cfg.filter_steepness
             && self.resampler.is_some()
         {
             return;
         }
-        let window = match cfg.filter_steepness {
-            SrcSteepness::Smooth => WindowFunction::Hann,
-            SrcSteepness::Precise => WindowFunction::BlackmanHarris,
-            SrcSteepness::Steep => WindowFunction::BlackmanHarris2,
-        };
-        let sub_chunks = match cfg.filter_steepness {
-            SrcSteepness::Smooth => 4,
-            SrcSteepness::Precise => 2,
-            SrcSteepness::Steep => 1,
+        let (chunk_size, window, sub_chunks) = match cfg.filter_phase {
+            SrcPhase::Minimum => (SRC_CHUNK_MIN_PHASE, WindowFunction::Blackman, 2),
+            SrcPhase::Linear => {
+                let win = match cfg.filter_steepness {
+                    SrcSteepness::Smooth => WindowFunction::Hann,
+                    SrcSteepness::Precise => WindowFunction::BlackmanHarris,
+                    SrcSteepness::Steep => WindowFunction::BlackmanHarris2,
+                };
+                let sc = match cfg.filter_steepness {
+                    SrcSteepness::Smooth => 4,
+                    SrcSteepness::Precise => 2,
+                    SrcSteepness::Steep => 1,
+                };
+                (SRC_CHUNK, win, sc)
+            }
         };
         let rs = Fft::<f64>::new_custom(
             in_rate as usize,
             out_rate as usize,
-            SRC_CHUNK,
+            chunk_size,
             sub_chunks,
             ch,
             window,
@@ -85,6 +102,7 @@ impl SrcStage {
         self.in_rate = in_rate;
         self.out_rate = out_rate;
         self.channels = ch;
+        self.phase = cfg.filter_phase;
         self.steepness = cfg.filter_steepness;
         self.in_fifo.clear();
         self.resampler = rs;
@@ -188,12 +206,14 @@ pub fn resample_offline(input: &[f64], channels: usize, in_rate: u32, out_rate: 
     out
 }
 
-const DSD_TAPS: usize = 64;
+const DSD_BYTES: usize = 48;
+const DSD_TAPS: usize = DSD_BYTES * 8; // 384 taps for steep ultrasonic DSD64 stopband rejection
+const SACD_GAIN_DB: f64 = 6.0;
 
-/// Pure-Rust windowed-sinc 16:1 FIR decimator converting MSB-first 1-bit DSD bytes into `f64` PCM.
+/// Fast byte-LUT 384-tap Blackman-Harris 16:1 FIR decimator converting MSB-first 1-bit DSD bytes into `f64` PCM.
 pub struct DsdToPcmDecimator {
-    taps: [f64; DSD_TAPS],
-    history: Vec<[f64; DSD_TAPS]>,
+    lut: Box<[[f64; 256]; DSD_BYTES]>,
+    history: Vec<[u8; DSD_BYTES]>,
     pos: usize,
 }
 
@@ -205,9 +225,14 @@ impl Default for DsdToPcmDecimator {
 
 impl DsdToPcmDecimator {
     pub fn new() -> Self {
-        let fc = 0.028; // normalized low-pass cutoff below Nyquist of 16:1 decimated stream
+        Self::with_gain_db(SACD_GAIN_DB)
+    }
+
+    pub fn with_gain_db(gain_db: f64) -> Self {
+        let fc = 0.016; // ~45 kHz at DSD64 (2.8224 MHz), strong stopband before 88.2 kHz Nyquist
         let mut taps = [0.0f64; DSD_TAPS];
         let mid = (DSD_TAPS - 1) as f64 * 0.5;
+        let denom = (DSD_TAPS - 1) as f64;
         let mut sum = 0.0;
         for (i, tap) in taps.iter_mut().enumerate() {
             let n = i as f64 - mid;
@@ -216,28 +241,48 @@ impl DsdToPcmDecimator {
             } else {
                 (2.0 * PI * fc * n).sin() / (PI * n)
             };
-            let win = 0.42
-                - 0.5 * (2.0 * PI * i as f64 / (DSD_TAPS - 1) as f64).cos()
-                + 0.08 * (4.0 * PI * i as f64 / (DSD_TAPS - 1) as f64).cos();
+            // 4-term Blackman-Harris window (~-92 dB sidelobes).
+            let r = 2.0 * PI * i as f64 / denom;
+            let win = 0.35875 - 0.48829 * r.cos() + 0.14128 * (2.0 * r).cos() - 0.01168 * (3.0 * r).cos();
             *tap = sinc * win;
             sum += *tap;
         }
+        let gain_lin = 10_f64.powf(gain_db / 20.0);
         if sum.abs() > 1e-12 {
+            let scale = gain_lin / sum;
             for t in &mut taps {
-                *t /= sum;
+                *t *= scale;
+            }
+        }
+        let mut lut = Box::new([[0.0f64; 256]; DSD_BYTES]);
+        for b in 0..DSD_BYTES {
+            for byte in 0..256usize {
+                let mut acc = 0.0;
+                for bit in 0..8 {
+                    let s = if (byte >> (7 - bit)) & 1 == 1 { 1.0 } else { -1.0 };
+                    acc += s * taps[b * 8 + bit];
+                }
+                lut[b][byte] = acc;
             }
         }
         Self {
-            taps,
+            lut,
             history: Vec::new(),
             pos: 0,
         }
     }
 
+    pub fn reset(&mut self) {
+        for h in &mut self.history {
+            h.fill(0x69);
+        }
+        self.pos = 0;
+    }
+
     pub fn decimate_to_f64(&mut self, dsd_bytes: &[u8], channels: usize, out: &mut Vec<f64>) {
         let ch = channels.max(1);
         if self.history.len() != ch {
-            self.history.resize(ch, [0.0; DSD_TAPS]);
+            self.history.resize(ch, [0x69; DSD_BYTES]);
             self.pos = 0;
         }
         let pair_stride = ch * 2;
@@ -249,25 +294,18 @@ impl DsdToPcmDecimator {
             let base = f * pair_stride;
             for b_idx in 0..2 {
                 let row = base + b_idx * ch;
-                for bit in (0..8).rev() {
-                    for c in 0..ch {
-                        let s = if (dsd_bytes[row + c] >> bit) & 1 == 1 {
-                            1.0
-                        } else {
-                            -1.0
-                        };
-                        self.history[c][self.pos] = s;
-                    }
-                    self.pos = (self.pos + 1) % DSD_TAPS;
+                for c in 0..ch {
+                    self.history[c][self.pos] = dsd_bytes[row + c];
                 }
+                self.pos = (self.pos + 1) % DSD_BYTES;
             }
             for c in 0..ch {
                 let mut acc = 0.0;
-                for (k, &tap) in self.taps.iter().enumerate() {
-                    let idx = (self.pos + DSD_TAPS - 1 - k) % DSD_TAPS;
-                    acc += self.history[c][idx] * tap;
+                for k in 0..DSD_BYTES {
+                    let idx = (self.pos + DSD_BYTES - 1 - k) % DSD_BYTES;
+                    acc += self.lut[k][self.history[c][idx] as usize];
                 }
-                out.push(acc.clamp(-1.0, 1.0));
+                out.push(acc);
             }
         }
     }

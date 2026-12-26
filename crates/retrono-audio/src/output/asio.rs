@@ -380,6 +380,10 @@ impl OutputBackend for AsioBackend {
         self.is_native_dsd
     }
 
+    fn negotiated_valid_bits(&self) -> Option<u8> {
+        Some(asio_valid_bits(self.sample_type))
+    }
+
     fn write_dsd_bytes(&mut self, bytes: &[u8], channels: usize) -> CoreResult<usize> {
         self.check_and_recover_reset();
         let Some(ref mut prod) = self.dsd_prod else {

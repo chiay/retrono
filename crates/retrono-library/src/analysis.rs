@@ -1,9 +1,10 @@
 use ebur128::{EbuR128, Mode};
-use retrono_audio::decoder::{dsd::dsd_to_pcm_decimate, open_decoder};
+use retrono_audio::decoder::open_decoder;
 use retrono_core::{
     ACOUSTIC_DIMS, CoreError, CoreResult, DecodedChunk, SampleEncoding, TrackAnalysis,
     WAVEFORM_BINS,
 };
+use retrono_dsp::src::DsdToPcmDecimator;
 use rustfft::{FftPlanner, num_complex::Complex};
 use std::f32::consts::PI;
 use std::path::Path;
@@ -32,7 +33,8 @@ pub fn analyze_file(track_id: i64, path: &Path) -> CoreResult<TrackAnalysis> {
     .map_err(|e| CoreError::Backend(format!("ebur128 init: {e}")))?;
 
     let mut f64_interleaved = Vec::with_capacity(8192);
-    let mut dsd_pcm = Vec::with_capacity(8192);
+    let mut dsd_dec = DsdToPcmDecimator::new();
+    let mut dsd_f64 = Vec::with_capacity(8192);
     let mut total_frames: u64 = 0;
     let mut first_non_silent: Option<u64> = None;
     let mut last_non_silent: Option<u64> = None;
@@ -62,26 +64,36 @@ pub fn analyze_file(track_id: i64, path: &Path) -> CoreResult<TrackAnalysis> {
     let mut prev_mag = vec![0.0f32; FFT_SIZE / 2];
     let mut feat = AcousticAccum::new();
 
-    let inv_i32 = 1.0 / (i32::MAX as f64);
+    let inv_i32 = 1.0 / (i32::MAX as f64 + 1.0);
 
     while let Some(chunk) = decoder.next_chunk()? {
-        let pcm: &[i32] = match chunk {
-            DecodedChunk::PcmI32(ref v) => v.as_slice(),
-            DecodedChunk::DsdBytes(ref dsd) => {
-                dsd_to_pcm_decimate(dsd, channels, &mut dsd_pcm);
-                dsd_pcm.as_slice()
+        f64_interleaved.clear();
+        match chunk {
+            DecodedChunk::PcmI32(ref v) => {
+                if v.is_empty() {
+                    continue;
+                }
+                f64_interleaved.extend(v.iter().map(|&s| s as f64 * inv_i32));
             }
-        };
-        if pcm.is_empty() {
-            continue;
+            DecodedChunk::PcmF64(ref v) => {
+                if v.is_empty() {
+                    continue;
+                }
+                f64_interleaved.extend_from_slice(v);
+            }
+            DecodedChunk::DsdBytes(ref dsd) => {
+                dsd_dec.decimate_to_f64(dsd, channels, &mut dsd_f64);
+                if dsd_f64.is_empty() {
+                    continue;
+                }
+                f64_interleaved.extend_from_slice(&dsd_f64);
+            }
         }
-        let frames = pcm.len() / channels;
+        let frames = f64_interleaved.len() / channels;
         if frames == 0 {
             continue;
         }
 
-        f64_interleaved.clear();
-        f64_interleaved.reserve(frames * channels);
         let mut chunk_peak = 0.0f32;
 
         for f in 0..frames {
@@ -89,8 +101,7 @@ pub fn analyze_file(track_id: i64, path: &Path) -> CoreResult<TrackAnalysis> {
             let mut mono_sum = 0.0f64;
             let base = f * channels;
             for ch in 0..channels {
-                let s = (pcm[base + ch] as f64 * inv_i32).clamp(-1.0, 1.0);
-                f64_interleaved.push(s);
+                let s = f64_interleaved[base + ch];
                 let a = s.abs();
                 if a > frame_peak {
                     frame_peak = a;

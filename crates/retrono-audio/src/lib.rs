@@ -4,7 +4,7 @@ pub mod pipeline;
 pub mod signal_path;
 
 use output::default_backend;
-use pipeline::{ActivePipeline, EngineCtrl};
+use pipeline::{ActivePipeline, EngineCtrl, LevelingResolver};
 use retrono_core::{
     CoreResult, DeviceInfo, DspConfig, OutputBackend, OutputConfig, PlaybackState, RepeatMode,
 };
@@ -37,6 +37,7 @@ pub struct AudioEngine {
     repeat: RepeatMode,
     crossfade_secs: f32,
     leveling_gain_db: f32,
+    leveling_resolver: Option<LevelingResolver>,
     dsp_handle: DspHandle,
     config: OutputConfig,
     volume: f32,
@@ -70,6 +71,7 @@ impl AudioEngine {
             repeat: RepeatMode::Off,
             crossfade_secs: 0.0,
             leveling_gain_db: 0.0,
+            leveling_resolver: None,
             dsp_handle: DspHandle::default(),
             config: OutputConfig::default(),
             volume: 1.0,
@@ -131,6 +133,7 @@ impl AudioEngine {
         if paths.is_empty() {
             return;
         }
+        self.sync_from_pipeline();
         if self.current_path.is_none() {
             self.open_files(paths);
             return;
@@ -145,6 +148,7 @@ impl AudioEngine {
         if paths.is_empty() {
             return;
         }
+        self.sync_from_pipeline();
         if self.current_path.is_none() {
             self.open_files(paths);
             return;
@@ -154,6 +158,7 @@ impl AudioEngine {
     }
 
     pub fn jump_to(&mut self, idx: usize) {
+        self.sync_from_pipeline();
         if idx >= self.queue.len() {
             return;
         }
@@ -165,6 +170,7 @@ impl AudioEngine {
     }
 
     pub fn remove_upcoming(&mut self, idx: usize) {
+        self.sync_from_pipeline();
         if idx < self.queue.len() {
             self.queue.remove(idx);
             self.sync_pipeline_queue();
@@ -172,6 +178,7 @@ impl AudioEngine {
     }
 
     pub fn move_upcoming(&mut self, from: usize, to: usize) {
+        self.sync_from_pipeline();
         if from >= self.queue.len() || to >= self.queue.len() || from == to {
             return;
         }
@@ -182,12 +189,14 @@ impl AudioEngine {
     }
 
     pub fn clear_upcoming(&mut self) {
+        self.sync_from_pipeline();
         self.queue.clear();
         self.unshuffled_queue = None;
         self.sync_pipeline_queue();
     }
 
     pub fn toggle_shuffle(&mut self) -> bool {
+        self.sync_from_pipeline();
         self.shuffle = !self.shuffle;
         if self.shuffle {
             self.unshuffled_queue = Some(self.queue.clone());
@@ -233,7 +242,30 @@ impl AudioEngine {
         }
     }
 
+    pub fn set_leveling_resolver(&mut self, resolver: LevelingResolver) {
+        self.leveling_resolver = Some(resolver);
+    }
+
+    fn sync_from_pipeline(&mut self) {
+        if let Some(pipeline) = &self.pipeline {
+            let qs = pipeline.queue_state();
+            self.current_path = Some(qs.current_path);
+            self.queue = qs.queue;
+            self.history = qs.history;
+        }
+    }
+
     pub fn queue_paths(&self) -> (Vec<PathBuf>, Option<PathBuf>, Vec<PathBuf>) {
+        if let Some(pipeline) = &self.pipeline {
+            let qs = pipeline.queue_state();
+            let cur = qs.current_path;
+            let past = if qs.history.last() == Some(&cur) {
+                qs.history[..qs.history.len().saturating_sub(1)].to_vec()
+            } else {
+                qs.history
+            };
+            return (past, Some(cur), qs.queue.into_iter().collect());
+        }
         let past = if let Some(cur) = self.current_path.as_ref() {
             if self.history.last() == Some(cur) {
                 self.history[..self.history.len().saturating_sub(1)].to_vec()
@@ -259,9 +291,10 @@ impl AudioEngine {
         self.current_path = Some(path.clone());
         self.history.push(path.clone());
         let backend = (self.backend_factory)();
-        self.pipeline = Some(ActivePipeline::spawn(
+        self.pipeline = Some(ActivePipeline::spawn_full(
             path,
             self.queue.clone(),
+            self.history.clone(),
             self.config.clone(),
             backend,
             self.volume,
@@ -271,6 +304,9 @@ impl AudioEngine {
             self.repeat == RepeatMode::One,
             self.dsp_handle.clone(),
             self.on_update.clone(),
+            self.leveling_resolver.clone(),
+            0.0,
+            false,
         ));
     }
 
@@ -302,6 +338,7 @@ impl AudioEngine {
     }
 
     pub fn next_track(&mut self) {
+        self.sync_from_pipeline();
         if let Some(next) = self.queue.pop_front() {
             self.start_track(next);
         } else if self.repeat == RepeatMode::All && !self.history.is_empty() {
@@ -315,6 +352,7 @@ impl AudioEngine {
     }
 
     pub fn prev_track(&mut self) {
+        self.sync_from_pipeline();
         if self.history.len() >= 2 {
             let _current = self.history.pop();
             if let Some(prev) = self.history.pop() {
@@ -362,7 +400,8 @@ impl AudioEngine {
         }
     }
 
-    pub fn capture_transfer(&self) -> TransferSnapshot {
+    pub fn capture_transfer(&mut self) -> TransferSnapshot {
+        self.sync_from_pipeline();
         let st = self.state();
         TransferSnapshot {
             current_path: self.current_path.clone(),
@@ -389,9 +428,10 @@ impl AudioEngine {
         self.current_path = snap.current_path.clone();
         if let Some(path) = snap.current_path {
             let backend = (self.backend_factory)();
-            self.pipeline = Some(ActivePipeline::spawn_at(
+            self.pipeline = Some(ActivePipeline::spawn_full(
                 path,
                 self.queue.clone(),
+                self.history.clone(),
                 self.config.clone(),
                 backend,
                 self.volume,
@@ -401,6 +441,7 @@ impl AudioEngine {
                 self.repeat == RepeatMode::One,
                 self.dsp_handle.clone(),
                 self.on_update.clone(),
+                self.leveling_resolver.clone(),
                 snap.position_secs,
                 !snap.playing,
             ));

@@ -1111,3 +1111,153 @@ fn drain_ring_survives_pause_and_slow_backend_backpressure() {
     p_err.stop();
     let _ = fs::remove_file(&path);
 }
+
+#[test]
+fn float_wav_preserves_headroom_above_0dbfs_through_dsp() {
+    let sr = 48_000u32;
+    let frames = 2048usize;
+    let mut wav = Vec::with_capacity(44 + frames * 2 * 4);
+    let data_size = (frames * 2 * 4) as u32;
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_size).to_le_bytes());
+    wav.extend_from_slice(b"WAVE");
+    wav.extend_from_slice(b"fmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&3u16.to_le_bytes()); // IEEE Float
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&sr.to_le_bytes());
+    wav.extend_from_slice(&(sr * 8).to_le_bytes());
+    wav.extend_from_slice(&8u16.to_le_bytes());
+    wav.extend_from_slice(&32u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_size.to_le_bytes());
+    for i in 0..frames {
+        // +3 dBFS peak (1.414) — would hard-clip if decoded to i32 before Headroom!
+        let s = ((2.0 * std::f32::consts::PI * 1000.0 * i as f32 / sr as f32).sin() * 1.414) as f32;
+        wav.extend_from_slice(&s.to_le_bytes());
+        wav.extend_from_slice(&s.to_le_bytes());
+    }
+    let path = temp_path("float_over_0dbfs.wav");
+    fs::write(&path, wav).unwrap();
+
+    let mut cfg = DspConfig::default();
+    cfg.enabled = true;
+    cfg.headroom.enabled = true;
+    cfg.headroom.gain_db = -6.0;
+    let dsp_handle = DspHandle::new(cfg);
+
+    let (sink, cap) = LoopbackSink::new();
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let d = done.clone();
+    let p = ActivePipeline::spawn(
+        path.clone(),
+        VecDeque::new(),
+        OutputConfig::default(),
+        Box::new(sink),
+        1.0,
+        false,
+        0.0,
+        0.0,
+        false,
+        dsp_handle,
+        Arc::new(move |st| {
+            if !st.playing && st.current_track.is_some() {
+                d.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }),
+    );
+    while !done.load(std::sync::atomic::Ordering::Acquire) {
+        std::thread::yield_now();
+    }
+    p.stop();
+    let _ = fs::remove_file(&path);
+
+    let out = cap.samples();
+    assert!(!out.is_empty());
+    // After -6 dB headroom (~0.501x), +3 dBFS peak (1.414) becomes ~0.708 (well below 1.0, never flat-topped at 0.501!).
+    let peak = out
+        .iter()
+        .skip(frames) // skip initial 256-sample ramp
+        .fold(0.0f64, |m, &s| m.max((s as f64 / (i32::MAX as f64 + 1.0)).abs()));
+    assert!(
+        peak > 0.65 && peak < 0.78,
+        "float WAV lost >0 dBFS headroom before DSP (peak={peak:.4})"
+    );
+}
+
+#[test]
+fn signal_path_reflects_digital_volume_and_crossfade() {
+    use retrono_audio::signal_path::build_signal_path_full;
+    let flac = retrono_core::AudioFormat {
+        codec: retrono_core::Codec::Flac,
+        encoding: retrono_core::SampleEncoding::PcmInt,
+        sample_rate: 48_000,
+        bit_depth: 24,
+        channels: 2,
+    };
+    let out = retrono_core::SignalStage {
+        name: "DAC".into(),
+        detail: "24-bit/48 kHz".into(),
+        quality: SignalQuality::Lossless,
+    };
+    let sp_vol = build_signal_path_full(
+        flac,
+        retrono_core::DsdStrategy::DoP,
+        &[],
+        None,
+        0.5,
+        0.0,
+        out.clone(),
+        None,
+        false,
+    );
+    assert!(sp_vol.stages.iter().any(|s| s.name == "Digital Volume"));
+    assert_eq!(sp_vol.overall_quality(), SignalQuality::HighQuality);
+
+    let sp_xf = build_signal_path_full(
+        flac,
+        retrono_core::DsdStrategy::DoP,
+        &[],
+        None,
+        1.0,
+        2.0,
+        out,
+        None,
+        false,
+    );
+    assert!(sp_xf.stages.iter().any(|s| s.name == "Crossfade"));
+    assert_eq!(sp_xf.overall_quality(), SignalQuality::Enhanced);
+}
+
+#[test]
+fn audio_engine_syncs_queue_and_current_path_after_gapless_advance() {
+    let pa = temp_path("eng_a.wav");
+    let pb = temp_path("eng_b.wav");
+    let samples = vec![0i32; 1024];
+    write_wav_pcm(&pa, 48_000, 2, 16, &samples);
+    write_wav_pcm(&pb, 48_000, 2, 16, &samples);
+
+    let (sink, _) = LoopbackSink::new();
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let d = done.clone();
+    let mut engine = retrono_audio::AudioEngine::with_backend_factory(
+        Arc::new(move || Box::new(sink.clone())),
+        Arc::new(move |st| {
+            if !st.playing && st.queue_len == 0 && st.current_track.is_some() {
+                d.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }),
+    );
+    engine.open_files(vec![pa.clone(), pb.clone()]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !done.load(std::sync::atomic::Ordering::Acquire) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let transfer = engine.capture_transfer();
+    engine.stop();
+    let _ = fs::remove_file(&pa);
+    let _ = fs::remove_file(&pb);
+
+    assert_eq!(transfer.current_path.as_ref(), Some(&pb));
+    assert!(transfer.queue.is_empty());
+}

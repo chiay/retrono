@@ -6156,6 +6156,7 @@ dependencies = [
  "retrono-audio",
  "retrono-core",
  "retrono-db",
+ "retrono-dsp",
  "rustfft",
  "sha2",
  "walkdir",

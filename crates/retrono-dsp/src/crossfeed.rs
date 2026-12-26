@@ -62,19 +62,28 @@ impl CrossfeedStage {
 
         let sr_f = sr as f64;
         let g = 10_f64.powf(-feed / 20.0);
-        let gain_boost = 1.0 / (1.0 - g + g); // unity DC
-        let _ = gain_boost;
+        let k = 1.0 / (1.0 + g);
 
         let x_lo = (-2.0 * PI * fc / sr_f).exp();
         self.b1_lo = x_lo;
-        self.a0_lo = g * (1.0 - x_lo);
+        // DC gain of crossfeed path = g / (1 + g); direct path DC gain = 1 / (1 + g) -> unity sum, direct louder by feed_db.
+        self.a0_lo = (g * k) * (1.0 - x_lo);
 
         let w = (PI * fc / sr_f).tan();
         let norm = 1.0 / (1.0 + w);
-        let hi_gain = 1.0 / (1.0 + g);
-        self.a0_hi = hi_gain * (1.0 + w * g) * norm;
-        self.a1_hi = hi_gain * (w * g - 1.0) * norm;
+        // 1st-order high-shelf: H_hi(1) = 1 / (1 + g), H_hi(-1) = 1.0 (unity treble).
+        self.a0_hi = (1.0 + k * w) * norm;
+        self.a1_hi = (k * w - 1.0) * norm;
         self.b1_hi = (w - 1.0) * norm;
+    }
+
+    pub fn reset(&mut self) {
+        self.lo_l = 0.0;
+        self.lo_r = 0.0;
+        self.hi_in_l = 0.0;
+        self.hi_in_r = 0.0;
+        self.hi_out_l = 0.0;
+        self.hi_out_r = 0.0;
     }
 
     pub fn process(&mut self, samples: &mut [f64], channels: usize, sample_rate: u32, cfg: &CrossfeedConfig) {

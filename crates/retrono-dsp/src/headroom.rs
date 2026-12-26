@@ -46,7 +46,7 @@ impl HeadroomStage {
             }
             for s in frame {
                 *s *= self.cur_gain;
-                if s.abs() >= 1.0 {
+                if *s > 1.0 || *s < -1.0 {
                     clipped = true;
                 }
             }

@@ -18,8 +18,25 @@ pub struct SymphoniaDecoder {
     reader: Box<dyn FormatReader>,
     decoder: Box<dyn SymphoniaAudioDecoder>,
     track_id: u32,
+    time_base_hz: Option<f64>,
+    has_explicit_channels: bool,
+    skip_frames: u64,
     format: AudioFormat,
     duration_secs: f64,
+}
+
+fn is_float_pcm_codec(id: symphonia::core::codecs::audio::AudioCodecId) -> bool {
+    matches!(
+        id,
+        well_known::CODEC_ID_PCM_F32LE
+            | well_known::CODEC_ID_PCM_F32LE_PLANAR
+            | well_known::CODEC_ID_PCM_F32BE
+            | well_known::CODEC_ID_PCM_F32BE_PLANAR
+            | well_known::CODEC_ID_PCM_F64LE
+            | well_known::CODEC_ID_PCM_F64LE_PLANAR
+            | well_known::CODEC_ID_PCM_F64BE
+            | well_known::CODEC_ID_PCM_F64BE_PLANAR
+    )
 }
 
 impl SymphoniaDecoder {
@@ -52,6 +69,7 @@ impl SymphoniaDecoder {
         let sample_rate = audio_params
             .sample_rate
             .ok_or_else(|| CoreError::Unsupported("unknown sample rate".into()))?;
+        let has_explicit_channels = audio_params.channels.is_some();
         let channels = audio_params
             .channels
             .as_ref()
@@ -63,11 +81,22 @@ impl SymphoniaDecoder {
             .unwrap_or(16) as u8;
 
         let codec = map_codec(audio_params.codec, path);
-        let encoding = if matches!(codec, Codec::Mp3 | Codec::Aac | Codec::Vorbis | Codec::Opus) {
+        let encoding = if is_float_pcm_codec(audio_params.codec)
+            || matches!(codec, Codec::Mp3 | Codec::Aac | Codec::Vorbis | Codec::Opus)
+        {
             SampleEncoding::PcmFloat
         } else {
             SampleEncoding::PcmInt
         };
+        let time_base_hz = track.time_base.and_then(|tb| {
+            let num = tb.numer.get() as f64;
+            let den = tb.denom.get() as f64;
+            if num > 0.0 && den > 0.0 {
+                Some(den / num)
+            } else {
+                None
+            }
+        });
 
         let duration_secs = match (track.num_frames, track.duration, track.time_base) {
             (Some(frames), _, _) if sample_rate > 0 => frames as f64 / sample_rate as f64,
@@ -91,6 +120,9 @@ impl SymphoniaDecoder {
             reader,
             decoder,
             track_id,
+            time_base_hz,
+            has_explicit_channels,
+            skip_frames: 0,
             format: AudioFormat {
                 codec,
                 encoding,
@@ -100,6 +132,29 @@ impl SymphoniaDecoder {
             },
             duration_secs,
         })
+    }
+
+    fn reinit_decoder(&mut self) -> CoreResult<()> {
+        let track = self
+            .reader
+            .default_track(TrackType::Audio)
+            .ok_or_else(|| CoreError::Unsupported("no audio track after reset".into()))?;
+        self.track_id = track.id;
+        let audio_params = match track.codec_params.as_ref() {
+            Some(CodecParameters::Audio(p)) => p.clone(),
+            _ => return Err(CoreError::Unsupported("missing audio params after reset".into())),
+        };
+        if let Some(sr) = audio_params.sample_rate {
+            self.format.sample_rate = sr;
+        }
+        if let Some(ref ch) = audio_params.channels {
+            self.format.channels = ch.count() as u16;
+            self.has_explicit_channels = true;
+        }
+        self.decoder = symphonia::default::get_codecs()
+            .make_audio_decoder(&audio_params, &AudioDecoderOptions::default())
+            .map_err(|e| CoreError::Backend(format!("decoder reset failed: {e}")))?;
+        Ok(())
     }
 }
 
@@ -135,6 +190,7 @@ impl AudioDecoder for SymphoniaDecoder {
     }
 
     fn next_chunk(&mut self) -> CoreResult<Option<DecodedChunk>> {
+        let mut recoverable_errors = 0u32;
         loop {
             let packet = match self.reader.next_packet() {
                 Ok(Some(pkt)) => pkt,
@@ -144,6 +200,10 @@ impl AudioDecoder for SymphoniaDecoder {
                 {
                     return Ok(None);
                 }
+                Err(SymError::ResetRequired) => {
+                    self.reinit_decoder()?;
+                    continue;
+                }
                 Err(err) => return Err(CoreError::Backend(format!("demux error: {err}"))),
             };
 
@@ -152,8 +212,21 @@ impl AudioDecoder for SymphoniaDecoder {
             }
 
             let decoded = match self.decoder.decode(&packet) {
-                Ok(buf) => buf,
-                Err(SymError::DecodeError(_)) => continue,
+                Ok(buf) => {
+                    recoverable_errors = 0;
+                    buf
+                }
+                Err(SymError::ResetRequired) => {
+                    self.reinit_decoder()?;
+                    continue;
+                }
+                Err(SymError::DecodeError(_)) | Err(SymError::IoError(_)) => {
+                    recoverable_errors += 1;
+                    if recoverable_errors >= 32 {
+                        return Err(CoreError::Backend("too many consecutive decode errors".into()));
+                    }
+                    continue;
+                }
                 Err(err) => return Err(CoreError::Backend(format!("decode error: {err}"))),
             };
 
@@ -162,17 +235,49 @@ impl AudioDecoder for SymphoniaDecoder {
                 continue;
             }
 
-            let mut out = Vec::with_capacity(frames * self.format.channels as usize);
+            let actual_ch = decoded.spec().channels().count();
+            if actual_ch > 0 && (!self.has_explicit_channels || self.format.channels as usize != actual_ch) {
+                self.format.channels = actual_ch as u16;
+                self.has_explicit_channels = true;
+            }
+            let ch = self.format.channels.max(1) as usize;
+
+            let drop = (self.skip_frames as usize).min(frames);
+            if drop == frames {
+                self.skip_frames -= drop as u64;
+                continue;
+            }
+
+            if self.format.encoding == SampleEncoding::PcmFloat {
+                let mut out = Vec::with_capacity(frames * ch);
+                decoded.copy_to_vec_interleaved::<f64>(&mut out);
+                if drop > 0 {
+                    self.skip_frames -= drop as u64;
+                    out.drain(..(drop * ch).min(out.len()));
+                }
+                return Ok(Some(DecodedChunk::PcmF64(out)));
+            }
+
+            let mut out = Vec::with_capacity(frames * ch);
             decoded.copy_to_vec_interleaved::<i32>(&mut out);
+            if drop > 0 {
+                self.skip_frames -= drop as u64;
+                out.drain(..(drop * ch).min(out.len()));
+            }
             return Ok(Some(DecodedChunk::PcmI32(out)));
         }
     }
 
     fn seek(&mut self, position_secs: f64) -> CoreResult<()> {
-        let clamped = position_secs.clamp(0.0, self.duration_secs.max(0.0));
+        let clamped = if self.duration_secs > 0.0 {
+            position_secs.clamp(0.0, self.duration_secs)
+        } else {
+            position_secs.max(0.0)
+        };
         let time = Time::try_from_secs_f64(clamped)
             .ok_or_else(|| CoreError::Backend("seek time out of range".into()))?;
-        self.reader
+        let seeked = self
+            .reader
             .seek(
                 SeekMode::Accurate,
                 SeekTo::Time {
@@ -182,6 +287,18 @@ impl AudioDecoder for SymphoniaDecoder {
             )
             .map_err(|e| CoreError::Backend(format!("seek failed: {e}")))?;
         self.decoder.reset();
+        let req_ts = seeked.required_ts.get().max(0) as u64;
+        let act_ts = seeked.actual_ts.get().max(0) as u64;
+        let delta_ticks = req_ts.saturating_sub(act_ts);
+        self.skip_frames = if let Some(tb_hz) = self.time_base_hz {
+            if (tb_hz - self.format.sample_rate as f64).abs() < 1.0 {
+                delta_ticks
+            } else {
+                (delta_ticks as f64 * self.format.sample_rate as f64 / tb_hz).round() as u64
+            }
+        } else {
+            delta_ticks
+        };
         Ok(())
     }
 }

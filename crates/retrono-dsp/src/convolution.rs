@@ -1,6 +1,7 @@
 use crate::src::resample_offline;
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex, num_complex::Complex};
 use retrono_core::{CoreError, CoreResult};
+use std::collections::VecDeque;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -198,6 +199,13 @@ impl PartitionedFilter {
         }
     }
 
+    fn reset(&mut self) {
+        for slot in &mut self.fdl {
+            slot.fill(Complex::new(0.0, 0.0));
+        }
+        self.fdl_pos = 0;
+    }
+
     fn process_spectrum(&mut self, in_spec: &[Complex<f64>], accum_spec: &mut [Complex<f64>]) {
         let n_parts = self.ir_parts.len();
         self.fdl[self.fdl_pos].copy_from_slice(in_spec);
@@ -219,7 +227,7 @@ pub struct PartitionedConvolver {
     ifft: Arc<dyn ComplexToReal<f64>>,
     fft_scratch: Vec<Complex<f64>>,
     ifft_scratch: Vec<Complex<f64>>,
-    filters: Vec<PartitionedFilter>, // 1=mono, 2=(L,R), 4=(LL,LR,RL,RR)
+    filters: Vec<PartitionedFilter>, // 2=(L,R independent), 4=(LL,LR,RL,RR)
     in_fifo_l: Vec<f64>,
     in_fifo_r: Vec<f64>,
     prev_l: Vec<f64>,
@@ -231,7 +239,9 @@ pub struct PartitionedConvolver {
     out_spec_r: Vec<Complex<f64>>,
     out_fifo_l: Vec<f64>,
     out_fifo_r: Vec<f64>,
+    extra_ch_fifos: Vec<VecDeque<f64>>,
     inv_fft_scale: f64,
+    ir_gain_db: f64,
     gain_lin: f64,
     loaded_path: Option<PathBuf>,
     loaded_rate: u32,
@@ -246,11 +256,18 @@ impl PartitionedConvolver {
         let mut fft_scratch = fft.make_scratch_vec();
         let ifft_scratch = ifft.make_scratch_vec();
 
-        let filters: Vec<PartitionedFilter> = ir
-            .taps
-            .iter()
-            .map(|t| PartitionedFilter::from_taps(t, &fft, &mut fft_scratch))
-            .collect();
+        // For mono IRs, instantiate two independent filters (separate FDL per channel) so L and R never collapse.
+        let filters: Vec<PartitionedFilter> = if ir.taps.len() == 1 {
+            vec![
+                PartitionedFilter::from_taps(&ir.taps[0], &fft, &mut fft_scratch),
+                PartitionedFilter::from_taps(&ir.taps[0], &fft, &mut fft_scratch),
+            ]
+        } else {
+            ir.taps
+                .iter()
+                .map(|t| PartitionedFilter::from_taps(t, &fft, &mut fft_scratch))
+                .collect()
+        };
 
         Self {
             fft,
@@ -269,7 +286,9 @@ impl PartitionedConvolver {
             out_spec_r: vec![Complex::new(0.0, 0.0); COMPLEX_BINS],
             out_fifo_l: Vec::with_capacity(BLOCK_SIZE * 4),
             out_fifo_r: Vec::with_capacity(BLOCK_SIZE * 4),
+            extra_ch_fifos: Vec::new(),
             inv_fft_scale: 1.0 / FFT_SIZE as f64,
+            ir_gain_db: ir.gain_db,
             gain_lin: 10_f64.powf((ir.gain_db + extra_gain_db) / 20.0),
             loaded_path: None,
             loaded_rate: ir.sample_rate,
@@ -293,7 +312,27 @@ impl PartitionedConvolver {
     }
 
     pub fn set_extra_gain_db(&mut self, gain_db: f64) {
-        self.gain_lin = 10_f64.powf(gain_db / 20.0);
+        self.gain_lin = 10_f64.powf((self.ir_gain_db + gain_db) / 20.0);
+    }
+
+    pub fn ir_gain_db(&self) -> f64 {
+        self.ir_gain_db
+    }
+
+    pub fn reset(&mut self) {
+        self.in_fifo_l.clear();
+        self.in_fifo_r.clear();
+        self.prev_l.fill(0.0);
+        self.prev_r.fill(0.0);
+        self.out_fifo_l.clear();
+        self.out_fifo_r.clear();
+        for fifo in &mut self.extra_ch_fifos {
+            fifo.clear();
+            fifo.resize(BLOCK_SIZE, 0.0);
+        }
+        for f in &mut self.filters {
+            f.reset();
+        }
     }
 
     pub fn process(&mut self, samples: &mut [f64], channels: usize) {
@@ -301,9 +340,23 @@ impl PartitionedConvolver {
             return;
         }
         let ch = channels.max(1);
-        for frame in samples.chunks_exact(ch) {
+        let extra = ch.saturating_sub(2);
+        if self.extra_ch_fifos.len() != extra {
+            self.extra_ch_fifos.clear();
+            for _ in 0..extra {
+                let mut q = VecDeque::with_capacity(BLOCK_SIZE * 4);
+                q.resize(BLOCK_SIZE, 0.0);
+                self.extra_ch_fifos.push(q);
+            }
+        }
+        for frame in samples.chunks_exact_mut(ch) {
             self.in_fifo_l.push(frame[0]);
             self.in_fifo_r.push(if ch >= 2 { frame[1] } else { frame[0] });
+            // Time-align channels 2..ch to match the BLOCK_SIZE convolution latency of L/R.
+            for (ei, fifo) in self.extra_ch_fifos.iter_mut().enumerate() {
+                fifo.push_back(frame[2 + ei]);
+                frame[2 + ei] = fifo.pop_front().unwrap_or(0.0) * self.gain_lin;
+            }
         }
 
         while self.in_fifo_l.len() >= BLOCK_SIZE {
@@ -323,15 +376,11 @@ impl PartitionedConvolver {
             self.out_spec_r.fill(Complex::new(0.0, 0.0));
 
             match self.filters.len() {
-                1 => {
+                1 | 2 | 3 => {
                     self.filters[0].process_spectrum(&self.spec_l, &mut self.out_spec_l);
-                    for k in 0..COMPLEX_BINS {
-                        self.out_spec_r[k] = self.out_spec_l[k];
+                    if self.filters.len() >= 2 {
+                        self.filters[1].process_spectrum(&self.spec_r, &mut self.out_spec_r);
                     }
-                }
-                2 | 3 => {
-                    self.filters[0].process_spectrum(&self.spec_l, &mut self.out_spec_l);
-                    self.filters[1].process_spectrum(&self.spec_r, &mut self.out_spec_r);
                 }
                 _ => {
                     // True-stereo 4-ch matrix: [LL, LR, RL, RR]

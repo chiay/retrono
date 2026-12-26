@@ -7,13 +7,22 @@ use retrono_core::{
     AudioFormat, CoreError, CoreResult, EndpointCapabilities, OutputBackend, OutputConfig,
     OutputMode,
 };
+use rtrb::{Consumer, Producer, RingBuffer};
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::mpsc;
+
+const EP_PCM_RING_SAMPLES: usize = 262_144;
+const EP_DSD_RING_BYTES: usize = 262_144;
+const EP_CONSUME_SAMPLES: usize = 16_384;
+const EP_CONSUME_DSD: usize = 16_384;
+const NACK_RETRY_NS: u64 = 20_000_000;
+const NACK_MAX_RETRIES: u32 = 15;
+const DRAIN_GRACE_MS: u64 = 400;
 
 #[derive(Debug, Clone)]
 pub struct OratEndpointConfig {
@@ -167,14 +176,324 @@ impl Drop for OratEndpointServer {
     }
 }
 
+enum EpOutCtrl {
+    Pause,
+    Resume,
+    Drain(flume::Sender<()>),
+    Stop,
+}
+
+struct EndpointAudioOut {
+    pcm_prod: Producer<i32>,
+    dsd_prod: Producer<u8>,
+    ctrl_tx: flume::Sender<EpOutCtrl>,
+    paused: Arc<AtomicBool>,
+    stopped: Arc<AtomicBool>,
+    ring_frames: Arc<AtomicU64>,
+    channels: usize,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl EndpointAudioOut {
+    fn spawn(backend: Box<dyn OutputBackend>, channels: usize) -> Self {
+        let ch = channels.max(1);
+        let (pcm_prod, pcm_cons) = RingBuffer::<i32>::new(EP_PCM_RING_SAMPLES);
+        let (dsd_prod, dsd_cons) = RingBuffer::<u8>::new(EP_DSD_RING_BYTES);
+        let (ctrl_tx, ctrl_rx) = flume::unbounded();
+        let paused = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::new(AtomicBool::new(false));
+        let ring_frames = Arc::new(AtomicU64::new(0));
+
+        let p_c = paused.clone();
+        let s_c = stopped.clone();
+        let rf_c = ring_frames.clone();
+        let join = std::thread::Builder::new()
+            .name("orat-ep-out".into())
+            .spawn(move || {
+                run_endpoint_audio_out(backend, pcm_cons, dsd_cons, ctrl_rx, ch, p_c, s_c, rf_c);
+            })
+            .expect("failed to spawn orat endpoint audio thread");
+
+        Self {
+            pcm_prod,
+            dsd_prod,
+            ctrl_tx,
+            paused,
+            stopped,
+            ring_frames,
+            channels: ch,
+            join: Some(join),
+        }
+    }
+
+    fn buffered_frames(&self) -> u64 {
+        self.ring_frames.load(Ordering::Relaxed)
+    }
+
+    fn try_push_pcm(&mut self, samples: &[i32]) -> bool {
+        if samples.is_empty() {
+            return true;
+        }
+        if self.pcm_prod.slots() < samples.len() {
+            return false;
+        }
+        if let Ok(mut chunk) = self.pcm_prod.write_chunk(samples.len()) {
+            let (a, b) = chunk.as_mut_slices();
+            let n1 = a.len();
+            a.copy_from_slice(&samples[..n1]);
+            if !b.is_empty() {
+                b.copy_from_slice(&samples[n1..]);
+            }
+            chunk.commit_all();
+            self.ring_frames
+                .fetch_add((samples.len() / self.channels) as u64, Ordering::Relaxed);
+            return true;
+        }
+        false
+    }
+
+    fn try_push_dsd(&mut self, bytes: &[u8]) -> bool {
+        if bytes.is_empty() {
+            return true;
+        }
+        if self.dsd_prod.slots() < bytes.len() {
+            return false;
+        }
+        if let Ok(mut chunk) = self.dsd_prod.write_chunk(bytes.len()) {
+            let (a, b) = chunk.as_mut_slices();
+            let n1 = a.len();
+            a.copy_from_slice(&bytes[..n1]);
+            if !b.is_empty() {
+                b.copy_from_slice(&bytes[n1..]);
+            }
+            chunk.commit_all();
+            self.ring_frames
+                .fetch_add((bytes.len() / (self.channels * 2)) as u64, Ordering::Relaxed);
+            return true;
+        }
+        false
+    }
+
+    fn pause(&self) {
+        self.paused.store(true, Ordering::Release);
+        let _ = self.ctrl_tx.send(EpOutCtrl::Pause);
+    }
+
+    fn resume(&self) {
+        self.paused.store(false, Ordering::Release);
+        let _ = self.ctrl_tx.send(EpOutCtrl::Resume);
+    }
+
+    fn start_drain(&self) -> flume::Receiver<()> {
+        let (tx, rx) = flume::bounded(1);
+        let _ = self.ctrl_tx.send(EpOutCtrl::Drain(tx));
+        rx
+    }
+
+    fn close_and_drain(&mut self) {
+        let rx = self.start_drain();
+        let _ = rx.recv_timeout(Duration::from_secs(3));
+        self.stopped.store(true, Ordering::Release);
+        let _ = self.ctrl_tx.send(EpOutCtrl::Stop);
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+
+    fn close_immediate(&mut self) {
+        self.stopped.store(true, Ordering::Release);
+        let _ = self.ctrl_tx.send(EpOutCtrl::Stop);
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+impl Drop for EndpointAudioOut {
+    fn drop(&mut self) {
+        self.close_immediate();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_endpoint_audio_out(
+    mut backend: Box<dyn OutputBackend>,
+    mut pcm_cons: Consumer<i32>,
+    mut dsd_cons: Consumer<u8>,
+    ctrl_rx: flume::Receiver<EpOutCtrl>,
+    channels: usize,
+    paused: Arc<AtomicBool>,
+    stopped: Arc<AtomicBool>,
+    ring_frames: Arc<AtomicU64>,
+) {
+    let ch = channels.max(1);
+    let pair_stride = ch * 2;
+    let mut pcm_buf = vec![0i32; EP_CONSUME_SAMPLES];
+    let mut dsd_buf = vec![0u8; EP_CONSUME_DSD];
+
+    let flush_pcm = |cons: &mut Consumer<i32>,
+                     backend: &mut dyn OutputBackend,
+                     buf: &mut [i32],
+                     rf: &AtomicU64|
+     -> Option<usize> {
+        let avail = cons.slots();
+        let max_s = (buf.len() / ch) * ch;
+        let take = (avail.min(max_s) / ch) * ch;
+        if take == 0 {
+            return Some(0);
+        }
+        let Ok(chunk) = cons.read_chunk(take) else {
+            return Some(0);
+        };
+        let (a, b) = chunk.as_slices();
+        let n1 = a.len();
+        buf[..n1].copy_from_slice(a);
+        if !b.is_empty() {
+            buf[n1..take].copy_from_slice(b);
+        }
+        match backend.write_i32(&buf[..take], ch) {
+            Ok(frames) => {
+                let consumed = (frames * ch).min(take);
+                chunk.commit(consumed);
+                if frames > 0 {
+                    let prev = rf.load(Ordering::Relaxed);
+                    rf.store(prev.saturating_sub(frames as u64), Ordering::Relaxed);
+                }
+                Some(frames)
+            }
+            Err(_) => {
+                chunk.commit(0);
+                None
+            }
+        }
+    };
+
+    let flush_dsd = |cons: &mut Consumer<u8>,
+                     backend: &mut dyn OutputBackend,
+                     buf: &mut [u8],
+                     rf: &AtomicU64|
+     -> Option<usize> {
+        let avail = cons.slots();
+        let max_b = (buf.len() / pair_stride) * pair_stride;
+        let take = (avail.min(max_b) / pair_stride) * pair_stride;
+        if take == 0 {
+            return Some(0);
+        }
+        let Ok(chunk) = cons.read_chunk(take) else {
+            return Some(0);
+        };
+        let (a, b) = chunk.as_slices();
+        let n1 = a.len();
+        buf[..n1].copy_from_slice(a);
+        if !b.is_empty() {
+            buf[n1..take].copy_from_slice(b);
+        }
+        match backend.write_dsd_bytes(&buf[..take], ch) {
+            Ok(bytes) => {
+                let consumed = bytes.min(take);
+                chunk.commit(consumed);
+                if consumed > 0 {
+                    let prev = rf.load(Ordering::Relaxed);
+                    rf.store(prev.saturating_sub((consumed / pair_stride) as u64), Ordering::Relaxed);
+                }
+                Some(consumed)
+            }
+            Err(_) => {
+                chunk.commit(0);
+                None
+            }
+        }
+    };
+
+    loop {
+        while let Ok(ctrl) = ctrl_rx.try_recv() {
+            match ctrl {
+                EpOutCtrl::Pause => backend.pause(),
+                EpOutCtrl::Resume => backend.resume(),
+                EpOutCtrl::Drain(ack) => {
+                    let mut stalls = 0u32;
+                    while !stopped.load(Ordering::Acquire)
+                        && (pcm_cons.slots() >= ch || dsd_cons.slots() >= pair_stride)
+                    {
+                        let mut wrote = false;
+                        if dsd_cons.slots() >= pair_stride {
+                            match flush_dsd(&mut dsd_cons, &mut *backend, &mut dsd_buf, &ring_frames) {
+                                Some(n) if n > 0 => wrote = true,
+                                None => break,
+                                _ => {}
+                            }
+                        }
+                        if pcm_cons.slots() >= ch {
+                            match flush_pcm(&mut pcm_cons, &mut *backend, &mut pcm_buf, &ring_frames) {
+                                Some(n) if n > 0 => wrote = true,
+                                None => break,
+                                _ => {}
+                            }
+                        }
+                        if wrote {
+                            stalls = 0;
+                        } else {
+                            stalls += 1;
+                            if stalls > 1500 {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                    }
+                    backend.drain();
+                    let _ = ack.send(());
+                }
+                EpOutCtrl::Stop => {
+                    backend.close();
+                    return;
+                }
+            }
+        }
+
+        if stopped.load(Ordering::Acquire) {
+            backend.close();
+            return;
+        }
+        if paused.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(5));
+            continue;
+        }
+        let mut did_work = false;
+        if dsd_cons.slots() >= pair_stride {
+            match flush_dsd(&mut dsd_cons, &mut *backend, &mut dsd_buf, &ring_frames) {
+                Some(n) if n > 0 => did_work = true,
+                None => {
+                    backend.close();
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if pcm_cons.slots() >= ch {
+            match flush_pcm(&mut pcm_cons, &mut *backend, &mut pcm_buf, &ring_frames) {
+                Some(n) if n > 0 => did_work = true,
+                None => {
+                    backend.close();
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if !did_work {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
 struct ActiveStream {
     stream_id: u32,
     format: AudioFormat,
     is_dsd: bool,
     play_at_ns: Option<u64>,
+    playout_origin_ns: u64,
     is_group_slave: bool,
     jitter_target_frames: u64,
-    backend: Box<dyn OutputBackend>,
+    audio_out: EndpointAudioOut,
     next_seq: u32,
     started_playout: bool,
     paused: bool,
@@ -185,7 +504,11 @@ struct ActiveStream {
     pcm_scratch: Vec<i32>,
     drift_scratch: Vec<i32>,
     last_nack_seq: Option<u32>,
+    last_nack_ns: u64,
+    nack_retries: u32,
     last_feedback_ns: u64,
+    drain_wait: Option<(u32, Instant)>,
+    drain_started: bool,
 }
 
 impl ActiveStream {
@@ -208,12 +531,14 @@ impl ActiveStream {
                 }
                 self.started_playout = true;
                 let started = monotonic_ns();
+                self.playout_origin_ns = started;
                 stats.started_at_ns.store(started, Ordering::Release);
                 stats.scheduled_play_at_ns.store(target_ns, Ordering::Release);
                 let err_us = (started as i128 - target_ns as i128) as i64 / 1_000;
                 stats.last_drift_us.store(err_us, Ordering::Relaxed);
             } else if self.buffered_frames >= self.jitter_target_frames || self.reorder.len() >= 2 {
                 self.started_playout = true;
+                self.playout_origin_ns = now;
                 stats.started_at_ns.store(now, Ordering::Release);
             } else {
                 return Vec::new();
@@ -221,11 +546,11 @@ impl ActiveStream {
         }
 
         let ch = self.format.channels.max(1) as usize;
-        while let Some(pkt) = self.reorder.remove(&self.next_seq) {
-            self.next_seq = self.next_seq.wrapping_add(1);
-            let frames = if pkt.is_dsd() {
-                let _ = self.backend.write_dsd_bytes(&pkt.payload, ch);
-                (pkt.payload.len() / (ch * 2)) as u64
+        let sr = self.format.sample_rate.max(1) as u128;
+        while let Some(pkt) = self.reorder.get(&self.next_seq) {
+            let (pushed, frames) = if pkt.is_dsd() {
+                let f = (pkt.payload.len() / (ch * 2)) as u64;
+                (self.audio_out.try_push_dsd(&pkt.payload), f)
             } else if pkt.is_pcm_i32() {
                 self.pcm_scratch.clear();
                 self.pcm_scratch.reserve(pkt.payload.len() / 4);
@@ -235,38 +560,66 @@ impl ActiveStream {
                 }
                 let f = (self.pcm_scratch.len() / ch) as u64;
                 if self.is_group_slave && !pkt.is_dop() {
-                    let drift_us = stats.last_drift_us.load(Ordering::Relaxed) as f64;
+                    let expected_ns = self.playout_origin_ns.saturating_add(
+                        (self.consumed_frames as u128 * 1_000_000_000u128 / sr) as u64,
+                    );
+                    let err_us = (monotonic_ns() as i128 - expected_ns as i128) as i64 / 1_000;
+                    stats.last_drift_us.store(err_us, Ordering::Relaxed);
                     self.drift
-                        .process_i32(&self.pcm_scratch, drift_us, &mut self.drift_scratch);
-                    if !self.drift_scratch.is_empty() {
-                        let _ = self.backend.write_i32(&self.drift_scratch, ch);
-                    }
+                        .process_i32(&self.pcm_scratch, err_us as f64, &mut self.drift_scratch);
+                    let ok = self.audio_out.try_push_pcm(&self.drift_scratch);
+                    (ok, f)
                 } else {
-                    let _ = self.backend.write_i32(&self.pcm_scratch, ch);
+                    (self.audio_out.try_push_pcm(&self.pcm_scratch), f)
                 }
-                f
             } else {
-                0
+                (true, 0)
             };
+            if !pushed {
+                // Output ring is full; leave packet in reorder queue and retry on next tick.
+                break;
+            }
+            self.reorder.remove(&self.next_seq);
+            self.next_seq = self.next_seq.wrapping_add(1);
+            self.last_nack_seq = None;
+            self.nack_retries = 0;
             self.buffered_frames = self.buffered_frames.saturating_sub(frames);
             self.consumed_frames += frames;
             stats.played_frames.fetch_add(frames, Ordering::Relaxed);
         }
 
-        // Request selective NACK for missing sequence numbers up to the highest buffered packet.
+        // Request selective NACK with timed retries so double packet loss never deadlocks playout.
         let mut missing = Vec::new();
         if let Some((&highest, _)) = self.reorder.iter().next_back() {
             if highest > self.next_seq {
-                let gap = highest.saturating_sub(self.next_seq).min(16);
-                let trigger = self.last_nack_seq != Some(self.next_seq);
-                if trigger {
+                let now_ns = monotonic_ns();
+                let should_send = if self.last_nack_seq != Some(self.next_seq) {
+                    self.last_nack_seq = Some(self.next_seq);
+                    self.nack_retries = 0;
+                    true
+                } else if now_ns.saturating_sub(self.last_nack_ns) >= NACK_RETRY_NS {
+                    self.nack_retries += 1;
+                    if self.nack_retries >= NACK_MAX_RETRIES {
+                        // Skip permanently lost packet after bounded retries to prevent deadlock.
+                        self.next_seq = self.next_seq.wrapping_add(1);
+                        self.last_nack_seq = None;
+                        self.nack_retries = 0;
+                        false
+                    } else {
+                        true
+                    }
+                } else {
+                    false
+                };
+                if should_send {
+                    self.last_nack_ns = now_ns;
+                    let gap = highest.saturating_sub(self.next_seq).min(16);
                     for s in 0..gap {
                         let candidate = self.next_seq.wrapping_add(s);
                         if !self.reorder.contains_key(&candidate) {
                             missing.push(candidate);
                         }
                     }
-                    self.last_nack_seq = Some(self.next_seq);
                 }
             }
         }
@@ -358,7 +711,7 @@ async fn handle_client(
                         mode,
                     } => {
                         if let Some(mut prev) = active.take() {
-                            prev.backend.close();
+                            prev.audio_out.close_immediate();
                         }
                         let mut backend = (backend_factory)();
                         let chosen_device =
@@ -393,16 +746,18 @@ async fn handle_client(
                             Err(e) => Err(e),
                         };
                         match open_res {
-                            Ok(_) => {
+                            Ok(stage) => {
                                 let target_frames = (format.sample_rate as u64 * jitter_target_ms as u64) / 1000;
+                                let audio_out = EndpointAudioOut::spawn(backend, format.channels as usize);
                                 active = Some(ActiveStream {
                                     stream_id,
                                     format,
                                     is_dsd,
                                     play_at_ns,
+                                    playout_origin_ns: 0,
                                     is_group_slave,
                                     jitter_target_frames: target_frames,
-                                    backend,
+                                    audio_out,
                                     next_seq: 0,
                                     started_playout: false,
                                     paused: false,
@@ -413,11 +768,16 @@ async fn handle_client(
                                     pcm_scratch: Vec::with_capacity(512),
                                     drift_scratch: Vec::with_capacity(512),
                                     last_nack_seq: None,
+                                    last_nack_ns: 0,
+                                    nack_retries: 0,
                                     last_feedback_ns: monotonic_ns(),
+                                    drain_wait: None,
+                                    drain_started: false,
                                 });
                                 let _ = ctrl_tx.send(OratControlMsg::StreamOpened {
                                     stream_id,
                                     audio_port: udp.local_addr()?.port(),
+                                    output_stage: Some(stage),
                                 }).await;
                             }
                             Err(e) => {
@@ -431,22 +791,23 @@ async fn handle_client(
                     OratControlMsg::Pause { .. } => {
                         if let Some(s) = active.as_mut() {
                             s.paused = true;
-                            s.backend.pause();
+                            s.audio_out.pause();
                         }
                     }
                     OratControlMsg::Resume { .. } => {
                         if let Some(s) = active.as_mut() {
                             s.paused = false;
-                            s.backend.resume();
+                            s.audio_out.resume();
                         }
                     }
-                    OratControlMsg::Drain { .. } => {
+                    OratControlMsg::Drain { final_seq, .. } => {
                         if let Some(s) = active.as_mut() {
-                            // Force playout of any remaining buffered packets before draining hardware.
+                            // Force playout and wait for final_seq (or grace window) before draining hardware.
                             s.started_playout = true;
                             s.play_at_ns = None;
+                            s.drain_wait = Some((final_seq, Instant::now()));
+                            s.drain_started = false;
                             let _ = s.drain_ready(&stats);
-                            s.backend.drain();
                         }
                     }
                     OratControlMsg::CloseStream { .. } => {
@@ -454,8 +815,13 @@ async fn handle_client(
                             s.started_playout = true;
                             s.play_at_ns = None;
                             let _ = s.drain_ready(&stats);
-                            s.backend.drain();
-                            s.backend.close();
+                            if s.is_group_slave {
+                                s.drift.flush_i32(&mut s.drift_scratch);
+                                if !s.drift_scratch.is_empty() {
+                                    let _ = s.audio_out.try_push_pcm(&s.drift_scratch);
+                                }
+                            }
+                            s.audio_out.close_and_drain();
                         }
                     }
                     _ => {}
@@ -505,14 +871,38 @@ async fn handle_client(
                         });
                     }
                     let now = monotonic_ns();
-                    if now.saturating_sub(s.last_feedback_ns) > 100_000_000 {
+                    if now.saturating_sub(s.last_feedback_ns) > 25_000_000 {
                         s.last_feedback_ns = now;
+                        let total_buf = s.buffered_frames + s.audio_out.buffered_frames();
                         let _ = ctrl_tx.try_send(OratControlMsg::BufferFeedback {
                             stream_id: s.stream_id,
-                            buffered_frames: s.buffered_frames,
+                            buffered_frames: total_buf,
                             consumed_frames: s.consumed_frames,
                             target_frames: s.jitter_target_frames,
                         });
+                    }
+                    if let Some((final_seq, since)) = s.drain_wait {
+                        if !s.drain_started
+                            && ((s.next_seq >= final_seq && s.reorder.is_empty())
+                                || since.elapsed() >= Duration::from_millis(DRAIN_GRACE_MS))
+                        {
+                            s.drain_started = true;
+                            if s.is_group_slave {
+                                s.drift.flush_i32(&mut s.drift_scratch);
+                                if !s.drift_scratch.is_empty() {
+                                    let _ = s.audio_out.try_push_pcm(&s.drift_scratch);
+                                }
+                            }
+                            let done_rx = s.audio_out.start_drain();
+                            let tx_c = ctrl_tx.clone();
+                            let sid = s.stream_id;
+                            tokio::task::spawn_blocking(move || {
+                                let _ = done_rx.recv_timeout(Duration::from_secs(3));
+                                let _ = tx_c.try_send(OratControlMsg::DrainComplete {
+                                    stream_id: sid,
+                                });
+                            });
+                        }
                     }
                 }
             }
@@ -520,7 +910,7 @@ async fn handle_client(
     }
 
     if let Some(mut s) = active.take() {
-        s.backend.close();
+        s.audio_out.close_immediate();
     }
     reader_task.abort();
     drop(ctrl_tx);

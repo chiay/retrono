@@ -28,6 +28,31 @@ pub fn build_signal_path_with_leveling(
     processing_speed: Option<f32>,
     clipping: bool,
 ) -> SignalPath {
+    build_signal_path_full(
+        source,
+        dsd_strategy,
+        dsp_stages,
+        leveling_db,
+        1.0,
+        0.0,
+        output_stage,
+        processing_speed,
+        clipping,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_signal_path_full(
+    source: AudioFormat,
+    dsd_strategy: DsdStrategy,
+    dsp_stages: &[String],
+    leveling_db: Option<f32>,
+    volume: f32,
+    crossfade_secs: f32,
+    output_stage: SignalStage,
+    processing_speed: Option<f32>,
+    clipping: bool,
+) -> SignalPath {
     let source_quality = if source.is_lossy() {
         SignalQuality::LowQuality
     } else {
@@ -43,6 +68,8 @@ pub fn build_signal_path_with_leveling(
     let is_dsd = matches!(source.encoding, SampleEncoding::Dsd { .. });
     let has_leveling = leveling_db.is_some_and(|g| g.abs() > 0.01);
     let has_dsp = !dsp_stages.is_empty() || has_leveling;
+    let is_direct_dsd =
+        is_dsd && !has_dsp && matches!(dsd_strategy, DsdStrategy::DoP | DsdStrategy::Native);
 
     if is_dsd {
         match (dsd_strategy, has_dsp) {
@@ -99,6 +126,23 @@ pub fn build_signal_path_with_leveling(
             name: "Volume Leveling".into(),
             detail: format!("{gain_db:+.1} dB"),
             quality: SignalQuality::Enhanced,
+        });
+    }
+
+    if !is_direct_dsd && crossfade_secs > 0.01 {
+        stages.push(SignalStage {
+            name: "Crossfade".into(),
+            detail: format!("{crossfade_secs:.1} s equal-power"),
+            quality: SignalQuality::Enhanced,
+        });
+    }
+
+    if !is_direct_dsd && volume < 0.9999 {
+        let db = 20.0 * volume.max(1e-6).log10();
+        stages.push(SignalStage {
+            name: "Digital Volume".into(),
+            detail: format!("{:.0}% ({db:+.1} dB)", volume.clamp(0.0, 1.0) * 100.0),
+            quality: SignalQuality::HighQuality,
         });
     }
 

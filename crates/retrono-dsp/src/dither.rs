@@ -63,7 +63,7 @@ impl TpdfDither {
 
         for (idx, &x) in src.iter().enumerate() {
             let c = idx % ch;
-            let scaled = x.clamp(-1.0, 1.0) * max_q;
+            let scaled = (x * scale).clamp(min_q, max_q);
             let shaped = if enable_dither && effective_bits < 32 {
                 let dither = self.next_tpdf();
                 let v = scaled - self.prev_err[c] * 0.5 + dither;
