@@ -14,6 +14,7 @@ pub struct SrcStage {
     steepness: SrcSteepness,
     resampler: Option<Fft<f64>>,
     in_fifo: Vec<f64>,
+    in_read: usize,
     in_block: Vec<f64>,
     out_block: Vec<f64>,
     out_accum: Vec<f64>,
@@ -35,6 +36,7 @@ impl SrcStage {
             steepness: SrcSteepness::Precise,
             resampler: None,
             in_fifo: Vec::with_capacity(SRC_CHUNK * 8),
+            in_read: 0,
             in_block: Vec::new(),
             out_block: Vec::new(),
             out_accum: Vec::with_capacity(SRC_CHUNK * 16),
@@ -43,6 +45,7 @@ impl SrcStage {
 
     pub fn reset(&mut self) {
         self.in_fifo.clear();
+        self.in_read = 0;
         self.out_accum.clear();
         self.resampler = None;
     }
@@ -56,6 +59,7 @@ impl SrcStage {
             self.channels = ch;
             self.phase = cfg.filter_phase;
             self.in_fifo.clear();
+            self.in_read = 0;
             return;
         }
         if self.in_rate == in_rate
@@ -105,6 +109,7 @@ impl SrcStage {
         self.phase = cfg.filter_phase;
         self.steepness = cfg.filter_steepness;
         self.in_fifo.clear();
+        self.in_read = 0;
         self.resampler = rs;
     }
 
@@ -117,7 +122,7 @@ impl SrcStage {
         self.in_fifo.extend_from_slice(samples);
         self.out_accum.clear();
 
-        while self.in_fifo.len() >= rs.input_frames_next() * ch {
+        while self.in_fifo.len() - self.in_read >= rs.input_frames_next() * ch {
             let need_frames = rs.input_frames_next();
             let need_samples = need_frames * ch;
             let out_cap_frames = rs.output_frames_next();
@@ -125,7 +130,7 @@ impl SrcStage {
             if self.out_block.len() < out_cap_samples {
                 self.out_block.resize(out_cap_samples, 0.0);
             }
-            self.in_block[..need_samples].copy_from_slice(&self.in_fifo[..need_samples]);
+            self.in_block[..need_samples].copy_from_slice(&self.in_fifo[self.in_read..self.in_read + need_samples]);
 
             let in_ad = InterleavedSlice::new(&self.in_block[..need_samples], ch, need_frames);
             let out_ad = InterleavedSlice::new_mut(&mut self.out_block[..out_cap_samples], ch, out_cap_frames);
@@ -134,11 +139,18 @@ impl SrcStage {
                     self.out_accum.extend_from_slice(&self.out_block[..out_written * ch]);
                 }
             }
-            self.in_fifo.drain(..need_samples);
+            self.in_read += need_samples;
+            if self.in_read == self.in_fifo.len() {
+                self.in_fifo.clear();
+                self.in_read = 0;
+            } else if self.in_read >= need_samples * 4 {
+                self.in_fifo.drain(..self.in_read);
+                self.in_read = 0;
+            }
         }
 
-        samples.clear();
-        samples.extend_from_slice(&self.out_accum);
+        std::mem::swap(samples, &mut self.out_accum);
+        self.out_accum.clear();
     }
 
     pub fn flush_all(&mut self, samples: &mut Vec<f64>) {
@@ -146,10 +158,11 @@ impl SrcStage {
             return;
         };
         let ch = self.channels.max(1);
-        if self.in_fifo.is_empty() {
+        let avail = self.in_fifo.len() - self.in_read;
+        if avail == 0 {
             return;
         }
-        let rem_frames = self.in_fifo.len() / ch;
+        let rem_frames = avail / ch;
         let need_frames = rs.input_frames_next();
         let need_samples = need_frames * ch;
         let out_cap_frames = rs.output_frames_next();
@@ -161,9 +174,10 @@ impl SrcStage {
             self.out_block.resize(out_cap_samples, 0.0);
         }
         let take = rem_frames.min(need_frames) * ch;
-        self.in_block[..take].copy_from_slice(&self.in_fifo[..take]);
+        self.in_block[..take].copy_from_slice(&self.in_fifo[self.in_read..self.in_read + take]);
         self.in_block[take..need_samples].fill(0.0);
         self.in_fifo.clear();
+        self.in_read = 0;
         let idx = rubato::Indexing::new().partial_len(rem_frames.min(need_frames));
         if let (Ok(in_buf), Ok(mut out_buf)) = (
             InterleavedSlice::new(&self.in_block[..need_samples], ch, need_frames),
@@ -207,13 +221,15 @@ pub fn resample_offline(input: &[f64], channels: usize, in_rate: u32, out_rate: 
 }
 
 const DSD_BYTES: usize = 48;
+const HALF_DSD_BYTES: usize = DSD_BYTES / 2;
 const DSD_TAPS: usize = DSD_BYTES * 8; // 384 taps for steep ultrasonic DSD64 stopband rejection
 const SACD_GAIN_DB: f64 = 6.0;
 
-/// Fast byte-LUT 384-tap Blackman-Harris 16:1 FIR decimator converting MSB-first 1-bit DSD bytes into `f64` PCM.
+/// Fast symmetric 24 KB byte-LUT 384-tap Blackman-Harris 16:1 FIR decimator with
+/// double-buffered history (zero modulo ops in the hot loop, fits inside L1d cache).
 pub struct DsdToPcmDecimator {
-    lut: Box<[[f64; 256]; DSD_BYTES]>,
-    history: Vec<[u8; DSD_BYTES]>,
+    lut: Box<[[f32; 256]; HALF_DSD_BYTES]>,
+    history: Vec<[u8; DSD_BYTES * 2]>,
     pos: usize,
 }
 
@@ -254,15 +270,15 @@ impl DsdToPcmDecimator {
                 *t *= scale;
             }
         }
-        let mut lut = Box::new([[0.0f64; 256]; DSD_BYTES]);
-        for b in 0..DSD_BYTES {
+        let mut lut = Box::new([[0.0f32; 256]; HALF_DSD_BYTES]);
+        for b in 0..HALF_DSD_BYTES {
             for byte in 0..256usize {
-                let mut acc = 0.0;
+                let mut acc = 0.0f64;
                 for bit in 0..8 {
                     let s = if (byte >> (7 - bit)) & 1 == 1 { 1.0 } else { -1.0 };
                     acc += s * taps[b * 8 + bit];
                 }
-                lut[b][byte] = acc;
+                lut[b][byte] = acc as f32;
             }
         }
         Self {
@@ -282,7 +298,7 @@ impl DsdToPcmDecimator {
     pub fn decimate_to_f64(&mut self, dsd_bytes: &[u8], channels: usize, out: &mut Vec<f64>) {
         let ch = channels.max(1);
         if self.history.len() != ch {
-            self.history.resize(ch, [0x69; DSD_BYTES]);
+            self.history.resize(ch, [0x69; DSD_BYTES * 2]);
             self.pos = 0;
         }
         let pair_stride = ch * 2;
@@ -294,17 +310,25 @@ impl DsdToPcmDecimator {
             let base = f * pair_stride;
             for b_idx in 0..2 {
                 let row = base + b_idx * ch;
+                let p = self.pos;
                 for c in 0..ch {
-                    self.history[c][self.pos] = dsd_bytes[row + c];
+                    let b = dsd_bytes[row + c];
+                    self.history[c][p] = b;
+                    self.history[c][p + DSD_BYTES] = b;
                 }
-                self.pos = (self.pos + 1) % DSD_BYTES;
+                self.pos = p + 1;
+                if self.pos == DSD_BYTES {
+                    self.pos = 0;
+                }
             }
+            let p = self.pos;
             for c in 0..ch {
-                let mut acc = 0.0;
-                for k in 0..DSD_BYTES {
-                    // `lut[k]` iterates MSB (oldest bit) -> LSB (newest bit), so iterate bytes oldest -> newest.
-                    let idx = (self.pos + k) % DSD_BYTES;
-                    acc += self.lut[k][self.history[c][idx] as usize];
+                let hist = &self.history[c][p..p + DSD_BYTES];
+                let mut acc = 0.0f64;
+                for k in 0..HALF_DSD_BYTES {
+                    let b_lo = hist[k] as usize;
+                    let b_hi = hist[DSD_BYTES - 1 - k].reverse_bits() as usize;
+                    acc += self.lut[k][b_lo] as f64 + self.lut[k][b_hi] as f64;
                 }
                 out.push(acc);
             }
@@ -316,6 +340,7 @@ impl DsdToPcmDecimator {
 #[derive(Debug, Clone, Default)]
 pub struct SdmModulator {
     states: Vec<(f64, f64, f64)>,
+    acc_bytes: Vec<u8>,
 }
 
 impl SdmModulator {
@@ -324,6 +349,10 @@ impl SdmModulator {
         if self.states.len() != ch {
             self.states.resize(ch, (0.0, 0.0, 0.0));
         }
+        if self.acc_bytes.len() != ch {
+            self.acc_bytes.resize(ch, 0);
+        }
+        self.acc_bytes.fill(0);
         let osr = osr.max(8);
         let frames = pcm.len() / ch;
         let total_bits = frames * osr;
@@ -331,7 +360,6 @@ impl SdmModulator {
         out.clear();
         out.reserve(out_bytes_per_ch * ch);
 
-        let mut acc_bytes = vec![0u8; ch];
         let mut bit_count = 0usize;
         for f in 0..frames {
             for _ in 0..osr {
@@ -342,12 +370,12 @@ impl SdmModulator {
                     *i2 += *i1 - *q_prev;
                     let q = if *i2 >= 0.0 { 1.0 } else { -1.0 };
                     *q_prev = q;
-                    acc_bytes[c] = (acc_bytes[c] << 1) | if q > 0.0 { 1 } else { 0 };
+                    self.acc_bytes[c] = (self.acc_bytes[c] << 1) | if q > 0.0 { 1 } else { 0 };
                 }
                 bit_count += 1;
                 if bit_count == 8 {
-                    out.extend_from_slice(&acc_bytes);
-                    acc_bytes.fill(0);
+                    out.extend_from_slice(&self.acc_bytes);
+                    self.acc_bytes.fill(0);
                     bit_count = 0;
                 }
             }

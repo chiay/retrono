@@ -26,6 +26,15 @@ pub trait AudioDecoder: Send {
     fn format(&self) -> AudioFormat;
     fn duration_secs(&self) -> f64;
     fn next_chunk(&mut self) -> CoreResult<Option<DecodedChunk>>;
+    fn next_chunk_into(&mut self, buf: &mut DecodedChunk) -> CoreResult<bool> {
+        match self.next_chunk()? {
+            Some(c) => {
+                *buf = c;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
     fn seek(&mut self, position_secs: f64) -> CoreResult<()>;
 }
 

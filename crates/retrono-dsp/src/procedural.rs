@@ -3,14 +3,29 @@ use retrono_core::{PeQChannel, ProceduralNode};
 
 const PROC_RAMP_SAMPLES: f64 = 256.0;
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ProceduralStage {
     sample_rate: u32,
     channels: usize,
+    last_gen: u64,
     biquads: Vec<RampedBiquad>,
-    delays: Vec<(Vec<Vec<f64>>, usize, f64)>,
+    delays: Vec<(Vec<Vec<f64>>, usize, f64, usize)>,
     gains: Vec<f64>,
     config_sig: Vec<ProceduralNode>,
+}
+
+impl Default for ProceduralStage {
+    fn default() -> Self {
+        Self {
+            sample_rate: 0,
+            channels: 0,
+            last_gen: u64::MAX,
+            biquads: Vec::new(),
+            delays: Vec::new(),
+            gains: Vec::new(),
+            config_sig: Vec::new(),
+        }
+    }
 }
 
 fn same_topology(a: &[ProceduralNode], b: &[ProceduralNode]) -> bool {
@@ -47,7 +62,7 @@ impl ProceduralStage {
         for bq in &mut self.biquads {
             bq.reset_state();
         }
-        for (rings, pos, _) in &mut self.delays {
+        for (rings, pos, _, _) in &mut self.delays {
             for r in rings {
                 r.fill(0.0);
             }
@@ -55,10 +70,14 @@ impl ProceduralStage {
         }
     }
 
-    pub fn sync(&mut self, nodes: &[ProceduralNode], sample_rate: u32, channels: usize) {
+    pub fn sync(&mut self, nodes: &[ProceduralNode], sample_rate: u32, channels: usize, dsp_gen: u64) {
         let sr = sample_rate.max(8_000);
         let ch = channels.max(1);
+        if self.sample_rate == sr && self.channels == ch && self.last_gen == dsp_gen {
+            return;
+        }
         if self.sample_rate == sr && self.channels == ch && self.config_sig == nodes {
+            self.last_gen = dsp_gen;
             return;
         }
         // When node topology, sample rate, and channel count are unchanged, ramp biquad targets in-place.
@@ -94,11 +113,13 @@ impl ProceduralStage {
                 }
             }
             self.config_sig = nodes.to_vec();
+            self.last_gen = dsp_gen;
             return;
         }
 
         self.sample_rate = sr;
         self.channels = ch;
+        self.last_gen = dsp_gen;
         self.config_sig = nodes.to_vec();
         self.biquads.clear();
         self.delays.clear();
@@ -126,9 +147,10 @@ impl ProceduralStage {
                     }
                 }
                 ProceduralNode::Delay { ms, .. } => {
-                    let max_len = ((sr as f64 * 0.2).ceil() as usize).max(2);
+                    let max_len = ((sr as f64 * 0.2).ceil() as usize).max(2).next_power_of_two();
+                    let mask = max_len - 1;
                     let init_d = (ms.max(0.0) * 0.001 * sr as f64).clamp(0.0, (max_len - 2) as f64);
-                    self.delays.push((vec![vec![0.0; max_len]; ch], 0, init_d));
+                    self.delays.push((vec![vec![0.0; max_len]; ch], 0, init_d, mask));
                 }
                 _ => {}
             }
@@ -141,8 +163,9 @@ impl ProceduralStage {
         channels: usize,
         sample_rate: u32,
         nodes: &[ProceduralNode],
+        dsp_gen: u64,
     ) {
-        self.sync(nodes, sample_rate, channels);
+        self.sync(nodes, sample_rate, channels, dsp_gen);
         let ch_count = channels.max(1);
         let mut bq_idx = 0usize;
         let mut dl_idx = 0usize;
@@ -191,8 +214,9 @@ impl ProceduralStage {
                     }
                 }
                 ProceduralNode::Delay { ms, channel } => {
-                    if let Some((rings, pos, cur_d)) = self.delays.get_mut(dl_idx) {
-                        let len = rings.first().map(|r| r.len()).unwrap_or(2).max(2);
+                    if let Some((rings, pos, cur_d, mask)) = self.delays.get_mut(dl_idx) {
+                        let len = *mask + 1;
+                        let m = *mask;
                         let target_d = (ms.max(0.0) * 0.001 * self.sample_rate as f64)
                             .clamp(0.0, (len - 2) as f64);
                         let step_d = (target_d - *cur_d) / PROC_RAMP_SAMPLES;
@@ -208,13 +232,13 @@ impl ProceduralStage {
                                 if ch_matches(*channel, c) {
                                     if let Some(ring) = rings.get_mut(c) {
                                         ring[*pos] = *s;
-                                        let i0 = (*pos + len - d0) % len;
-                                        let i1 = (*pos + len - d0 - 1) % len;
+                                        let i0 = (*pos + len - d0) & m;
+                                        let i1 = (*pos + len - d0 - 1) & m;
                                         *s = ring[i0] * (1.0 - frac) + ring[i1] * frac;
                                     }
                                 }
                             }
-                            *pos = (*pos + 1) % len;
+                            *pos = (*pos + 1) & m;
                         }
                     }
                     dl_idx += 1;

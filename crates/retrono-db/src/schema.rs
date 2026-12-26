@@ -53,7 +53,18 @@ pub fn migrate(conn: &Connection) -> CoreResult<()> {
     if version < 5 {
         migrate_v5(conn)?;
     }
+    if version < 6 {
+        migrate_v6(conn)?;
+    }
     Ok(())
+}
+
+fn migrate_v6(conn: &Connection) -> CoreResult<()> {
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_tracks_genre_play ON tracks(genre, play_count DESC, is_favorite DESC, id);
+         PRAGMA user_version = 6;",
+    )
+    .map_err(db_err)
 }
 
 fn migrate_v5(conn: &Connection) -> CoreResult<()> {

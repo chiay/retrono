@@ -5,16 +5,70 @@ use retrono_core::{
     WAVEFORM_BINS,
 };
 use retrono_dsp::src::DsdToPcmDecimator;
-use rustfft::{FftPlanner, num_complex::Complex};
+use rustfft::{Fft, FftPlanner, num_complex::Complex};
 use std::f32::consts::PI;
 use std::path::Path;
+use std::sync::Arc;
 
 const SILENCE_THRESH: f64 = 1e-3; // -60 dBFS
 const FFT_SIZE: usize = 2048;
 const FFT_HOP: usize = 1024;
 const COARSE_MAX: usize = 16_384;
 
+/// Reusable per-worker analyzer that caches the FFT plan and Hann window across tracks.
+pub struct TrackAnalyzer {
+    fft: Arc<dyn Fft<f32>>,
+    hann: Vec<f32>,
+    fft_buf: Vec<Complex<f32>>,
+    prev_mag: Vec<f32>,
+}
+
+impl Default for TrackAnalyzer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TrackAnalyzer {
+    pub fn new() -> Self {
+        let mut planner = FftPlanner::<f32>::new();
+        let fft = planner.plan_fft_forward(FFT_SIZE);
+        let hann: Vec<f32> = (0..FFT_SIZE)
+            .map(|i| 0.5 * (1.0 - (2.0 * PI * i as f32 / (FFT_SIZE - 1) as f32).cos()))
+            .collect();
+        Self {
+            fft,
+            hann,
+            fft_buf: vec![Complex::new(0.0f32, 0.0f32); FFT_SIZE],
+            prev_mag: vec![0.0f32; FFT_SIZE / 2],
+        }
+    }
+
+    pub fn analyze_file(&mut self, track_id: i64, path: &Path) -> CoreResult<TrackAnalysis> {
+        self.prev_mag.fill(0.0);
+        analyze_file_with_resources(
+            track_id,
+            path,
+            &*self.fft,
+            &self.hann,
+            &mut self.fft_buf,
+            &mut self.prev_mag,
+        )
+    }
+}
+
 pub fn analyze_file(track_id: i64, path: &Path) -> CoreResult<TrackAnalysis> {
+    TrackAnalyzer::new().analyze_file(track_id, path)
+}
+
+fn analyze_file_with_resources(
+    track_id: i64,
+    path: &Path,
+    fft: &dyn Fft<f32>,
+    hann: &[f32],
+    fft_buf: &mut [Complex<f32>],
+    prev_mag: &mut [f32],
+) -> CoreResult<TrackAnalysis> {
     let mut decoder = open_decoder(path)?;
     let fmt = decoder.format();
     let channels = fmt.channels.max(1) as usize;
@@ -54,14 +108,8 @@ pub fn analyze_file(track_id: i64, path: &Path) -> CoreResult<TrackAnalysis> {
     let use_direct_bins = est_frames >= WAVEFORM_BINS;
 
     // Acoustic feature extraction (23D pure-Rust spectral + chroma vector).
-    let mut mono_buf = Vec::<f32>::with_capacity(FFT_SIZE * 2);
-    let hann: Vec<f32> = (0..FFT_SIZE)
-        .map(|i| 0.5 * (1.0 - (2.0 * PI * i as f32 / (FFT_SIZE - 1) as f32).cos()))
-        .collect();
-    let mut planner = FftPlanner::<f32>::new();
-    let fft = planner.plan_fft_forward(FFT_SIZE);
-    let mut fft_buf = vec![Complex::new(0.0f32, 0.0f32); FFT_SIZE];
-    let mut prev_mag = vec![0.0f32; FFT_SIZE / 2];
+    let mut mono_buf = Vec::<f32>::with_capacity(FFT_SIZE * 4);
+    let mut mono_read = 0usize;
     let mut feat = AcousticAccum::new();
 
     let inv_i32 = 1.0 / (i32::MAX as f64 + 1.0);
@@ -151,16 +199,20 @@ pub fn analyze_file(track_id: i64, path: &Path) -> CoreResult<TrackAnalysis> {
         ebu.add_frames_f64(&f64_interleaved)
             .map_err(|e| CoreError::Backend(format!("ebur128 process: {e}")))?;
 
-        while mono_buf.len() >= FFT_SIZE {
+        while mono_buf.len() - mono_read >= FFT_SIZE {
             feat.push_window(
-                &mono_buf[..FFT_SIZE],
-                &hann,
-                &*fft,
-                &mut fft_buf,
-                &mut prev_mag,
+                &mono_buf[mono_read..mono_read + FFT_SIZE],
+                hann,
+                fft,
+                fft_buf,
+                prev_mag,
                 out_rate as f32,
             );
-            mono_buf.drain(0..FFT_HOP);
+            mono_read += FFT_HOP;
+            if mono_read >= FFT_SIZE * 4 {
+                mono_buf.drain(0..mono_read);
+                mono_read = 0;
+            }
         }
 
         total_frames += frames as u64;

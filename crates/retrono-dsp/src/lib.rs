@@ -245,7 +245,8 @@ impl DspProcessor {
                     self.crossfeed.process(out, ch, active_rate, &cfg.crossfeed);
                 }
                 DspStageKind::ProceduralEq if cfg.procedural_eq.enabled => {
-                    self.procedural.process(out, ch, active_rate, &cfg.procedural_eq.nodes);
+                    let cur_gen = self.handle.generation();
+                    self.procedural.process(out, ch, active_rate, &cfg.procedural_eq.nodes, cur_gen);
                 }
                 _ => {}
             }
@@ -436,7 +437,7 @@ impl DspProcessor {
                 }
                 DspStageKind::ProceduralEq => {
                     self.procedural
-                        .process(samples, ch, active_rate, &cfg.procedural_eq.nodes);
+                        .process(samples, ch, active_rate, &cfg.procedural_eq.nodes, cur_gen);
                 }
             }
         }
@@ -742,6 +743,7 @@ mod tests {
                 db: -6.0206,
                 channel: PeQChannel::Left,
             }],
+            1,
         );
         assert!((pbuf[0] - 0.25).abs() < 1e-3);
         assert!((pbuf[1] - 0.5).abs() < 1e-6);
@@ -1004,14 +1006,14 @@ mod tests {
         ];
         let mut blk1 = vec![0.0f64; 128 * 2];
         blk1[0] = 1.0;
-        pg.process(&mut blk1, 2, 48_000, &nodes);
+        pg.process(&mut blk1, 2, 48_000, &nodes, 1);
 
         // Edit EQ gain live (same topology): delay ring must stay intact!
         if let ProceduralNode::ParametricEq(ref mut b) = nodes[1] {
             b.gain_db = 3.0;
         }
         let mut blk2 = vec![0.0f64; 128 * 2];
-        pg.process(&mut blk2, 2, 48_000, &nodes);
+        pg.process(&mut blk2, 2, 48_000, &nodes, 2);
         let delayed_peak = blk2.iter().fold(0.0f64, |m, &v| m.max(v.abs()));
         assert!(delayed_peak > 0.1, "live Procedural EQ edit wiped delay state");
     }

@@ -273,25 +273,35 @@ pub fn work_detail(conn: &Connection, work_id: i64) -> CoreResult<WorkDetail> {
             .collect::<Result<Vec<_>, _>>()
             .map_err(db_err)?;
 
+    let mut tstmt = conn
+        .prepare(
+            "SELECT t.id, t.album_id, t.version_id, t.artist_id, f.path, t.title, t.artist_name,
+                    a.title, t.disc_no, t.track_no, t.duration_secs, t.format_badge, t.genre,
+                    t.is_favorite, t.play_count, t.composer_name, t.work_title, t.movement_title
+             FROM tracks t
+             JOIN files f ON f.id = t.file_id
+             JOIN albums a ON a.id = t.album_id
+             WHERE t.work_id = ?1
+             ORDER BY t.disc_no ASC, COALESCE(t.movement_no, t.track_no) ASC, t.track_no ASC",
+        )
+        .map_err(db_err)?;
+    let mut tracks_by_perf: HashMap<(i64, i64), Vec<TrackRow>> = HashMap::new();
+    for tr in tstmt
+        .query_map(params![work_id], map_full_track_row)
+        .map_err(db_err)?
+    {
+        let t = tr.map_err(db_err)?;
+        tracks_by_perf
+            .entry((t.album_id, t.version_id))
+            .or_default()
+            .push(t);
+    }
+
     let mut performances = Vec::with_capacity(perf_rows.len());
     for (id, w_id, album_id, version_id, album_title, artwork_path, conductor, ensemble, recording_year, format_badge) in perf_rows {
-        let mut tstmt = conn
-            .prepare(
-                "SELECT t.id, t.album_id, t.version_id, t.artist_id, f.path, t.title, t.artist_name,
-                        a.title, t.disc_no, t.track_no, t.duration_secs, t.format_badge, t.genre,
-                        t.is_favorite, t.play_count, t.composer_name, t.work_title, t.movement_title
-                 FROM tracks t
-                 JOIN files f ON f.id = t.file_id
-                 JOIN albums a ON a.id = t.album_id
-                 WHERE t.work_id = ?1 AND t.album_id = ?2 AND t.version_id = ?3
-                 ORDER BY t.disc_no ASC, COALESCE(t.movement_no, t.track_no) ASC, t.track_no ASC",
-            )
-            .map_err(db_err)?;
-        let tracks = tstmt
-            .query_map(params![w_id, album_id, version_id], map_full_track_row)
-            .map_err(db_err)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(db_err)?;
+        let tracks = tracks_by_perf
+            .remove(&(album_id, version_id))
+            .unwrap_or_default();
         performances.push(PerformanceSummary {
             id,
             work_id: w_id,
@@ -350,21 +360,36 @@ pub fn album_works(
             groups.entry(wt.clone()).or_default().push(t.clone());
         }
     }
-    let mut out = Vec::new();
+    let mut work_info: HashMap<String, (i64, Option<String>)> = HashMap::new();
+    if !order.is_empty() {
+        let norm_keys: Vec<String> = order.iter().map(|wt| normalize_key(wt)).collect();
+        for chunk in norm_keys.chunks(500) {
+            let ph = vec!["?"; chunk.len()].join(",");
+            if let Ok(mut stmt) = conn.prepare(&format!(
+                "SELECT norm_title, id, catalog_no FROM works WHERE norm_title IN ({ph})"
+            )) {
+                if let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                    ))
+                }) {
+                    for (nt, id, cat) in rows.flatten() {
+                        work_info.entry(nt).or_insert((id, cat));
+                    }
+                }
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(order.len());
     for wt in order {
         let g_tracks = groups.remove(&wt).unwrap_or_default();
         let composer = g_tracks
             .first()
             .and_then(|t| t.composer_name.clone())
             .unwrap_or_default();
-        let info: Option<(i64, Option<String>)> = conn
-            .query_row(
-                "SELECT id, catalog_no FROM works WHERE norm_title = ?1 LIMIT 1",
-                params![normalize_key(&wt)],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()
-            .map_err(db_err)?;
+        let info = work_info.get(&normalize_key(&wt)).cloned();
         out.push(AlbumWorkGroup {
             work_id: info.as_ref().map(|x| x.0).unwrap_or(0),
             work_title: wt,
@@ -635,15 +660,15 @@ pub fn list_smart_playlists(conn: &Connection, profile_id: i64) -> CoreResult<Ve
         .map_err(db_err)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(db_err)?;
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut out = Vec::with_capacity(raw.len());
     for (id, name, focus) in raw {
         let (where_sql, params) = build_where(&focus);
         let cnt: i64 = conn
-            .query_row(
-                &format!("SELECT COUNT(*) FROM tracks t WHERE {where_sql}"),
-                rusqlite::params_from_iter(params.iter()),
-                |r| r.get(0),
-            )
+            .prepare_cached(&format!("SELECT COUNT(*) FROM tracks t WHERE {where_sql}"))
+            .and_then(|mut s| s.query_row(rusqlite::params_from_iter(params.iter()), |r| r.get(0)))
             .unwrap_or(0);
         out.push(SmartPlaylistSummary {
             id,
@@ -929,22 +954,30 @@ pub fn hybrid_local_radio(
 
     let mut ranked: Vec<(i64, f64)> = scores.into_iter().collect();
     ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-    let mut out = Vec::with_capacity(limit);
-    for (tid, _) in ranked.into_iter().take(limit) {
-        if let Ok(Some(row)) = conn
-            .query_row(
-                "SELECT t.id, t.album_id, t.version_id, t.artist_id, f.path, t.title, t.artist_name,
-                        a.title, t.disc_no, t.track_no, t.duration_secs, t.format_badge, t.genre,
-                        t.is_favorite, t.play_count, t.composer_name, t.work_title, t.movement_title
-                 FROM tracks t
-                 JOIN files f ON f.id = t.file_id
-                 JOIN albums a ON a.id = t.album_id
-                 WHERE t.id = ?1",
-                params![tid],
-                map_full_track_row,
-            )
-            .optional()
-        {
+    let top_ids: Vec<i64> = ranked.into_iter().take(limit).map(|(tid, _)| tid).collect();
+    if top_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ph = vec!["?"; top_ids.len()].join(",");
+    let mut by_id: HashMap<i64, TrackRow> = HashMap::with_capacity(top_ids.len());
+    if let Ok(mut stmt) = conn.prepare(&format!(
+        "SELECT t.id, t.album_id, t.version_id, t.artist_id, f.path, t.title, t.artist_name,
+                a.title, t.disc_no, t.track_no, t.duration_secs, t.format_badge, t.genre,
+                t.is_favorite, t.play_count, t.composer_name, t.work_title, t.movement_title
+         FROM tracks t
+         JOIN files f ON f.id = t.file_id
+         JOIN albums a ON a.id = t.album_id
+         WHERE t.id IN ({ph})"
+    )) {
+        if let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(top_ids.iter()), map_full_track_row) {
+            for row in rows.flatten() {
+                by_id.insert(row.id, row);
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(top_ids.len());
+    for tid in top_ids {
+        if let Some(row) = by_id.remove(&tid) {
             out.push(row);
         }
     }
@@ -968,10 +1001,11 @@ pub fn generate_daily_mixes(conn: &Connection, max_mixes: usize) -> CoreResult<V
     let mut mixes = Vec::new();
     for (idx, (genre, cnt)) in genres.into_iter().enumerate() {
         let mut tstmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT t.id, t.album_id, t.version_id, t.artist_id, f.path, t.title, t.artist_name,
                         a.title, t.disc_no, t.track_no, t.duration_secs, t.format_badge, t.genre,
-                        t.is_favorite, t.play_count, t.composer_name, t.work_title, t.movement_title
+                        t.is_favorite, t.play_count, t.composer_name, t.work_title, t.movement_title,
+                        a.artwork_path
                  FROM tracks t
                  JOIN files f ON f.id = t.file_id
                  JOIN albums a ON a.id = t.album_id
@@ -980,24 +1014,21 @@ pub fn generate_daily_mixes(conn: &Connection, max_mixes: usize) -> CoreResult<V
                  LIMIT 20",
             )
             .map_err(db_err)?;
-        let tracks = tstmt
-            .query_map(params![genre], map_full_track_row)
+        let rows: Vec<(TrackRow, Option<PathBuf>)> = tstmt
+            .query_map(params![genre], |r| {
+                Ok((
+                    map_full_track_row(r)?,
+                    r.get::<_, Option<String>>(18)?.map(PathBuf::from),
+                ))
+            })
             .map_err(db_err)?
             .collect::<Result<Vec<_>, _>>()
             .map_err(db_err)?;
-        if tracks.is_empty() {
+        if rows.is_empty() {
             continue;
         }
-        let art = tracks.first().and_then(|t| {
-            conn.query_row(
-                "SELECT artwork_path FROM albums WHERE id = ?1",
-                params![t.album_id],
-                |r| r.get::<_, Option<String>>(0),
-            )
-            .ok()
-            .flatten()
-            .map(PathBuf::from)
-        });
+        let art = rows.first().and_then(|(_, ap)| ap.clone());
+        let tracks: Vec<TrackRow> = rows.into_iter().map(|(t, _)| t).collect();
         mixes.push(DailyMix {
             id: format!("mix-{}", idx + 1),
             title: format!("Daily Mix {}: {genre}", idx + 1),

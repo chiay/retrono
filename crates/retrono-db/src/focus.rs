@@ -1,6 +1,6 @@
-use crate::schema::{db_err, parse_rgb};
+use crate::schema::db_err;
 use retrono_core::{
-    AlbumSummary, CoreResult, FocusFacet, FocusFacetsSummary, FocusLogic, FocusQuery, FocusResult,
+    CoreResult, FocusFacet, FocusFacetsSummary, FocusLogic, FocusQuery, FocusResult,
     TagSummary, TrackRow,
 };
 use rusqlite::{Connection, types::Value};
@@ -169,67 +169,25 @@ pub fn execute_focus(conn: &Connection, query: &FocusQuery, limit: usize) -> Cor
 
     let mut albums = Vec::new();
     if limit > 0 && !album_counts.is_empty() {
-        let mut alb_stmt = conn
-            .prepare(
-                "SELECT a.id, a.title, a.artist_id, a.artist_name, a.year, a.genre,
-                        a.artwork_path, a.dominant_rgb
+        let mut id_stmt = conn
+            .prepare(&format!(
+                "SELECT DISTINCT a.id
                  FROM albums a
-                 ORDER BY a.norm_title ASC",
-            )
+                 JOIN tracks t ON t.album_id = a.id
+                 WHERE {where_sql}
+                 ORDER BY a.norm_title ASC
+                 LIMIT ?{}",
+                params.len() + 1
+            ))
             .map_err(db_err)?;
-        let mut alb_rows = alb_stmt.query([]).map_err(db_err)?;
-        while let Some(r) = alb_rows.next().map_err(db_err)? {
-            let id: i64 = r.get(0).map_err(db_err)?;
-            let Some(&tc) = album_counts.get(&id) else {
-                continue;
-            };
-            albums.push(AlbumSummary {
-                id,
-                title: r.get(1).map_err(db_err)?,
-                artist_id: r.get(2).map_err(db_err)?,
-                artist_name: r.get(3).map_err(db_err)?,
-                year: r.get(4).map_err(db_err)?,
-                genre: r.get(5).map_err(db_err)?,
-                format_badge: String::new(),
-                artwork_path: r.get::<_, Option<String>>(6).map_err(db_err)?.map(PathBuf::from),
-                dominant_rgb: parse_rgb(r.get(7).map_err(db_err)?),
-                version_count: 1,
-                track_count: tc,
-            });
-            if albums.len() >= limit {
-                break;
-            }
-        }
-
-        if !albums.is_empty() {
-            let album_ids: Vec<i64> = albums.iter().map(|a| a.id).collect();
-            let placeholders = vec!["?"; album_ids.len()].join(",");
-            let mut ver_stmt = conn
-                .prepare(&format!(
-                    "SELECT album_id, COUNT(*),
-                            COALESCE(MAX(CASE WHEN is_primary = 1 THEN format_badge END), MIN(format_badge), '')
-                     FROM album_versions
-                     WHERE album_id IN ({placeholders})
-                     GROUP BY album_id"
-                ))
-                .map_err(db_err)?;
-            let mut ver_info: HashMap<i64, (u32, String)> = HashMap::with_capacity(albums.len());
-            let mut ver_rows = ver_stmt
-                .query(rusqlite::params_from_iter(album_ids.iter()))
-                .map_err(db_err)?;
-            while let Some(r) = ver_rows.next().map_err(db_err)? {
-                let aid: i64 = r.get(0).map_err(db_err)?;
-                let vc: i64 = r.get(1).map_err(db_err)?;
-                let badge: String = r.get(2).map_err(db_err)?;
-                ver_info.insert(aid, (vc as u32, badge));
-            }
-            for album in &mut albums {
-                if let Some((vc, badge)) = ver_info.remove(&album.id) {
-                    album.version_count = vc;
-                    album.format_badge = badge;
-                }
-            }
-        }
+        let mut alb_params = params.clone();
+        alb_params.push(rusqlite::types::Value::Integer(limit as i64));
+        let album_ids: Vec<i64> = id_stmt
+            .query_map(rusqlite::params_from_iter(alb_params.iter()), |r| r.get::<_, i64>(0))
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        albums = crate::queries::load_albums_by_ids(conn, &album_ids)?;
     }
 
     Ok(FocusResult {

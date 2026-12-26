@@ -220,6 +220,26 @@ impl SqliteStore {
         self.with_reader(queries::snapshot)
     }
 
+    pub fn stats(&self) -> CoreResult<retrono_core::LibraryStats> {
+        self.with_reader(queries::stats)
+    }
+
+    pub fn count_unanalyzed_tracks(&self) -> CoreResult<u64> {
+        self.with_reader(queries::count_unanalyzed_tracks)
+    }
+
+    pub fn track_ids_by_paths(&self, paths: &[PathBuf]) -> CoreResult<HashMap<String, i64>> {
+        self.with_reader(|c| queries::track_ids_by_paths(c, paths))
+    }
+
+    pub fn track_by_id(&self, track_id: i64) -> CoreResult<Option<TrackRow>> {
+        self.with_reader(|c| queries::track_by_id(c, track_id))
+    }
+
+    pub fn album_summary_by_id(&self, album_id: i64) -> CoreResult<Option<AlbumSummary>> {
+        self.with_reader(|c| queries::album_summary_by_id(c, album_id))
+    }
+
     pub fn album_detail(
         &self,
         album_id: i64,
@@ -251,6 +271,17 @@ impl SqliteStore {
         let (tx, rx) = flume::bounded(1);
         self.writer_tx
             .send(WriteOp::SaveAnalysis(analysis, tx))
+            .map_err(|e| CoreError::Backend(e.to_string()))?;
+        rx.recv().map_err(|e| CoreError::Backend(e.to_string()))?
+    }
+
+    pub fn save_analysis_batch(&self, batch: Vec<TrackAnalysis>) -> CoreResult<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let (tx, rx) = flume::bounded(1);
+        self.writer_tx
+            .send(WriteOp::SaveAnalysisBatch(batch, tx))
             .map_err(|e| CoreError::Backend(e.to_string()))?;
         rx.recv().map_err(|e| CoreError::Backend(e.to_string()))?
     }

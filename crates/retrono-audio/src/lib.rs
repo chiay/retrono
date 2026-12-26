@@ -1,6 +1,7 @@
 pub mod decoder;
 pub mod output;
 pub mod pipeline;
+mod rt_thread;
 pub mod signal_path;
 
 use output::default_backend;

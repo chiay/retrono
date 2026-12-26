@@ -270,6 +270,7 @@ pub struct PartitionedConvolver {
     filters: Vec<PartitionedFilter>, // 2=(L,R independent), 4=(LL,LR,RL,RR)
     in_fifo_l: Vec<f64>,
     in_fifo_r: Vec<f64>,
+    in_read: usize,
     prev_l: Vec<f64>,
     prev_r: Vec<f64>,
     time_buf: Vec<f64>,
@@ -279,6 +280,7 @@ pub struct PartitionedConvolver {
     out_spec_r: Vec<Complex<f64>>,
     out_fifo_l: Vec<f64>,
     out_fifo_r: Vec<f64>,
+    out_read: usize,
     extra_ch_fifos: Vec<VecDeque<f64>>,
     inv_fft_scale: f64,
     ir_gain_db: f64,
@@ -317,6 +319,7 @@ impl PartitionedConvolver {
             filters,
             in_fifo_l: Vec::with_capacity(BLOCK_SIZE * 4),
             in_fifo_r: Vec::with_capacity(BLOCK_SIZE * 4),
+            in_read: 0,
             prev_l: vec![0.0; BLOCK_SIZE],
             prev_r: vec![0.0; BLOCK_SIZE],
             time_buf: vec![0.0; FFT_SIZE],
@@ -326,6 +329,7 @@ impl PartitionedConvolver {
             out_spec_r: vec![Complex::new(0.0, 0.0); COMPLEX_BINS],
             out_fifo_l: Vec::with_capacity(BLOCK_SIZE * 4),
             out_fifo_r: Vec::with_capacity(BLOCK_SIZE * 4),
+            out_read: 0,
             extra_ch_fifos: Vec::new(),
             inv_fft_scale: 1.0 / FFT_SIZE as f64,
             ir_gain_db: ir.gain_db,
@@ -362,10 +366,12 @@ impl PartitionedConvolver {
     pub fn reset(&mut self) {
         self.in_fifo_l.clear();
         self.in_fifo_r.clear();
+        self.in_read = 0;
         self.prev_l.fill(0.0);
         self.prev_r.fill(0.0);
         self.out_fifo_l.clear();
         self.out_fifo_r.clear();
+        self.out_read = 0;
         for fifo in &mut self.extra_ch_fifos {
             fifo.clear();
             fifo.resize(BLOCK_SIZE, 0.0);
@@ -399,17 +405,18 @@ impl PartitionedConvolver {
             }
         }
 
-        while self.in_fifo_l.len() >= BLOCK_SIZE {
+        while self.in_fifo_l.len() - self.in_read >= BLOCK_SIZE {
+            let r = self.in_read;
             // Forward FFT Left
             self.time_buf[..BLOCK_SIZE].copy_from_slice(&self.prev_l);
-            self.time_buf[BLOCK_SIZE..].copy_from_slice(&self.in_fifo_l[..BLOCK_SIZE]);
-            self.prev_l.copy_from_slice(&self.in_fifo_l[..BLOCK_SIZE]);
+            self.time_buf[BLOCK_SIZE..].copy_from_slice(&self.in_fifo_l[r..r + BLOCK_SIZE]);
+            self.prev_l.copy_from_slice(&self.in_fifo_l[r..r + BLOCK_SIZE]);
             let _ = self.fft.process_with_scratch(&mut self.time_buf, &mut self.spec_l, &mut self.fft_scratch);
 
             // Forward FFT Right
             self.time_buf[..BLOCK_SIZE].copy_from_slice(&self.prev_r);
-            self.time_buf[BLOCK_SIZE..].copy_from_slice(&self.in_fifo_r[..BLOCK_SIZE]);
-            self.prev_r.copy_from_slice(&self.in_fifo_r[..BLOCK_SIZE]);
+            self.time_buf[BLOCK_SIZE..].copy_from_slice(&self.in_fifo_r[r..r + BLOCK_SIZE]);
+            self.prev_r.copy_from_slice(&self.in_fifo_r[r..r + BLOCK_SIZE]);
             let _ = self.fft.process_with_scratch(&mut self.time_buf, &mut self.spec_r, &mut self.fft_scratch);
 
             self.out_spec_l.fill(Complex::new(0.0, 0.0));
@@ -442,18 +449,28 @@ impl PartitionedConvolver {
                 self.out_fifo_r.push(v * self.inv_fft_scale * self.gain_lin);
             }
 
-            self.in_fifo_l.drain(..BLOCK_SIZE);
-            self.in_fifo_r.drain(..BLOCK_SIZE);
+            self.in_read += BLOCK_SIZE;
+            if self.in_read == self.in_fifo_l.len() {
+                self.in_fifo_l.clear();
+                self.in_fifo_r.clear();
+                self.in_read = 0;
+            } else if self.in_read >= BLOCK_SIZE * 4 {
+                self.in_fifo_l.drain(..self.in_read);
+                self.in_fifo_r.drain(..self.in_read);
+                self.in_read = 0;
+            }
         }
 
-        let avail = self.out_fifo_l.len().min(self.out_fifo_r.len());
+        let avail = (self.out_fifo_l.len() - self.out_read)
+            .min(self.out_fifo_r.len() - self.out_read);
         let want_frames = samples.len() / ch;
         let emit = avail.min(want_frames);
+        let or = self.out_read;
         for f in 0..emit {
             let base = f * ch;
-            samples[base] = self.out_fifo_l[f];
+            samples[base] = self.out_fifo_l[or + f];
             if ch >= 2 {
-                samples[base + 1] = self.out_fifo_r[f];
+                samples[base + 1] = self.out_fifo_r[or + f];
             }
         }
         if emit < want_frames {
@@ -466,8 +483,18 @@ impl PartitionedConvolver {
             }
         }
         if emit > 0 {
-            self.out_fifo_l.drain(..emit);
-            self.out_fifo_r.drain(..emit);
+            self.out_read += emit;
+            if self.out_read == self.out_fifo_l.len()
+                && self.out_read == self.out_fifo_r.len()
+            {
+                self.out_fifo_l.clear();
+                self.out_fifo_r.clear();
+                self.out_read = 0;
+            } else if self.out_read >= BLOCK_SIZE * 4 {
+                self.out_fifo_l.drain(..self.out_read);
+                self.out_fifo_r.drain(..self.out_read);
+                self.out_read = 0;
+            }
         }
     }
 

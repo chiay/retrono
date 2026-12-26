@@ -216,15 +216,24 @@ impl AudioDecoder for SymphoniaDecoder {
     }
 
     fn next_chunk(&mut self) -> CoreResult<Option<DecodedChunk>> {
+        let mut buf = DecodedChunk::PcmI32(Vec::new());
+        if self.next_chunk_into(&mut buf)? {
+            Ok(Some(buf))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn next_chunk_into(&mut self, buf: &mut DecodedChunk) -> CoreResult<bool> {
         let mut recoverable_errors = 0u32;
         loop {
             let packet = match self.reader.next_packet() {
                 Ok(Some(pkt)) => pkt,
-                Ok(None) => return Ok(None),
+                Ok(None) => return Ok(false),
                 Err(SymError::IoError(err))
                     if err.kind() == std::io::ErrorKind::UnexpectedEof =>
                 {
-                    return Ok(None);
+                    return Ok(false);
                 }
                 Err(SymError::ResetRequired) => {
                     self.reinit_decoder()?;
@@ -238,9 +247,9 @@ impl AudioDecoder for SymphoniaDecoder {
             }
 
             let decoded = match self.decoder.decode(&packet) {
-                Ok(buf) => {
+                Ok(b) => {
                     recoverable_errors = 0;
-                    buf
+                    b
                 }
                 Err(SymError::ResetRequired) => {
                     self.reinit_decoder()?;
@@ -275,22 +284,34 @@ impl AudioDecoder for SymphoniaDecoder {
             }
 
             if self.format.encoding == SampleEncoding::PcmFloat {
-                let mut out = Vec::with_capacity(frames * ch);
-                decoded.copy_to_vec_interleaved::<f64>(&mut out);
+                if !matches!(buf, DecodedChunk::PcmF64(_)) {
+                    *buf = DecodedChunk::PcmF64(Vec::with_capacity(frames * ch));
+                }
+                let DecodedChunk::PcmF64(out) = buf else {
+                    unreachable!();
+                };
+                out.clear();
+                decoded.copy_to_vec_interleaved::<f64>(out);
                 if drop > 0 {
                     self.skip_frames -= drop as u64;
                     out.drain(..(drop * ch).min(out.len()));
                 }
-                return Ok(Some(DecodedChunk::PcmF64(out)));
+                return Ok(true);
             }
 
-            let mut out = Vec::with_capacity(frames * ch);
-            decoded.copy_to_vec_interleaved::<i32>(&mut out);
+            if !matches!(buf, DecodedChunk::PcmI32(_)) {
+                *buf = DecodedChunk::PcmI32(Vec::with_capacity(frames * ch));
+            }
+            let DecodedChunk::PcmI32(out) = buf else {
+                unreachable!();
+            };
+            out.clear();
+            decoded.copy_to_vec_interleaved::<i32>(out);
             if drop > 0 {
                 self.skip_frames -= drop as u64;
                 out.drain(..(drop * ch).min(out.len()));
             }
-            return Ok(Some(DecodedChunk::PcmI32(out)));
+            return Ok(true);
         }
     }
 

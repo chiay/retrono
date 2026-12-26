@@ -25,6 +25,7 @@ pub struct DsdDecoder {
     total_samples: u64,
     samples_remaining: u64,
     duration_secs: f64,
+    raw_block: Vec<u8>,
 }
 
 impl DsdDecoder {
@@ -99,6 +100,7 @@ impl DsdDecoder {
             total_samples,
             samples_remaining: total_samples,
             duration_secs: total_samples as f64 / sample_rate as f64,
+            raw_block: Vec::new(),
         })
     }
 
@@ -193,7 +195,110 @@ impl DsdDecoder {
             total_samples,
             samples_remaining: total_samples,
             duration_secs: total_samples as f64 / sample_rate as f64,
+            raw_block: Vec::new(),
         })
+    }
+}
+
+impl DsdDecoder {
+    fn decode_into(&mut self, out: &mut Vec<u8>) -> CoreResult<bool> {
+        let remaining = self.data_len.saturating_sub(self.bytes_read);
+        if remaining == 0 || self.samples_remaining == 0 {
+            return Ok(false);
+        }
+        let ch = self.format.channels as usize;
+
+        match self.container {
+            DsdContainer::Dsf {
+                block_size_per_channel,
+                lsb_first,
+            } => {
+                let raw_block_len = block_size_per_channel * ch;
+                let to_read = (raw_block_len as u64).min(remaining) as usize;
+                self.raw_block.resize(to_read, 0);
+                let n = read_full_or_eof(&mut self.file, &mut self.raw_block)?;
+                if n == 0 {
+                    return Ok(false);
+                }
+                self.bytes_read += n as u64;
+                // Avoid out-of-bounds panic on short/truncated DSF tail blocks.
+                let (per_ch, stride) = if n >= raw_block_len {
+                    (block_size_per_channel, block_size_per_channel)
+                } else {
+                    let pc = n / ch;
+                    (pc, pc)
+                };
+                if per_ch == 0 {
+                    return Ok(false);
+                }
+                // Trim Sony DSF trailing 0x00 block padding using `sample_count` (0x00 is full-scale -1.0 DC in DSD).
+                let full_valid_bytes = (self.samples_remaining / 8) as usize;
+                let rem_bits = (self.samples_remaining % 8) as u32;
+                let needed_bytes = full_valid_bytes + usize::from(rem_bits > 0);
+                let valid_per_ch = per_ch.min(needed_bytes);
+                if valid_per_ch == 0 {
+                    self.samples_remaining = 0;
+                    return Ok(false);
+                }
+                out.clear();
+                out.reserve(valid_per_ch * ch);
+                for i in 0..valid_per_ch {
+                    for c in 0..ch {
+                        let mut byte = self.raw_block[c * stride + i];
+                        if lsb_first {
+                            byte = byte.reverse_bits();
+                        }
+                        if rem_bits > 0 && i == full_valid_bytes {
+                            // Mask unused trailing bits with DSD silence pattern (0x69) in MSB-first order.
+                            let valid_mask: u8 = !((1u8 << (8 - rem_bits)) - 1);
+                            byte = (byte & valid_mask) | (0x69u8 & !valid_mask);
+                        }
+                        out.push(byte);
+                    }
+                }
+                if valid_per_ch == needed_bytes && rem_bits > 0 {
+                    self.samples_remaining = 0;
+                } else {
+                    self.samples_remaining = self
+                        .samples_remaining
+                        .saturating_sub(valid_per_ch as u64 * 8);
+                }
+                Ok(true)
+            }
+            DsdContainer::Dff => {
+                let pair_stride = ch * 2;
+                let align = if remaining >= pair_stride as u64 {
+                    pair_stride
+                } else {
+                    ch
+                };
+                let want = (CHUNK_FRAMES_PER_CHANNEL * ch) as u64;
+                let to_read = want.min(remaining) as usize;
+                let aligned = to_read - (to_read % align);
+                if aligned == 0 {
+                    return Ok(false);
+                }
+                out.resize(aligned, 0);
+                let n = read_full_or_eof(&mut self.file, out)?;
+                if n == 0 {
+                    out.clear();
+                    return Ok(false);
+                }
+                let rem = n % align;
+                if rem != 0 {
+                    let _ = self.file.seek(SeekFrom::Current(-(rem as i64)));
+                }
+                out.truncate(n - rem);
+                if out.is_empty() {
+                    return Ok(false);
+                }
+                self.bytes_read += out.len() as u64;
+                self.samples_remaining = self
+                    .samples_remaining
+                    .saturating_sub((out.len() as u64 / ch as u64) * 8);
+                Ok(true)
+            }
+        }
     }
 }
 
@@ -207,101 +312,22 @@ impl AudioDecoder for DsdDecoder {
     }
 
     fn next_chunk(&mut self) -> CoreResult<Option<DecodedChunk>> {
-        let remaining = self.data_len.saturating_sub(self.bytes_read);
-        if remaining == 0 || self.samples_remaining == 0 {
-            return Ok(None);
+        let mut out = Vec::new();
+        if self.decode_into(&mut out)? {
+            Ok(Some(DecodedChunk::DsdBytes(out)))
+        } else {
+            Ok(None)
         }
-        let ch = self.format.channels as usize;
+    }
 
-        match self.container {
-            DsdContainer::Dsf {
-                block_size_per_channel,
-                lsb_first,
-            } => {
-                let raw_block = block_size_per_channel * ch;
-                let to_read = (raw_block as u64).min(remaining) as usize;
-                let mut block = vec![0u8; to_read];
-                let n = read_full_or_eof(&mut self.file, &mut block)?;
-                if n == 0 {
-                    return Ok(None);
-                }
-                self.bytes_read += n as u64;
-                // Avoid out-of-bounds panic on short/truncated DSF tail blocks.
-                let (per_ch, stride) = if n >= raw_block {
-                    (block_size_per_channel, block_size_per_channel)
-                } else {
-                    let pc = n / ch;
-                    (pc, pc)
-                };
-                if per_ch == 0 {
-                    return Ok(None);
-                }
-                // Trim Sony DSF trailing 0x00 block padding using `sample_count` (0x00 is full-scale -1.0 DC in DSD).
-                let full_valid_bytes = (self.samples_remaining / 8) as usize;
-                let rem_bits = (self.samples_remaining % 8) as u32;
-                let needed_bytes = full_valid_bytes + usize::from(rem_bits > 0);
-                let valid_per_ch = per_ch.min(needed_bytes);
-                if valid_per_ch == 0 {
-                    self.samples_remaining = 0;
-                    return Ok(None);
-                }
-                let mut interleaved = Vec::with_capacity(valid_per_ch * ch);
-                for i in 0..valid_per_ch {
-                    for c in 0..ch {
-                        let mut byte = block[c * stride + i];
-                        if lsb_first {
-                            byte = byte.reverse_bits();
-                        }
-                        if rem_bits > 0 && i == full_valid_bytes {
-                            // Mask unused trailing bits with DSD silence pattern (0x69) in MSB-first order.
-                            let valid_mask: u8 = !((1u8 << (8 - rem_bits)) - 1);
-                            byte = (byte & valid_mask) | (0x69u8 & !valid_mask);
-                        }
-                        interleaved.push(byte);
-                    }
-                }
-                if valid_per_ch == needed_bytes && rem_bits > 0 {
-                    self.samples_remaining = 0;
-                } else {
-                    self.samples_remaining = self
-                        .samples_remaining
-                        .saturating_sub(valid_per_ch as u64 * 8);
-                }
-                Ok(Some(DecodedChunk::DsdBytes(interleaved)))
-            }
-            DsdContainer::Dff => {
-                let pair_stride = ch * 2;
-                let align = if remaining >= pair_stride as u64 {
-                    pair_stride
-                } else {
-                    ch
-                };
-                let want = (CHUNK_FRAMES_PER_CHANNEL * ch) as u64;
-                let to_read = want.min(remaining) as usize;
-                let aligned = to_read - (to_read % align);
-                if aligned == 0 {
-                    return Ok(None);
-                }
-                let mut buf = vec![0u8; aligned];
-                let n = read_full_or_eof(&mut self.file, &mut buf)?;
-                if n == 0 {
-                    return Ok(None);
-                }
-                let rem = n % align;
-                if rem != 0 {
-                    let _ = self.file.seek(SeekFrom::Current(-(rem as i64)));
-                }
-                buf.truncate(n - rem);
-                if buf.is_empty() {
-                    return Ok(None);
-                }
-                self.bytes_read += buf.len() as u64;
-                self.samples_remaining = self
-                    .samples_remaining
-                    .saturating_sub((buf.len() as u64 / ch as u64) * 8);
-                Ok(Some(DecodedChunk::DsdBytes(buf)))
-            }
+    fn next_chunk_into(&mut self, buf: &mut DecodedChunk) -> CoreResult<bool> {
+        if !matches!(buf, DecodedChunk::DsdBytes(_)) {
+            *buf = DecodedChunk::DsdBytes(Vec::new());
         }
+        let DecodedChunk::DsdBytes(out) = buf else {
+            unreachable!();
+        };
+        self.decode_into(out)
     }
 
     fn seek(&mut self, position_secs: f64) -> CoreResult<()> {

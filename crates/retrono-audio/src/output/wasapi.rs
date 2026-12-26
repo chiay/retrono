@@ -253,10 +253,15 @@ impl WasapiBackend {
         let marker: u32 = if self.dop_pad_toggle { 0xFA } else { 0x05 };
         self.dop_pad_toggle = !self.dop_pad_toggle;
         let word = (((marker << 16) | 0x6969) << 8) as i32;
-        for c in 0..self.channels {
-            let offset = (dst_frame * self.channels + c) * self.bytes_per_sample;
-            self.pack_sample_into(word, offset);
-        }
+        let start = dst_frame * self.channels * self.bytes_per_sample;
+        let end = start + self.channels * self.bytes_per_sample;
+        pack_sample_repeated(
+            word,
+            &mut self.staging[start..end],
+            self.is_float,
+            self.bytes_per_sample,
+            self.valid_bits,
+        );
     }
 
     fn fill_period_tail_silence(&mut self, from_frame: usize, total_frames: usize) {
@@ -270,33 +275,149 @@ impl WasapiBackend {
             self.staging[start..end].fill(0);
         }
     }
+}
 
-    fn pack_sample_into(&mut self, sample: i32, out_offset: usize) {
-        let dst = &mut self.staging[out_offset..out_offset + self.bytes_per_sample];
-        if self.is_float && self.bytes_per_sample == 4 {
-            let f = (sample as f64 / (i32::MAX as f64 + 1.0)) as f32;
-            dst.copy_from_slice(&f.to_le_bytes());
-            return;
+fn pack_sample_repeated(
+    sample: i32,
+    dst: &mut [u8],
+    is_float: bool,
+    bytes_per_sample: usize,
+    valid_bits: u16,
+) {
+    if is_float && bytes_per_sample == 4 {
+        let bytes = ((sample as f64 / (i32::MAX as f64 + 1.0)) as f32).to_le_bytes();
+        for chunk in dst.chunks_exact_mut(4) {
+            chunk.copy_from_slice(&bytes);
         }
-        match self.bytes_per_sample {
-            2 => {
-                let s = (sample >> 16) as i16;
-                dst.copy_from_slice(&s.to_le_bytes());
+        return;
+    }
+    match bytes_per_sample {
+        2 => {
+            let bytes = ((sample >> 16) as i16).to_le_bytes();
+            for chunk in dst.chunks_exact_mut(2) {
+                chunk.copy_from_slice(&bytes);
             }
-            3 => {
-                let b = sample.to_le_bytes();
-                dst.copy_from_slice(&b[1..4]);
-            }
-            4 => {
-                let s = if self.valid_bits == 24 {
-                    sample & !0xFF
-                } else {
-                    sample
-                };
-                dst.copy_from_slice(&s.to_le_bytes());
-            }
-            _ => dst.fill(0),
         }
+        3 => {
+            let b = sample.to_le_bytes();
+            for chunk in dst.chunks_exact_mut(3) {
+                chunk.copy_from_slice(&b[1..4]);
+            }
+        }
+        4 => {
+            let s = if valid_bits == 24 { sample & !0xFF } else { sample };
+            let bytes = s.to_le_bytes();
+            for chunk in dst.chunks_exact_mut(4) {
+                chunk.copy_from_slice(&bytes);
+            }
+        }
+        _ => dst.fill(0),
+    }
+}
+
+/// Hoist format dispatch outside the WASAPI frame/channel pack loop.
+fn pack_samples_i32(
+    samples: &[i32],
+    in_ch: usize,
+    out_ch: usize,
+    frames: usize,
+    dst: &mut [u8],
+    is_float: bool,
+    bytes_per_sample: usize,
+    valid_bits: u16,
+) {
+    if is_float && bytes_per_sample == 4 {
+        let scale = 1.0 / (i32::MAX as f64 + 1.0);
+        if in_ch == out_ch {
+            for (&s, out) in samples[..frames * in_ch].iter().zip(dst.chunks_exact_mut(4)) {
+                out.copy_from_slice(&((s as f64 * scale) as f32).to_le_bytes());
+            }
+        } else {
+            let mut pos = 0usize;
+            for f in 0..frames {
+                let row = f * in_ch;
+                for c in 0..out_ch {
+                    let s = if c < in_ch { samples[row + c] } else { 0 };
+                    dst[pos..pos + 4].copy_from_slice(&((s as f64 * scale) as f32).to_le_bytes());
+                    pos += 4;
+                }
+            }
+        }
+        return;
+    }
+
+    match (bytes_per_sample, valid_bits) {
+        (2, _) => {
+            if in_ch == out_ch {
+                for (&s, out) in samples[..frames * in_ch].iter().zip(dst.chunks_exact_mut(2)) {
+                    out.copy_from_slice(&((s >> 16) as i16).to_le_bytes());
+                }
+            } else {
+                let mut pos = 0usize;
+                for f in 0..frames {
+                    let row = f * in_ch;
+                    for c in 0..out_ch {
+                        let s = if c < in_ch { samples[row + c] } else { 0 };
+                        dst[pos..pos + 2].copy_from_slice(&((s >> 16) as i16).to_le_bytes());
+                        pos += 2;
+                    }
+                }
+            }
+        }
+        (3, _) => {
+            if in_ch == out_ch {
+                for (&s, out) in samples[..frames * in_ch].iter().zip(dst.chunks_exact_mut(3)) {
+                    let b = s.to_le_bytes();
+                    out.copy_from_slice(&b[1..4]);
+                }
+            } else {
+                let mut pos = 0usize;
+                for f in 0..frames {
+                    let row = f * in_ch;
+                    for c in 0..out_ch {
+                        let s = if c < in_ch { samples[row + c] } else { 0 };
+                        let b = s.to_le_bytes();
+                        dst[pos..pos + 3].copy_from_slice(&b[1..4]);
+                        pos += 3;
+                    }
+                }
+            }
+        }
+        (4, 24) => {
+            if in_ch == out_ch {
+                for (&s, out) in samples[..frames * in_ch].iter().zip(dst.chunks_exact_mut(4)) {
+                    out.copy_from_slice(&(s & !0xFF).to_le_bytes());
+                }
+            } else {
+                let mut pos = 0usize;
+                for f in 0..frames {
+                    let row = f * in_ch;
+                    for c in 0..out_ch {
+                        let s = if c < in_ch { samples[row + c] } else { 0 };
+                        dst[pos..pos + 4].copy_from_slice(&(s & !0xFF).to_le_bytes());
+                        pos += 4;
+                    }
+                }
+            }
+        }
+        (4, _) => {
+            if in_ch == out_ch {
+                for (&s, out) in samples[..frames * in_ch].iter().zip(dst.chunks_exact_mut(4)) {
+                    out.copy_from_slice(&s.to_le_bytes());
+                }
+            } else {
+                let mut pos = 0usize;
+                for f in 0..frames {
+                    let row = f * in_ch;
+                    for c in 0..out_ch {
+                        let s = if c < in_ch { samples[row + c] } else { 0 };
+                        dst[pos..pos + 4].copy_from_slice(&s.to_le_bytes());
+                        pos += 4;
+                    }
+                }
+            }
+        }
+        _ => dst[..frames * out_ch * bytes_per_sample].fill(0),
     }
 }
 
@@ -462,19 +583,26 @@ impl retrono_core::OutputBackend for WasapiBackend {
             }
             let take = in_frames.min(self.buf_frames - self.pending_frames);
             let base_frame = self.pending_frames;
-            for f in 0..take {
-                if self.is_dop {
+            if self.is_dop {
+                for f in 0..take {
                     let top = ((samples[f * in_ch] as u32) >> 24) as u8;
                     if top == 0x05 || top == 0xFA {
                         self.dop_pad_toggle = top == 0x05;
                     }
                 }
-                for c in 0..self.channels {
-                    let s = if c < in_ch { samples[f * in_ch + c] } else { 0 };
-                    let offset = ((base_frame + f) * self.channels + c) * self.bytes_per_sample;
-                    self.pack_sample_into(s, offset);
-                }
             }
+            let dst_start = base_frame * self.channels * self.bytes_per_sample;
+            let dst_end = (base_frame + take) * self.channels * self.bytes_per_sample;
+            pack_samples_i32(
+                samples,
+                in_ch,
+                self.channels,
+                take,
+                &mut self.staging[dst_start..dst_end],
+                self.is_float,
+                self.bytes_per_sample,
+                self.valid_bits,
+            );
             self.pending_frames += take;
             if self.pending_frames == self.buf_frames {
                 let waited = self
@@ -519,13 +647,16 @@ impl retrono_core::OutputBackend for WasapiBackend {
             return Ok(0);
         }
 
-        for f in 0..frames {
-            for c in 0..self.channels {
-                let s = if c < in_ch { samples[f * in_ch + c] } else { 0 };
-                let offset = (f * self.channels + c) * self.bytes_per_sample;
-                self.pack_sample_into(s, offset);
-            }
-        }
+        pack_samples_i32(
+            samples,
+            in_ch,
+            self.channels,
+            frames,
+            &mut self.staging[..byte_len],
+            self.is_float,
+            self.bytes_per_sample,
+            self.valid_bits,
+        );
         if let Some(render) = self.render.as_ref() {
             render
                 .write_to_device(&self.staging[..byte_len], None)
@@ -618,10 +749,16 @@ mod tests {
         // Stage 2 frames, then pad remaining 2 frames with DoP silence (0x056969 / 0xFA6969).
         let s0 = ((0x051122u32) << 8) as i32;
         let s1 = ((0xFA3344u32) << 8) as i32;
-        backend.pack_sample_into(s0, 0);
-        backend.pack_sample_into(s0, 4);
-        backend.pack_sample_into(s1, 8);
-        backend.pack_sample_into(s1, 12);
+        pack_samples_i32(
+            &[s0, s0, s1, s1],
+            2,
+            2,
+            2,
+            &mut backend.staging[0..16],
+            false,
+            4,
+            24,
+        );
         backend.fill_period_tail_silence(2, 4);
 
         let f2 = i32::from_le_bytes(backend.staging[16..20].try_into().unwrap()) as u32;

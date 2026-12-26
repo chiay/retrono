@@ -1103,56 +1103,7 @@ impl CoreRuntime {
         let _ = std::thread::Builder::new()
             .name("retrono-analyze".into())
             .spawn(move || {
-                let pending = db.list_unanalyzed_tracks(500).unwrap_or_default();
-                let total = pending.len() as u64;
-                if total == 0 {
-                    flag.store(false, Ordering::Release);
-                    let _ = tx.send(CoreEvent::AnalysisProgress {
-                        analyzing: false,
-                        analyzed: 0,
-                        total: 0,
-                    });
-                    return;
-                }
-                let _ = tx.send(CoreEvent::AnalysisProgress {
-                    analyzing: true,
-                    analyzed: 0,
-                    total,
-                });
-
-                let mut touched_albums = HashSet::new();
-                let mut done = 0u64;
-                for (track_id, album_id, path) in pending {
-                    if let Ok(a) = retrono_library::analysis::analyze_file(track_id, &path) {
-                        if db.save_analysis(a).is_ok() {
-                            resolver.invalidate(&path);
-                            touched_albums.insert(album_id);
-                        }
-                    }
-                    done += 1;
-                    if done % 4 == 0 || done == total {
-                        let _ = tx.send(CoreEvent::AnalysisProgress {
-                            analyzing: true,
-                            analyzed: done,
-                            total,
-                        });
-                    }
-                }
-
-                for album_id in touched_albums {
-                    if let Ok(values) = db.album_track_lufs(album_id) {
-                        if let Some(album_lufs) = compute_album_lufs(&values) {
-                            let _ = db.update_album_lufs(album_id, album_lufs);
-                        }
-                    }
-                }
-
-                flag.store(false, Ordering::Release);
-                let _ = tx.send(CoreEvent::AnalysisProgress {
-                    analyzing: false,
-                    analyzed: done,
-                    total,
-                });
+                run_analysis_worker(db, resolver, tx, flag);
             });
     }
 
@@ -1271,46 +1222,7 @@ impl CoreRuntime {
 
                 // Trigger background loudness/waveform analysis after scanning completes.
                 if !analyzing.swap(true, Ordering::AcqRel) {
-                    let items = db.list_unanalyzed_tracks(500).unwrap_or_default();
-                    let total = items.len() as u64;
-                    if total > 0 {
-                        let _ = tx.send(CoreEvent::AnalysisProgress {
-                            analyzing: true,
-                            analyzed: 0,
-                            total,
-                        });
-                        let mut touched = HashSet::new();
-                        let mut done = 0u64;
-                        for (tid, aid, p) in items {
-                            if let Ok(a) = retrono_library::analysis::analyze_file(tid, &p) {
-                                if db.save_analysis(a).is_ok() {
-                                    resolver.invalidate(&p);
-                                    touched.insert(aid);
-                                }
-                            }
-                            done += 1;
-                            if done % 4 == 0 || done == total {
-                                let _ = tx.send(CoreEvent::AnalysisProgress {
-                                    analyzing: true,
-                                    analyzed: done,
-                                    total,
-                                });
-                            }
-                        }
-                        for aid in touched {
-                            if let Ok(vals) = db.album_track_lufs(aid) {
-                                if let Some(al) = compute_album_lufs(&vals) {
-                                    let _ = db.update_album_lufs(aid, al);
-                                }
-                            }
-                        }
-                        let _ = tx.send(CoreEvent::AnalysisProgress {
-                            analyzing: false,
-                            analyzed: done,
-                            total,
-                        });
-                    }
-                    analyzing.store(false, Ordering::Release);
+                    run_analysis_worker(db, resolver, tx, analyzing);
                 }
             });
     }
@@ -1385,16 +1297,15 @@ impl CoreRuntime {
                     paths.push(c);
                 }
                 paths.extend(up);
+                let id_map = self
+                    .library
+                    .db()
+                    .track_ids_by_paths(&paths)
+                    .unwrap_or_default();
                 let items: Vec<(Option<i64>, PathBuf)> = paths
                     .into_iter()
                     .map(|p| {
-                        let tid = self
-                            .library
-                            .db()
-                            .track_info_by_path(&p)
-                            .ok()
-                            .flatten()
-                            .and_then(|e| e.track_id);
+                        let tid = id_map.get(p.to_string_lossy().as_ref()).copied();
                         (tid, p)
                     })
                     .collect();
@@ -2068,6 +1979,141 @@ impl CoreRuntime {
             }
         }
     }
+}
+
+fn run_analysis_worker(
+    db: SqliteStore,
+    resolver: TrackMetaResolver,
+    tx: flume::Sender<CoreEvent>,
+    flag: Arc<AtomicBool>,
+) {
+    const FETCH_BATCH: usize = 256;
+    const COMMIT_BATCH: usize = 48;
+
+    let total = db.count_unanalyzed_tracks().unwrap_or(0);
+    if total == 0 {
+        flag.store(false, Ordering::Release);
+        let _ = tx.send(CoreEvent::AnalysisProgress {
+            analyzing: false,
+            analyzed: 0,
+            total: 0,
+        });
+        return;
+    }
+
+    let _ = tx.send(CoreEvent::AnalysisProgress {
+        analyzing: true,
+        analyzed: 0,
+        total,
+    });
+
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .saturating_sub(2)
+        .clamp(1, 4);
+
+    let mut failed_ids: HashSet<i64> = HashSet::new();
+    let mut touched_albums: HashSet<i64> = HashSet::new();
+    let mut done = 0u64;
+
+    loop {
+        let raw = db
+            .list_unanalyzed_tracks(FETCH_BATCH + failed_ids.len())
+            .unwrap_or_default();
+        let batch: Vec<(i64, i64, PathBuf)> = raw
+            .into_iter()
+            .filter(|(tid, _, _)| !failed_ids.contains(tid))
+            .take(FETCH_BATCH)
+            .collect();
+        if batch.is_empty() {
+            break;
+        }
+
+        let work_idx = std::sync::atomic::AtomicUsize::new(0);
+        let (res_tx, res_rx) = flume::bounded::<(i64, i64, PathBuf, Option<retrono_core::TrackAnalysis>)>(workers * 4);
+        let batch_ref = &batch;
+        let idx_ref = &work_idx;
+
+        std::thread::scope(|s| {
+            let n_threads = workers.min(batch_ref.len());
+            for _ in 0..n_threads {
+                let r_tx = res_tx.clone();
+                s.spawn(move || {
+                    let mut analyzer = retrono_library::analysis::TrackAnalyzer::new();
+                    loop {
+                        let i = idx_ref.fetch_add(1, Ordering::Relaxed);
+                        let Some((tid, aid, path)) = batch_ref.get(i) else {
+                            break;
+                        };
+                        let res = analyzer.analyze_file(*tid, path).ok();
+                        if r_tx.send((*tid, *aid, path.clone(), res)).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+            drop(res_tx);
+
+            let mut commit_buf: Vec<retrono_core::TrackAnalysis> = Vec::with_capacity(COMMIT_BATCH);
+            let mut commit_paths: Vec<PathBuf> = Vec::with_capacity(COMMIT_BATCH);
+            for (tid, aid, path, res) in res_rx {
+                match res {
+                    Some(a) => {
+                        commit_buf.push(a);
+                        commit_paths.push(path);
+                        touched_albums.insert(aid);
+                    }
+                    None => {
+                        failed_ids.insert(tid);
+                    }
+                }
+                done += 1;
+                if commit_buf.len() >= COMMIT_BATCH {
+                    if db.save_analysis_batch(std::mem::take(&mut commit_buf)).is_ok() {
+                        for p in commit_paths.drain(..) {
+                            resolver.invalidate(&p);
+                        }
+                    } else {
+                        commit_paths.clear();
+                    }
+                    let _ = tx.send(CoreEvent::AnalysisProgress {
+                        analyzing: true,
+                        analyzed: done.min(total),
+                        total,
+                    });
+                } else if done % 8 == 0 || done >= total {
+                    let _ = tx.send(CoreEvent::AnalysisProgress {
+                        analyzing: true,
+                        analyzed: done.min(total),
+                        total,
+                    });
+                }
+            }
+            if !commit_buf.is_empty() {
+                if db.save_analysis_batch(commit_buf).is_ok() {
+                    for p in commit_paths {
+                        resolver.invalidate(&p);
+                    }
+                }
+            }
+        });
+    }
+
+    for album_id in touched_albums {
+        if let Ok(values) = db.album_track_lufs(album_id) {
+            if let Some(album_lufs) = compute_album_lufs(&values) {
+                let _ = db.update_album_lufs(album_id, album_lufs);
+            }
+        }
+    }
+
+    flag.store(false, Ordering::Release);
+    let _ = tx.send(CoreEvent::AnalysisProgress {
+        analyzing: false,
+        analyzed: done.min(total),
+        total,
+    });
 }
 
 async fn fetch_mb_album_candidates(

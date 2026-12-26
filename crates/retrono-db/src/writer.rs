@@ -26,6 +26,7 @@ pub enum WriteOp {
         ack: flume::Sender<CoreResult<()>>,
     },
     SaveAnalysis(TrackAnalysis, flume::Sender<CoreResult<()>>),
+    SaveAnalysisBatch(Vec<TrackAnalysis>, flume::Sender<CoreResult<()>>),
     UpdateAlbumLufs {
         album_id: i64,
         album_lufs: f64,
@@ -193,6 +194,9 @@ pub fn apply_op(conn: &mut Connection, op: WriteOp) {
         }
         WriteOp::SaveAnalysis(analysis, ack) => {
             let _ = ack.send(save_analysis(conn, &analysis));
+        }
+        WriteOp::SaveAnalysisBatch(batch, ack) => {
+            let _ = ack.send(save_analysis_batch(conn, &batch));
         }
         WriteOp::UpdateAlbumLufs {
             album_id,
@@ -915,7 +919,9 @@ fn prune_missing(
 
     let tx = conn.transaction().map_err(db_err)?;
     for p in &missing {
-        tx.execute("DELETE FROM files WHERE path = ?1", params![p])
+        tx.prepare_cached("DELETE FROM files WHERE path = ?1")
+            .map_err(db_err)?
+            .execute(params![p])
             .map_err(db_err)?;
     }
     cleanup_orphans(&tx)?;
@@ -995,8 +1001,7 @@ fn cleanup_orphans(tx: &Connection) -> CoreResult<()> {
     Ok(())
 }
 
-fn save_analysis(conn: &mut Connection, a: &TrackAnalysis) -> CoreResult<()> {
-    let tx = conn.transaction().map_err(db_err)?;
+fn save_analysis_one(tx: &Connection, a: &TrackAnalysis) -> CoreResult<()> {
     tx.prepare_cached(
         "INSERT INTO audio_analysis (track_id, lufs_integrated, album_lufs, true_peak_db, dynamic_range, silence_start_ms, silence_end_ms, waveform_blob)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
@@ -1041,7 +1046,23 @@ fn save_analysis(conn: &mut Connection, a: &TrackAnalysis) -> CoreResult<()> {
         .map_err(db_err)?
         .execute(params![a.dynamic_range, a.track_id])
         .map_err(db_err)?;
+    Ok(())
+}
 
+fn save_analysis(conn: &mut Connection, a: &TrackAnalysis) -> CoreResult<()> {
+    let tx = conn.transaction().map_err(db_err)?;
+    save_analysis_one(&tx, a)?;
+    tx.commit().map_err(db_err)
+}
+
+fn save_analysis_batch(conn: &mut Connection, batch: &[TrackAnalysis]) -> CoreResult<()> {
+    if batch.is_empty() {
+        return Ok(());
+    }
+    let tx = conn.transaction().map_err(db_err)?;
+    for a in batch {
+        save_analysis_one(&tx, a)?;
+    }
     tx.commit().map_err(db_err)
 }
 
