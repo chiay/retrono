@@ -1,8 +1,8 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <Package
-    Name="Retrono 0.1.2-alpha"
+    Name="Retrono 0.1.3-alpha"
     Manufacturer="Retrono Open-Source Project"
-    Version="0.1.2"
+    Version="0.1.3"
     UpgradeCode="{A7D8C5B1-4E92-4F6D-8B23-9E1C7A5402F8}"
     Scope="perMachine">
     <MajorUpgrade

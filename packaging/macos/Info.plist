@@ -9,9 +9,9 @@
   <key>CFBundleIdentifier</key>
   <string>org.retrono.Retrono</string>
   <key>CFBundleVersion</key>
-  <string>0.1.2</string>
+  <string>0.1.3</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.1.2-alpha</string>
+  <string>0.1.3-alpha</string>
   <key>CFBundleExecutable</key>
   <string>retrono</string>
   <key>CFBundleIconFile</key>
