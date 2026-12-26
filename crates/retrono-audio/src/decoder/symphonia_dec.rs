@@ -47,6 +47,32 @@ impl SymphoniaDecoder {
         if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
             hint.with_extension(ext);
         }
+        Self::open_media_source(mss, hint, path)
+    }
+
+    pub fn open_reader(
+        reader: Box<dyn std::io::Read + Send + Sync>,
+        hint_ext: Option<&str>,
+        mime_type: Option<&str>,
+        path_hint: &Path,
+    ) -> CoreResult<Self> {
+        let source = symphonia::core::io::ReadOnlySource::new(reader);
+        let mss = MediaSourceStream::new(Box::new(source), Default::default());
+        let mut hint = Hint::new();
+        if let Some(ext) = hint_ext.filter(|s| !s.is_empty()) {
+            hint.with_extension(ext);
+        }
+        if let Some(mime) = mime_type.filter(|s| !s.is_empty()) {
+            hint.mime_type(mime);
+        }
+        Self::open_media_source(mss, hint, path_hint)
+    }
+
+    fn open_media_source(
+        mss: MediaSourceStream<'static>,
+        hint: Hint,
+        path: &Path,
+    ) -> CoreResult<Self> {
 
         let reader = symphonia::default::get_probe()
             .probe(
@@ -300,5 +326,64 @@ impl AudioDecoder for SymphoniaDecoder {
             delta_ticks
         };
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SymphoniaDecoder;
+    use retrono_core::{AudioDecoder, DecodedChunk};
+    use std::io::Cursor;
+    use std::path::Path;
+
+    fn make_pcm16_wav(frames: usize, sample_rate: u32) -> Vec<u8> {
+        let channels: u16 = 2;
+        let bits: u16 = 16;
+        let byte_rate = sample_rate * channels as u32 * (bits as u32 / 8);
+        let block_align = channels * (bits / 8);
+        let data_len = (frames * block_align as usize) as u32;
+        let mut buf = Vec::with_capacity(44 + data_len as usize);
+        buf.extend_from_slice(b"RIFF");
+        buf.extend_from_slice(&(36 + data_len).to_le_bytes());
+        buf.extend_from_slice(b"WAVE");
+        buf.extend_from_slice(b"fmt ");
+        buf.extend_from_slice(&16u32.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&channels.to_le_bytes());
+        buf.extend_from_slice(&sample_rate.to_le_bytes());
+        buf.extend_from_slice(&byte_rate.to_le_bytes());
+        buf.extend_from_slice(&block_align.to_le_bytes());
+        buf.extend_from_slice(&bits.to_le_bytes());
+        buf.extend_from_slice(b"data");
+        buf.extend_from_slice(&data_len.to_le_bytes());
+        for i in 0..frames {
+            let s = ((i as f32 * 0.1).sin() * 12000.0) as i16;
+            buf.extend_from_slice(&s.to_le_bytes());
+            buf.extend_from_slice(&(-s).to_le_bytes());
+        }
+        buf
+    }
+
+    #[test]
+    fn open_reader_decodes_non_seekable_wav_stream() {
+        let wav = make_pcm16_wav(1024, 44_100);
+        let mut dec = SymphoniaDecoder::open_reader(
+            Box::new(Cursor::new(wav)),
+            Some("wav"),
+            Some("audio/wav"),
+            Path::new("radio://test"),
+        )
+        .expect("open_reader should probe WAV stream");
+        assert_eq!(dec.format().sample_rate, 44_100);
+        assert_eq!(dec.format().channels, 2);
+        let mut decoded_samples = 0usize;
+        while let Some(chunk) = dec.next_chunk().expect("decode chunk") {
+            match chunk {
+                DecodedChunk::PcmI32(v) => decoded_samples += v.len(),
+                DecodedChunk::PcmF64(v) => decoded_samples += v.len(),
+                DecodedChunk::DsdBytes { .. } => {}
+            }
+        }
+        assert_eq!(decoded_samples, 2048);
     }
 }

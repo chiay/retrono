@@ -2,6 +2,20 @@ use crate::{icons::icon, theme::Palette};
 use gpui_kit::{assets::IconName, prelude::FluentBuilder, *};
 use retrono_core::SignalPath;
 
+fn compute_card_height(stage_count: usize, has_footer: bool, max_height: f32) -> f32 {
+    let header_h = 36.0;
+    let footer_h = if has_footer { 36.0 } else { 0.0 };
+    let stages_h = if stage_count == 0 {
+        44.0
+    } else {
+        stage_count as f32 * 48.0 + stage_count.saturating_sub(1) as f32 * 8.0
+    };
+    let padding = 44.0;
+    (header_h + footer_h + stages_h + padding)
+        .min(max_height)
+        .max(160.0_f32.min(max_height))
+}
+
 pub fn render_signal_path_popover(
     path: &SignalPath,
     max_width: f32,
@@ -11,6 +25,8 @@ pub fn render_signal_path_popover(
 ) -> impl IntoElement {
     let overall = path.overall_quality();
     let badge_color = palette.signal_color(overall);
+    let has_footer = path.processing_speed.is_some() || path.clipping;
+    let card_h = compute_card_height(path.stages.len(), has_footer, max_height);
 
     let mut body = div()
         .id("sp-body")
@@ -23,6 +39,7 @@ pub fn render_signal_path_popover(
     if path.stages.is_empty() {
         body = body.child(
             div()
+                .flex_shrink_0()
                 .text_xs()
                 .text_color(palette.text_secondary)
                 .child("No active audio stream. Open a local audio file to inspect the signal path."),
@@ -33,6 +50,7 @@ pub fn render_signal_path_popover(
             body = body.child(
                 div()
                     .flex()
+                    .flex_shrink_0()
                     .items_start()
                     .gap_2p5()
                     .child(
@@ -77,7 +95,7 @@ pub fn render_signal_path_popover(
 
     div()
         .w(px(max_width))
-        .max_h(px(max_height))
+        .h(px(card_h))
         .overflow_hidden()
         .occlude()
         .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
@@ -86,15 +104,17 @@ pub fn render_signal_path_popover(
         .on_scroll(|_, _, cx| cx.stop_propagation())
         .p_4()
         .rounded_lg()
+        .shadow_xl()
         .bg(palette.bg_surface)
         .border_1()
-        .border_color(palette.border_subtle)
+        .border_color(palette.border_popover)
         .flex()
         .flex_col()
         .gap_3()
         .child(
             div()
                 .flex()
+                .flex_shrink_0()
                 .items_center()
                 .justify_between()
                 .child(
@@ -127,8 +147,9 @@ pub fn render_signal_path_popover(
                 ),
         )
         .child(body)
-        .when(path.processing_speed.is_some() || path.clipping, |el| {
+        .when(has_footer, |el| {
             let mut footer = div()
+                .flex_shrink_0()
                 .pt_2()
                 .border_t_1()
                 .border_color(palette.border_subtle)
@@ -153,4 +174,18 @@ pub fn render_signal_path_popover(
             }
             el.child(footer)
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_card_height;
+
+    #[test]
+    fn card_height_clamps_and_never_collapses() {
+        assert_eq!(compute_card_height(0, false, 460.0), 160.0);
+        assert_eq!(compute_card_height(8, true, 430.0), 430.0);
+        assert!(compute_card_height(2, true, 460.0) > 160.0);
+        assert!(compute_card_height(2, true, 460.0) < 460.0);
+        assert_eq!(compute_card_height(0, false, 120.0), 120.0);
+    }
 }

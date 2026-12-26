@@ -60,6 +60,25 @@ impl TrackMetaResolver {
     }
 
     fn resolve(&self, path: &Path, fallback_title: &str) -> ResolvedTrack {
+        if let Some(name) = path.to_str().and_then(|s| s.strip_prefix("radio://")) {
+            let title = if name.is_empty() {
+                fallback_title.to_string()
+            } else {
+                name.to_string()
+            };
+            return ResolvedTrack {
+                track_id: None,
+                title,
+                artist: Some("Live Radio".into()),
+                album: None,
+                artwork_path: None,
+                lufs: None,
+                album_lufs: None,
+                true_peak_db: None,
+                dynamic_range: None,
+                waveform: Vec::new(),
+            };
+        }
         if let Some((cached_path, meta)) = self.cache.lock().unwrap().as_ref() {
             if cached_path == path {
                 return meta.clone();
@@ -230,6 +249,7 @@ struct CoreRuntime {
     zones_meta: Vec<ZoneMeta>,
     zone_engines: HashMap<String, AudioEngine>,
     playback_tx: flume::Sender<PlaybackState>,
+    radio_stream_tx: flume::Sender<(PathBuf, Box<dyn retrono_core::AudioDecoder>)>,
     library: LibraryManager,
     meta_resolver: TrackMetaResolver,
     active_profile_id: i64,
@@ -264,6 +284,7 @@ impl CoreRuntime {
         mode_label: String,
         evt_tx: flume::Sender<CoreEvent>,
         playback_tx: flume::Sender<PlaybackState>,
+        radio_stream_tx: flume::Sender<(PathBuf, Box<dyn retrono_core::AudioDecoder>)>,
         evt_bcast: broadcast::Sender<CoreEvent>,
     ) -> Self {
         let _ = std::fs::create_dir_all(&data_dir);
@@ -438,6 +459,7 @@ impl CoreRuntime {
             zones_meta: vec![local_zone],
             zone_engines: HashMap::new(),
             playback_tx,
+            radio_stream_tx,
             library,
             meta_resolver,
             active_profile_id,
@@ -757,6 +779,18 @@ impl CoreRuntime {
     }
 
     fn entry_for_path(&self, path: &Path) -> QueueEntry {
+        if let Some(name) = path.to_str().and_then(|s| s.strip_prefix("radio://")) {
+            return QueueEntry {
+                path: path.to_path_buf(),
+                track_id: None,
+                title: name.to_string(),
+                artist: "Live Radio".into(),
+                album: String::new(),
+                artwork_path: None,
+                duration_secs: 0.0,
+                format_badge: "STREAM".into(),
+            };
+        }
         if let Ok(Some(entry)) = self.library.db().track_info_by_path(path) {
             return entry;
         }
@@ -896,6 +930,9 @@ impl CoreRuntime {
             return;
         };
         let path = track.path.clone();
+        if path.to_str().is_some_and(|s| s.starts_with("radio://")) {
+            return;
+        }
         let is_new = {
             let mut last = self.last_logged_path.lock().unwrap();
             if last.as_ref() == Some(&path) {
@@ -1720,6 +1757,22 @@ impl CoreRuntime {
                     let _ = tx.send(CoreEvent::RadioDirectoryLoaded(stations));
                 });
             }
+            CoreCommand::PlayRadioStation(station) => {
+                let url = station.stream_url.trim().to_string();
+                if !(url.starts_with("http://") || url.starts_with("https://")) {
+                    self.emit(CoreEvent::Error(format!(
+                        "Unsupported radio stream URL: {url}"
+                    )));
+                    return;
+                }
+                let evt_tx = self.evt_tx.clone();
+                let stream_tx = self.radio_stream_tx.clone();
+                tokio::spawn(async move {
+                    if let Err(err) = start_radio_stream(station, stream_tx).await {
+                        let _ = evt_tx.send(CoreEvent::Error(format!("Radio stream failed: {err}")));
+                    }
+                });
+            }
             CoreCommand::AddCustomRadio { name, stream_url } => {
                 let st = RadioStation {
                     id: 0,
@@ -2148,6 +2201,8 @@ fn start_with_config(cfg: ServerConfig) -> CoreResult<HeadlessServer> {
 
             rt.block_on(async move {
                 let (playback_tx, playback_rx) = flume::bounded::<PlaybackState>(64);
+                let (radio_stream_tx, radio_stream_rx) =
+                    flume::bounded::<(PathBuf, Box<dyn retrono_core::AudioDecoder>)>(4);
                 let (evt_bcast, _) = broadcast::channel::<CoreEvent>(256);
                 let mut core = CoreRuntime::new(
                     cfg.data_dir,
@@ -2156,6 +2211,7 @@ fn start_with_config(cfg: ServerConfig) -> CoreResult<HeadlessServer> {
                     cfg.mode_label.clone(),
                     evt_tx_c.clone(),
                     playback_tx,
+                    radio_stream_tx,
                     evt_bcast.clone(),
                 );
 
@@ -2276,6 +2332,12 @@ fn start_with_config(cfg: ServerConfig) -> CoreResult<HeadlessServer> {
                                 core.emit(CoreEvent::PlaybackUpdated(state));
                             }
                         }
+                        rs = radio_stream_rx.recv_async() => {
+                            if let Ok((display_path, dec)) = rs {
+                                core.audio.open_stream(display_path, dec);
+                                core.emit_queue();
+                            }
+                        }
                         _ = tick.tick() => {
                             if let Some(ref srv) = orat_srv {
                                 let count = srv.connected_clients();
@@ -2326,6 +2388,167 @@ fn start_with_config(cfg: ServerConfig) -> CoreResult<HeadlessServer> {
         ws_rpc_addr,
         shutdown_tx,
     })
+}
+
+struct ChannelReader {
+    rx: flume::Receiver<Vec<u8>>,
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl std::io::Read for ChannelReader {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if self.pos >= self.buf.len() {
+            match self.rx.recv() {
+                Ok(chunk) => {
+                    self.buf = chunk;
+                    self.pos = 0;
+                }
+                Err(_) => return Ok(0),
+            }
+        }
+        let n = (self.buf.len() - self.pos).min(out.len());
+        out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+fn extract_playlist_url(body: &str) -> Option<String> {
+    for raw in body.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = line.split_once('=').and_then(|(k, v)| {
+            k.trim().to_ascii_lowercase().starts_with("file").then_some(v.trim())
+        }) {
+            if rest.starts_with("http://") || rest.starts_with("https://") {
+                return Some(rest.to_string());
+            }
+        } else if line.starts_with("http://") || line.starts_with("https://") {
+            return Some(line.to_string());
+        }
+    }
+    None
+}
+
+fn is_playlist_content_type(ct: &str) -> bool {
+    let lower = ct.to_ascii_lowercase();
+    lower.contains("mpegurl") || lower.contains("x-scpls")
+}
+
+fn is_playlist_url(url: &str) -> bool {
+    let path = url.split('?').next().unwrap_or(url).to_ascii_lowercase();
+    path.ends_with(".m3u") || path.ends_with(".m3u8") || path.ends_with(".pls")
+}
+
+fn ext_hint_from_codec(codec: &str, ct: &str) -> Option<&'static str> {
+    let c = codec.to_ascii_uppercase();
+    let ct_l = ct.to_ascii_lowercase();
+    if ct_l.contains("flac") || c.contains("FLAC") {
+        Some("flac")
+    } else if ct_l.contains("mpeg") || ct_l.contains("mp3") || c.contains("MP3") {
+        Some("mp3")
+    } else if ct_l.contains("ogg") || ct_l.contains("opus") || c.contains("OGG") || c.contains("OPUS") {
+        Some("ogg")
+    } else if ct_l.contains("aac") || ct_l.contains("mp4") || c.contains("AAC") {
+        Some("aac")
+    } else if ct_l.contains("wav") || c.contains("WAV") {
+        Some("wav")
+    } else {
+        None
+    }
+}
+
+async fn start_radio_stream(
+    station: RadioStation,
+    stream_tx: flume::Sender<(PathBuf, Box<dyn retrono_core::AudioDecoder>)>,
+) -> Result<(), String> {
+    let client = reqwest::Client::builder()
+        .user_agent("retrono/0.1 (https://github.com/chiay/retrono)")
+        .connect_timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let mut url = station.stream_url.trim().to_string();
+    let mut resp = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?
+        .error_for_status()
+        .map_err(|e| e.to_string())?;
+
+    let ct = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+
+    if is_playlist_url(&url) || is_playlist_content_type(&ct) {
+        let mut body = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+            body.extend_from_slice(&chunk);
+            if body.len() >= 64 * 1024 {
+                break;
+            }
+        }
+        let text = String::from_utf8_lossy(&body);
+        url = extract_playlist_url(&text)
+            .ok_or_else(|| "playlist contained no playable HTTP stream URL".to_string())?;
+        resp = client
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?
+            .error_for_status()
+            .map_err(|e| e.to_string())?;
+    }
+
+    let final_ct = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.split(';').next().unwrap_or(s).trim().to_string())
+        .filter(|s| !s.is_empty());
+    let ext_hint = ext_hint_from_codec(&station.codec, final_ct.as_deref().unwrap_or(""));
+
+    let (chunk_tx, chunk_rx) = flume::bounded::<Vec<u8>>(64);
+    tokio::spawn(async move {
+        while let Ok(Some(bytes)) = resp.chunk().await {
+            if bytes.is_empty() {
+                continue;
+            }
+            if chunk_tx.send_async(bytes.to_vec()).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let display_path = PathBuf::from(format!("radio://{}", station.name));
+    let probe_path = display_path.clone();
+    let dec = tokio::task::spawn_blocking(move || {
+        retrono_audio::decoder::symphonia_dec::SymphoniaDecoder::open_reader(
+            Box::new(ChannelReader {
+                rx: chunk_rx,
+                buf: Vec::new(),
+                pos: 0,
+            }),
+            ext_hint,
+            final_ct.as_deref(),
+            &probe_path,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+
+    stream_tx
+        .send_async((display_path, Box::new(dec)))
+        .await
+        .map_err(|_| "core runtime closed".to_string())
 }
 
 #[cfg(test)]
@@ -2737,6 +2960,8 @@ mod tests {
         write_1s_wav(&track3);
 
         let (playback_tx, _playback_rx) = flume::bounded::<PlaybackState>(64);
+        let (radio_stream_tx, _radio_stream_rx) =
+            flume::bounded::<(PathBuf, Box<dyn retrono_core::AudioDecoder>)>(4);
         let (evt_tx, _evt_rx) = flume::unbounded::<CoreEvent>();
         let (evt_bcast, _) = broadcast::channel::<CoreEvent>(64);
         let mut core = CoreRuntime::new(
@@ -2746,6 +2971,7 @@ mod tests {
             "Test".into(),
             evt_tx,
             playback_tx,
+            radio_stream_tx,
             evt_bcast,
         );
         core.transport.lock().unwrap().register_endpoint(retrono_core::NetworkEndpoint {

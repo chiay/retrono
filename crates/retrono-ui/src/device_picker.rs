@@ -81,8 +81,9 @@ pub fn render_device_picker(
             .as_deref()
             .is_some_and(|id| id.starts_with("asio:"));
 
+    let zones_max_h = if max_height < 480.0 { 68.0 } else { 120.0 };
     let zones_h = if zones.zones.len() > 1 {
-        (zones.zones.len() as f32 * 38.0 + 28.0).min(148.0)
+        (zones.zones.len() as f32 * 36.0 + 24.0).min(zones_max_h + 28.0)
     } else {
         0.0
     };
@@ -93,6 +94,7 @@ pub fn render_device_picker(
         + if multi_backend { 34.0 } else { 0.0 }
         + zones_h
         + if is_asio { 168.0 } else { 132.0 };
+    let outer_scroll = needs_outer_scroll(chrome_h, max_height);
     let list_content_h = (filtered.len().max(1) as f32 * 40.0 + 8.0).max(56.0);
     let card_h = (chrome_h + list_content_h).min(max_height).max(260.0);
 
@@ -145,7 +147,7 @@ pub fn render_device_picker(
             .flex()
             .flex_col()
             .flex_shrink_0()
-            .max_h(px(120.0))
+            .max_h(px(zones_max_h))
             .overflow_y_scroll()
             .gap_1();
         for (zi, z) in zones.zones.iter().enumerate() {
@@ -213,6 +215,7 @@ pub fn render_device_picker(
                             )
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .text_xs()
                                     .text_color(palette.text_secondary)
                                     .child(badge),
@@ -222,6 +225,7 @@ pub fn render_device_picker(
                         el.child(
                             div()
                                 .id(("zone-xfer", zi))
+                                .flex_shrink_0()
                                 .px_1p5()
                                 .py_0p5()
                                 .rounded_sm()
@@ -238,6 +242,7 @@ pub fn render_device_picker(
                         .child(if is_grouped {
                             div()
                                 .id(("zone-ungrp", zi))
+                                .flex_shrink_0()
                                 .px_1p5()
                                 .py_0p5()
                                 .rounded_sm()
@@ -251,6 +256,7 @@ pub fn render_device_picker(
                         } else {
                             div()
                                 .id(("zone-grp", zi))
+                                .flex_shrink_0()
                                 .px_1p5()
                                 .py_0p5()
                                 .rounded_sm()
@@ -294,8 +300,8 @@ pub fn render_device_picker(
         .id("dp-device-list")
         .flex()
         .flex_col()
-        .flex_1()
-        .min_h_0()
+        .when(outer_scroll, |el| el.h(px(140.0)).flex_shrink_0())
+        .when(!outer_scroll, |el| el.flex_1().min_h(px(96.0)))
         .w_full()
         .overflow_y_scroll()
         .gap_1()
@@ -589,7 +595,7 @@ pub fn render_device_picker(
                 .child(delay_row),
         );
 
-    div()
+    let card = div()
         .w(px(max_width))
         .h(px(card_h))
         .overflow_hidden()
@@ -600,9 +606,10 @@ pub fn render_device_picker(
         .on_scroll(|_, _, cx| cx.stop_propagation())
         .p_4()
         .rounded_lg()
+        .shadow_xl()
         .bg(palette.bg_surface)
         .border_1()
-        .border_color(palette.border_subtle)
+        .border_color(palette.border_popover)
         .flex()
         .flex_col()
         .gap_2p5()
@@ -636,10 +643,29 @@ pub fn render_device_picker(
                         .child(icon(IconName::X, 14.0, palette.text_secondary)),
                 ),
         )
-        .children(filter_bar)
-        .children(zones_section)
-        .child(list)
-        .child(footer)
+        .children(filter_bar);
+
+    if outer_scroll {
+        card.child(
+            div()
+                .id("dp-scroll-body")
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .gap_2p5()
+                .children(zones_section)
+                .child(list)
+                .child(footer),
+        )
+    } else {
+        card.children(zones_section).child(list).child(footer)
+    }
+}
+
+fn needs_outer_scroll(chrome_h: f32, max_height: f32) -> bool {
+    chrome_h + 96.0 > max_height
 }
 
 fn mode_btn(
@@ -666,4 +692,17 @@ fn mode_btn(
         })
         .on_click(move |_, w, cx| on_click(w, cx))
         .child(label)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::needs_outer_scroll;
+
+    #[test]
+    fn short_viewport_with_asio_and_zones_enables_outer_scroll() {
+        // ASIO (168) + multi-backend (34) + zones (96) + header (52) = 350; 350 + 96 = 446 > 430.
+        assert!(needs_outer_scroll(350.0, 430.0));
+        // Standard viewport without ASIO/zones: 184 + 96 = 280 <= 520.
+        assert!(!needs_outer_scroll(184.0, 520.0));
+    }
 }

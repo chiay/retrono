@@ -151,6 +151,7 @@ impl ActivePipeline {
             dsp_handle,
             on_update,
             None,
+            None,
             initial_seek_secs,
             start_paused,
         )
@@ -171,6 +172,7 @@ impl ActivePipeline {
         dsp_handle: DspHandle,
         on_update: Arc<dyn Fn(PlaybackState) + Send + Sync>,
         leveling_resolver: Option<LevelingResolver>,
+        initial_decoder: Option<Box<dyn AudioDecoder>>,
         initial_seek_secs: f64,
         start_paused: bool,
     ) -> Self {
@@ -243,6 +245,7 @@ impl ActivePipeline {
                     qstate_c,
                     on_update,
                     leveling_resolver,
+                    initial_decoder,
                     initial_seek_secs,
                 );
             })
@@ -668,6 +671,7 @@ fn run_pipeline(
     queue_state: Arc<Mutex<PipelineQueueState>>,
     on_update: Arc<dyn Fn(PlaybackState) + Send + Sync>,
     leveling_resolver: Option<LevelingResolver>,
+    mut initial_decoder: Option<Box<dyn AudioDecoder>>,
     mut pending_initial_seek_secs: f64,
 ) {
     let backend_name = backend.name();
@@ -722,7 +726,9 @@ fn run_pipeline(
             Box<dyn AudioDecoder>,
             u64,
             Vec<f64>,
-        ) = if let Some((p, d, tail)) = preopened.take() {
+        ) = if let Some(d) = initial_decoder.take() {
+            (d, 0, Vec::new())
+        } else if let Some((p, d, tail)) = preopened.take() {
             current_path = p;
             (d, 0, tail)
         } else {

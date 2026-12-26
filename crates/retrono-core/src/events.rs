@@ -120,6 +120,7 @@ pub enum CoreCommand {
     },
     ToggleTrackFavorite(i64),
     SearchRadio(String),
+    PlayRadioStation(RadioStation),
     AddCustomRadio {
         name: String,
         stream_url: String,

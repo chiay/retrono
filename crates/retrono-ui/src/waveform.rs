@@ -15,6 +15,7 @@ pub fn render_waveform_seekbar(
     position_secs: f64,
     duration_secs: f64,
     height_px: f32,
+    tooltip_top_px: f32,
     palette: Palette,
     hover_ratio: Option<f32>,
     on_seek: impl Fn(f64, &mut Window, &mut App) + 'static,
@@ -149,18 +150,19 @@ pub fn render_waveform_seekbar(
         .child(cv)
         .children(hover_ratio.filter(|_| duration_secs > 0.0).map(|hr| {
             let secs = hr.clamp(0.0, 1.0) as f64 * duration_secs;
-            let pct = (hr.clamp(0.05, 0.95)) * 100.0;
+            let pct = (hr.clamp(0.12, 0.88)) * 100.0;
             div()
                 .absolute()
-                .top(px(-22.0))
+                .top(px(tooltip_top_px))
                 .left(relative(pct / 100.0))
                 .ml(px(-20.0))
                 .px_1p5()
                 .py_0p5()
                 .rounded_sm()
+                .shadow_md()
                 .bg(palette.bg_surface)
                 .border_1()
-                .border_color(palette.border_subtle)
+                .border_color(palette.border_popover)
                 .text_xs()
                 .text_color(palette.text_primary)
                 .child(fmt_time(secs))

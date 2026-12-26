@@ -305,6 +305,36 @@ impl AudioEngine {
             self.dsp_handle.clone(),
             self.on_update.clone(),
             self.leveling_resolver.clone(),
+            None,
+            0.0,
+            false,
+        ));
+    }
+
+    pub fn open_stream(&mut self, display_path: PathBuf, decoder: Box<dyn retrono_core::AudioDecoder>) {
+        if let Some(old) = self.pipeline.take() {
+            old.stop();
+        }
+        self.queue.clear();
+        self.unshuffled_queue = None;
+        self.current_path = Some(display_path.clone());
+        self.history.push(display_path.clone());
+        let backend = (self.backend_factory)();
+        self.pipeline = Some(ActivePipeline::spawn_full(
+            display_path,
+            VecDeque::new(),
+            self.history.clone(),
+            self.config.clone(),
+            backend,
+            self.volume,
+            self.muted,
+            0.0,
+            0.0,
+            false,
+            self.dsp_handle.clone(),
+            self.on_update.clone(),
+            None,
+            Some(decoder),
             0.0,
             false,
         ));
@@ -442,6 +472,7 @@ impl AudioEngine {
                 self.dsp_handle.clone(),
                 self.on_update.clone(),
                 self.leveling_resolver.clone(),
+                None,
                 snap.position_secs,
                 !snap.playing,
             ));

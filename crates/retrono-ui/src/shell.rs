@@ -3,7 +3,7 @@ use crate::{
     icons::icon,
     layout::LayoutMetrics,
     media_controls::OsMediaControls,
-    playbar::render_playbar,
+    playbar::{render_playbar, render_volume_popover},
     queue_panel::render_queue_panel,
     sidebar::render_sidebar,
     signal_path::render_signal_path_popover,
@@ -62,6 +62,7 @@ enum ActivePopover {
     Devices,
     Queue,
     Bookmarks,
+    Volume,
 }
 
 const SLEEP_CYCLE_MINS: &[Option<u64>] = &[None, Some(15), Some(30), Some(60)];
@@ -72,6 +73,7 @@ struct PlaybarEntity {
     playback: PlaybackState,
     hover_ratio: Option<f32>,
     queue_open: bool,
+    vol_open: bool,
     dsp_active: bool,
     zone_group_extra: usize,
     theme_mode: ThemeMode,
@@ -90,6 +92,7 @@ impl Render for PlaybarEntity {
         let sh_dm = self.shell.clone();
         let sh_q = self.shell.clone();
         let sh_dsp = self.shell.clone();
+        let sh_vol = self.shell.clone();
         let sh_sp = self.shell.clone();
         let sh_dev = self.shell.clone();
 
@@ -99,6 +102,7 @@ impl Render for PlaybarEntity {
             palette,
             self.hover_ratio,
             self.queue_open,
+            self.vol_open,
             self.dsp_active,
             self.zone_group_extra,
             viewport_w,
@@ -140,6 +144,9 @@ impl Render for PlaybarEntity {
                     }
                 });
             },
+            move |_, cx| {
+                let _ = sh_vol.update(cx, |this, cx| this.toggle_popover(ActivePopover::Volume, cx));
+            },
             move |_, _| {
                 let _ = cmd_mute.send(CoreCommand::ToggleMute);
             },
@@ -169,13 +176,21 @@ struct StatusBadgeEntity {
 impl Render for StatusBadgeEntity {
     fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::for_mode(self.theme_mode, window.appearance());
+        let compact = f32::from(window.viewport_size().width) < 960.0;
         if self.scanning {
             let label = if self.scan_total > 0 {
-                format!("Scanning {} / {}", self.scanned_files, self.scan_total)
+                if compact {
+                    format!("Scan {}/{}", self.scanned_files, self.scan_total)
+                } else {
+                    format!("Scanning {} / {}", self.scanned_files, self.scan_total)
+                }
+            } else if compact {
+                "Scan...".into()
             } else {
                 "Scanning...".into()
             };
             return div()
+                .flex_shrink_0()
                 .px_2()
                 .h(px(22.0))
                 .flex()
@@ -189,11 +204,18 @@ impl Render for StatusBadgeEntity {
         }
         if self.analyzing {
             let label = if self.analysis_total > 0 {
-                format!("Analyzing {} / {}", self.analyzed_files, self.analysis_total)
+                if compact {
+                    format!("Ana {}/{}", self.analyzed_files, self.analysis_total)
+                } else {
+                    format!("Analyzing {} / {}", self.analyzed_files, self.analysis_total)
+                }
+            } else if compact {
+                "Ana...".into()
             } else {
                 "Analyzing...".into()
             };
             return div()
+                .flex_shrink_0()
                 .px_2()
                 .h(px(22.0))
                 .flex()
@@ -266,6 +288,7 @@ pub struct ShellView {
     now_playing_tab: NowPlayingTab,
     sleep_idx: usize,
     popover: ActivePopover,
+    vol_dragging: bool,
     last_error: Option<String>,
     shortcuts: Vec<ShortcutBinding>,
     rebinding_action: Option<ShortcutAction>,
@@ -284,6 +307,7 @@ pub struct ShellView {
     _event_task: Task<()>,
     _search_sub: Subscription,
     _opra_sub: Subscription,
+    _radio_sub: Subscription,
     _search_debounce: Option<Task<()>>,
 }
 
@@ -299,6 +323,7 @@ impl ShellView {
             playback: PlaybackState::default(),
             hover_ratio: None,
             queue_open: false,
+            vol_open: false,
             dsp_active: false,
             zone_group_extra: 0,
             theme_mode,
@@ -353,6 +378,13 @@ impl ShellView {
                 let _ = cmd_opra.send(CoreCommand::SearchOpra(q));
             }
         });
+        let cmd_radio = core.cmd_tx.clone();
+        let radio_sub = cx.subscribe(&radio_search_input, move |_, state, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                let q = state.read(cx).value().to_string();
+                let _ = cmd_radio.send(CoreCommand::SearchRadio(q));
+            }
+        });
 
         let evt_rx = core.evt_rx.clone();
         let event_task = cx.spawn(async move |this, cx| {
@@ -372,7 +404,10 @@ impl ShellView {
                                 notify_shell = matches!(
                                     view.route,
                                     Route::NowPlaying | Route::DisplayMode | Route::Dsp
-                                ) || view.popover == ActivePopover::SignalPath;
+                                ) || matches!(
+                                    view.popover,
+                                    ActivePopover::SignalPath | ActivePopover::Volume
+                                );
                             }
                             CoreEvent::DspConfigUpdated { config, presets } => {
                                 let dsp_on = config.is_effectively_active();
@@ -588,6 +623,7 @@ impl ShellView {
             now_playing_tab: NowPlayingTab::AlbumArt,
             sleep_idx: 0,
             popover: ActivePopover::None,
+            vol_dragging: false,
             last_error: None,
             shortcuts: default_shortcuts(),
             rebinding_action: None,
@@ -606,6 +642,7 @@ impl ShellView {
             _event_task: event_task,
             _search_sub: search_sub,
             _opra_sub: opra_sub,
+            _radio_sub: radio_sub,
             _search_debounce: None,
         }
     }
@@ -616,9 +653,14 @@ impl ShellView {
         } else {
             target
         };
+        if self.popover != ActivePopover::Volume {
+            self.vol_dragging = false;
+        }
         let q_open = self.popover == ActivePopover::Queue;
+        let v_open = self.popover == ActivePopover::Volume;
         self.playbar_entity.update(cx, |pb, cx| {
             pb.queue_open = q_open;
+            pb.vol_open = v_open;
             cx.notify();
         });
         cx.notify();
@@ -986,6 +1028,7 @@ impl ShellView {
             }
             Route::LiveRadio => {
                 let v_srch = view.clone();
+                let v_play = view.clone();
                 let v_fav = view.clone();
                 let v_add = view;
                 render_live_radio(
@@ -998,6 +1041,11 @@ impl ShellView {
                         let _ = v_srch.update(cx, |this, cx| {
                             let q = this.radio_search_input.read(cx).value().to_string();
                             this.send_cmd(CoreCommand::SearchRadio(q));
+                        });
+                    },
+                    move |st, _, cx| {
+                        let _ = v_play.update(cx, |this, _| {
+                            this.send_cmd(CoreCommand::PlayRadioStation(st));
                         });
                     },
                     move |id, _, cx| {
@@ -1621,6 +1669,12 @@ impl Render for ShellView {
         let view_bm_btn = view.clone();
         let view_bm_open = view.clone();
         let view_bm_del = view.clone();
+        let view_bm_close = view.clone();
+        let view_profile = view.clone();
+        let view_vol_set = view.clone();
+        let view_vol_drag = view.clone();
+        let view_vol_mute = view.clone();
+        let view_vol_close = view.clone();
         let view_q_close = view;
 
         let can_back = !self.back_stack.is_empty();
@@ -1802,33 +1856,18 @@ impl Render for ShellView {
             }
             ActivePopover::Bookmarks => {
                 let (bm_w, bm_h) = layout.popover_size(300.0, 420.0);
-                let mut col = div()
-                    .id("bm-popover")
-                    .w(px(bm_w))
-                    .max_h(px(bm_h))
-                    .overflow_y_scroll()
-                    .occlude()
-                    .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
-                    .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_scroll(|_, _, cx| cx.stop_propagation())
-                    .p_3()
-                    .rounded_lg()
-                    .bg(palette.bg_surface)
-                    .border_1()
-                    .border_color(palette.border_subtle)
+                let mut list = div()
+                    .id("bm-list")
                     .flex()
                     .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(palette.text_primary)
-                            .child("Bookmarks"),
-                    );
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .gap_1();
                 if self.graph.bookmarks.is_empty() {
-                    col = col.child(
+                    list = list.child(
                         div()
+                            .flex_shrink_0()
                             .text_xs()
                             .text_color(palette.text_secondary)
                             .child("Save a Focus view from Albums or Tracks."),
@@ -1840,14 +1879,16 @@ impl Render for ShellView {
                         let bfocus = bm.focus.clone();
                         let cb_open = view_bm_open.clone();
                         let cb_del = view_bm_del.clone();
-                        col = col.child(
+                        list = list.child(
                             div()
                                 .id(("bm-item", bi))
                                 .flex()
+                                .flex_shrink_0()
                                 .items_center()
                                 .justify_between()
                                 .px_2()
                                 .py_1p5()
+                                .gap_2()
                                 .rounded_sm()
                                 .cursor_pointer()
                                 .hover(|s| s.bg(palette.bg_hover))
@@ -1862,10 +1903,19 @@ impl Render for ShellView {
                                         this.navigate(broute, cx);
                                     });
                                 })
-                                .child(div().text_xs().text_color(palette.text_primary).child(bm.name.clone()))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(palette.text_primary)
+                                        .child(bm.name.clone()),
+                                )
                                 .child(
                                     div()
                                         .id(("bm-del", bi))
+                                        .flex_shrink_0()
                                         .cursor_pointer()
                                         .on_click(move |_, _, cx| {
                                             cx.stop_propagation();
@@ -1878,15 +1928,121 @@ impl Render for ShellView {
                         );
                     }
                 }
+                let col = div()
+                    .id("bm-popover")
+                    .w(px(bm_w))
+                    .max_h(px(bm_h))
+                    .overflow_hidden()
+                    .occlude()
+                    .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+                    .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
+                    .p_3()
+                    .rounded_lg()
+                    .shadow_xl()
+                    .bg(palette.bg_surface)
+                    .border_1()
+                    .border_color(palette.border_popover)
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(palette.text_primary)
+                                    .child("Bookmarks"),
+                            )
+                            .child(
+                                div()
+                                    .id("bm-close")
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(22.0))
+                                    .rounded_sm()
+                                    .flex_shrink_0()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(palette.bg_hover))
+                                    .on_click(move |_, _, cx| {
+                                        let _ = view_bm_close.update(cx, |this, cx| {
+                                            this.toggle_popover(ActivePopover::None, cx);
+                                        });
+                                    })
+                                    .child(icon(IconName::X, 14.0, palette.text_secondary)),
+                            ),
+                    )
+                    .child(list);
                 Some(col.into_any_element())
             }
+            ActivePopover::Volume => Some(
+                render_volume_popover(
+                    &self.playback,
+                    self.vol_dragging,
+                    palette,
+                    move |vol, _, cx| {
+                        let _ = view_vol_set.update(cx, |this, _| {
+                            this.send_cmd(CoreCommand::SetVolume(vol));
+                        });
+                    },
+                    move |drag, _, cx| {
+                        let _ = view_vol_drag.update(cx, |this, cx| {
+                            if this.vol_dragging != drag {
+                                this.vol_dragging = drag;
+                                cx.notify();
+                            }
+                        });
+                    },
+                    move |_, cx| {
+                        let _ = view_vol_mute.update(cx, |this, _| {
+                            this.send_cmd(CoreCommand::ToggleMute);
+                        });
+                    },
+                    move |_, cx| {
+                        let _ = view_vol_close.update(cx, |this, cx| {
+                            this.toggle_popover(ActivePopover::None, cx);
+                        });
+                    },
+                )
+                .into_any_element(),
+            ),
         };
 
+        let active_popover = self.popover;
         let popover_el = popover_card.map(|card| {
+            let positioned = match active_popover {
+                ActivePopover::Bookmarks => div()
+                    .absolute()
+                    .top(px(40.0))
+                    .right(px(if cfg!(target_os = "windows") && layout.viewport_w >= 560.0 {
+                        140.0
+                    } else {
+                        16.0
+                    }))
+                    .child(card),
+                ActivePopover::Volume => div()
+                    .absolute()
+                    .bottom(px(84.0))
+                    .right(px(if layout.viewport_w >= 560.0 {
+                        100.0
+                    } else {
+                        16.0
+                    }))
+                    .child(card),
+                _ => div().absolute().right_4().bottom(px(84.0)).child(card),
+            };
             deferred(
                 div()
                     .absolute()
                     .inset_0()
+                    .bg(rgba(0x00000033))
                     .occlude()
                     .on_any_mouse_down(move |_, _, cx| {
                         cx.stop_propagation();
@@ -1895,7 +2051,7 @@ impl Render for ShellView {
                         });
                     })
                     .on_scroll(|_, _, cx| cx.stop_propagation())
-                    .child(div().absolute().right_4().bottom(px(84.0)).child(card)),
+                    .child(positioned),
             )
             .with_priority(1)
         });
@@ -2009,6 +2165,7 @@ impl Render for ShellView {
                             .child(
                                 div()
                                     .flex()
+                                    .flex_shrink_0()
                                     .items_center()
                                     .gap_1p5()
                                     .child(topbar_icon_btn("tb-sidebar", IconName::PanelLeft, true, palette, move |window, cx| {
@@ -2028,21 +2185,23 @@ impl Render for ShellView {
                                     .child(topbar_icon_btn("tb-fwd", IconName::ChevronRight, can_fwd, palette, move |_, cx| {
                                         let _ = view_fwd.update(cx, |this, cx| this.go_forward(cx));
                                     }))
-                                    .child(
-                                        div()
-                                            .pl_2()
-                                            .text_sm()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(palette.text_primary)
-                                            .child("Retrono"),
-                                    ),
+                                    .when(layout.viewport_w >= 840.0, |el| {
+                                        el.child(
+                                            div()
+                                                .pl_2()
+                                                .text_sm()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(palette.text_primary)
+                                                .child("Retrono"),
+                                        )
+                                    }),
                             )
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .flex_1()
-                                    .min_w(px(140.0))
+                                    .min_w(px(if layout.viewport_w < 860.0 { 110.0 } else { 140.0 }))
                                     .max_w(px(if layout.viewport_w < 960.0 { 200.0 } else { 300.0 }))
                                     .h(px(24.0))
                                     .px_2()
@@ -2050,6 +2209,9 @@ impl Render for ShellView {
                                     .bg(palette.bg_surface)
                                     .border_1()
                                     .border_color(palette.border_subtle)
+                                    .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                        window.prevent_default();
+                                    })
                                     .child(
                                         Input::new(&self.search_input)
                                             .appearance(false)
@@ -2071,15 +2233,27 @@ impl Render for ShellView {
                                     }))
                                     .child(
                                         div()
+                                            .id("tb-profile")
                                             .flex()
                                             .items_center()
                                             .gap_1()
                                             .px_2()
                                             .h(px(24.0))
                                             .rounded_sm()
+                                            .cursor_pointer()
                                             .bg(palette.bg_surface)
                                             .text_xs()
                                             .text_color(palette.text_secondary)
+                                            .hover(|s| s.bg(palette.bg_hover))
+                                            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                                window.prevent_default();
+                                                cx.stop_propagation();
+                                            })
+                                            .on_click(move |_, _, cx| {
+                                                let _ = view_profile.update(cx, |this, cx| {
+                                                    this.navigate(Route::Settings, cx);
+                                                });
+                                            })
                                             .child(icon(IconName::User, 12.0, palette.text_secondary))
                                             .when(layout.viewport_w >= 960.0, |el| {
                                                 el.child(
@@ -2103,6 +2277,10 @@ impl Render for ShellView {
                                             .text_xs()
                                             .text_color(palette.text_primary)
                                             .hover(|s| s.bg(palette.bg_hover))
+                                            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                                window.prevent_default();
+                                                cx.stop_propagation();
+                                            })
                                             .on_click(move |_, _, cx| {
                                                 let _ = view_open.update(cx, |this, cx| {
                                                     this.prompt_open_files(cx);
@@ -2180,6 +2358,10 @@ fn topbar_icon_btn(
         .justify_center()
         .size(px(24.0))
         .rounded_sm()
+        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+            window.prevent_default();
+            cx.stop_propagation();
+        })
         .when(enabled, |el| {
             el.cursor_pointer()
                 .hover(|s| s.bg(palette.bg_hover))

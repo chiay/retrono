@@ -50,12 +50,46 @@ pub fn render_now_playing(
     on_hover: impl Fn(Option<f32>, &mut Window, &mut App) + Clone + 'static,
 ) -> impl IntoElement {
     let Some(track) = playback.current_track.as_ref() else {
-        return super::empty_state(
-            "Nothing Playing",
-            "Play a track from your library to open the Now Playing stage.",
-            palette,
-        )
-        .into_any_element();
+        return div()
+            .id("view-now-playing")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .p(px(layout.page_pad()))
+            .gap_4()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .child(
+                        div()
+                            .id("np-display-btn")
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .px_3()
+                            .py_1p5()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .bg(palette.bg_surface)
+                            .border_1()
+                            .border_color(palette.border_subtle)
+                            .text_xs()
+                            .text_color(palette.text_primary)
+                            .hover(|s| s.bg(palette.bg_hover))
+                            .on_click(move |_, w, cx| on_display_mode(w, cx))
+                            .child(icon(IconName::Monitor, 13.0, palette.text_primary))
+                            .child("Display Mode"),
+                    ),
+            )
+            .child(super::empty_state(
+                "Nothing Playing",
+                "Play a track from your library to open the Now Playing stage.",
+                palette,
+            ))
+            .into_any_element();
     };
 
     let mut tabs = div().flex().flex_wrap().items_center().gap_1p5();
@@ -133,6 +167,7 @@ pub fn render_now_playing(
                             playback.position_secs,
                             playback.duration_secs,
                             110.0,
+                            -26.0,
                             palette,
                             hover_ratio,
                             on_seek,
@@ -503,6 +538,7 @@ pub fn render_display_mode(
                     playback.position_secs,
                     playback.duration_secs,
                     56.0,
+                    -26.0,
                     palette,
                     hover_ratio,
                     on_seek,

@@ -1,6 +1,8 @@
 use crate::{icons::icon, theme::Palette, waveform::render_waveform_seekbar};
 use gpui_kit::{assets::IconName, prelude::FluentBuilder, *};
 use retrono_core::PlaybackState;
+use std::cell::Cell;
+use std::rc::Rc;
 
 fn fmt_time(secs: f64) -> String {
     let total = secs.max(0.0).floor() as u64;
@@ -13,6 +15,7 @@ pub fn render_playbar(
     palette: Palette,
     hover_ratio: Option<f32>,
     queue_open: bool,
+    vol_open: bool,
     dsp_active: bool,
     zone_group_extra: usize,
     viewport_w: f32,
@@ -25,6 +28,7 @@ pub fn render_playbar(
     on_open_display: impl Fn(&mut Window, &mut App) + 'static,
     on_toggle_queue: impl Fn(&mut Window, &mut App) + 'static,
     on_open_dsp: impl Fn(&mut Window, &mut App) + 'static,
+    on_toggle_volume: impl Fn(&mut Window, &mut App) + 'static,
     on_toggle_mute: impl Fn(&mut Window, &mut App) + 'static,
     on_toggle_signal_path: impl Fn(&mut Window, &mut App) + 'static,
     on_toggle_devices: impl Fn(&mut Window, &mut App) + 'static,
@@ -162,19 +166,31 @@ pub fn render_playbar(
                         .gap_2()
                         .text_xs()
                         .text_color(palette.text_secondary)
-                        .child(div().w(px(36.0)).text_right().child(fmt_time(playback.position_secs)))
+                        .child(
+                            div()
+                                .w(px(42.0))
+                                .flex_shrink_0()
+                                .text_right()
+                                .child(fmt_time(playback.position_secs)),
+                        )
                         .child(render_waveform_seekbar(
                             "pb-waveform",
                             waveform,
                             playback.position_secs,
                             playback.duration_secs,
                             24.0,
+                            -68.0,
                             palette,
                             hover_ratio,
                             on_seek,
                             on_hover_wf,
                         ))
-                        .child(div().w(px(36.0)).child(fmt_time(playback.duration_secs))),
+                        .child(
+                            div()
+                                .w(px(42.0))
+                                .flex_shrink_0()
+                                .child(fmt_time(playback.duration_secs)),
+                        ),
                 ),
         )
         .child(
@@ -184,7 +200,7 @@ pub fn render_playbar(
                 .justify_end()
                 .flex_shrink_0()
                 .gap_1p5()
-                .when(!compact && !medium, |el| el.w(px(280.0)))
+                .when(!compact && !medium, |el| el.min_w(px(280.0)))
                 .child(
                     div()
                         .id("pb-signal-path")
@@ -269,27 +285,9 @@ pub fn render_playbar(
                             },
                         )),
                 )
-                .when(!compact, |el| {
-                    el.child(
-                        div()
-                            .id("pb-display")
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .size(px(28.0))
-                            .rounded_md()
-                            .cursor_pointer()
-                            .bg(palette.bg_surface)
-                            .border_1()
-                            .border_color(palette.border_subtle)
-                            .hover(|s| s.bg(palette.bg_hover))
-                            .on_click(move |_, w, cx| on_open_display(w, cx))
-                            .child(icon(IconName::Monitor, 14.0, palette.text_primary)),
-                    )
-                })
                 .child(
                     div()
-                        .id("pb-mute")
+                        .id("pb-display")
                         .flex()
                         .items_center()
                         .justify_center()
@@ -300,11 +298,36 @@ pub fn render_playbar(
                         .border_1()
                         .border_color(palette.border_subtle)
                         .hover(|s| s.bg(palette.bg_hover))
-                        .on_click(move |_, w, cx| on_toggle_mute(w, cx))
+                        .on_click(move |_, w, cx| on_open_display(w, cx))
+                        .child(icon(IconName::Monitor, 14.0, palette.text_primary)),
+                )
+                .child(
+                    div()
+                        .id("pb-mute")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(28.0))
+                        .rounded_md()
+                        .cursor_pointer()
+                        .when(vol_open, |el| el.bg(palette.accent_primary))
+                        .when(!vol_open, |el| {
+                            el.bg(palette.bg_surface)
+                                .border_1()
+                                .border_color(palette.border_subtle)
+                                .hover(|s| s.bg(palette.bg_hover))
+                        })
+                        .on_mouse_down(MouseButton::Right, move |_, w, cx| {
+                            cx.stop_propagation();
+                            on_toggle_mute(w, cx);
+                        })
+                        .on_click(move |_, w, cx| on_toggle_volume(w, cx))
                         .child(icon(
                             vol_icon,
                             14.0,
-                            if playback.muted {
+                            if vol_open {
+                                rgb(0xFFFFFF)
+                            } else if playback.muted {
                                 palette.accent_primary
                             } else {
                                 palette.text_primary
@@ -318,6 +341,7 @@ pub fn render_playbar(
                         .items_center()
                         .gap_1p5()
                         .max_w(px(zone_max_w))
+                        .overflow_hidden()
                         .px_2()
                         .h(px(28.0))
                         .rounded_md()
@@ -329,7 +353,11 @@ pub fn render_playbar(
                         .text_color(palette.text_primary)
                         .hover(|s| s.bg(palette.bg_hover))
                         .on_click(move |_, w, cx| on_toggle_devices(w, cx))
-                        .child(icon(IconName::Speaker, 14.0, palette.text_secondary))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .child(icon(IconName::Speaker, 14.0, palette.text_secondary)),
+                        )
                         .child(div().min_w_0().truncate().child(zone_label)),
                 ),
         )
@@ -365,4 +393,273 @@ fn transport_btn(
         })
         .on_click(move |_, window, cx| on_click(window, cx))
         .child(icon(name, icon_size, color))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_volume_popover(
+    playback: &PlaybackState,
+    dragging: bool,
+    palette: Palette,
+    on_set_volume: impl Fn(f32, &mut Window, &mut App) + Clone + 'static,
+    on_drag_change: impl Fn(bool, &mut Window, &mut App) + Clone + 'static,
+    on_toggle_mute: impl Fn(&mut Window, &mut App) + 'static,
+    on_close: impl Fn(&mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let effective = if playback.muted {
+        0.0
+    } else {
+        playback.volume.clamp(0.0, 1.0)
+    };
+    let pct_text = if playback.muted {
+        "Muted".to_string()
+    } else {
+        format!("{}%", (playback.volume.clamp(0.0, 1.0) * 100.0).round() as u32)
+    };
+    let vol_icon = if playback.muted || playback.volume <= 0.001 {
+        IconName::VolumeX
+    } else {
+        IconName::Volume2
+    };
+
+    let bounds_cell = Rc::new(Cell::new(Bounds::<Pixels>::default()));
+    let b_pre = bounds_cell.clone();
+    let b_down = bounds_cell.clone();
+    let b_move = bounds_cell;
+
+    let accent = palette.accent_primary;
+    let track_bg = palette.border_popover;
+    let thumb_color = rgb(0xFFFFFF);
+    let cb_down = on_set_volume.clone();
+    let cb_move = on_set_volume.clone();
+    let cb_wheel = on_set_volume.clone();
+    let cb_step_dn = on_set_volume.clone();
+    let cb_step_up = on_set_volume;
+    let cb_drag_down = on_drag_change.clone();
+    let cb_drag_up = on_drag_change.clone();
+    let cb_drag_out = on_drag_change;
+    let cur_vol = playback.volume.clamp(0.0, 1.0);
+
+    let slider_canvas = canvas(
+        move |bounds, _, _| {
+            b_pre.set(bounds);
+        },
+        move |bounds, _, window, _| {
+            let w = f32::from(bounds.size.width);
+            let h = f32::from(bounds.size.height);
+            if w <= 8.0 || h <= 4.0 {
+                return;
+            }
+            let track_h = 6.0f32;
+            let track_y = f32::from(bounds.origin.y) + (h - track_h) * 0.5;
+            let ox = f32::from(bounds.origin.x);
+            let pad = 7.0f32;
+            let usable = (w - pad * 2.0).max(1.0);
+            let fill_w = usable * effective;
+
+            window.paint_quad(
+                fill(
+                    Bounds::new(point(px(ox + pad), px(track_y)), size(px(usable), px(track_h))),
+                    track_bg,
+                )
+                .corner_radii(px(track_h * 0.5)),
+            );
+            if fill_w > 0.5 {
+                window.paint_quad(
+                    fill(
+                        Bounds::new(point(px(ox + pad), px(track_y)), size(px(fill_w), px(track_h))),
+                        accent,
+                    )
+                    .corner_radii(px(track_h * 0.5)),
+                );
+            }
+            let thumb_r = 7.0f32;
+            let tx = ox + pad + fill_w - thumb_r;
+            let ty = f32::from(bounds.origin.y) + h * 0.5 - thumb_r;
+            window.paint_quad(
+                fill(
+                    Bounds::new(point(px(tx), px(ty)), size(px(thumb_r * 2.0), px(thumb_r * 2.0))),
+                    thumb_color,
+                )
+                .corner_radii(px(thumb_r)),
+            );
+        },
+    )
+    .size_full();
+
+    div()
+        .id("vol-popover")
+        .w(px(240.0))
+        .occlude()
+        .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+        .on_mouse_up(MouseButton::Left, move |_, w, cx| {
+            cx.stop_propagation();
+            cb_drag_up(false, w, cx);
+        })
+        .on_mouse_up_out(MouseButton::Left, move |_, w, cx| {
+            cb_drag_out(false, w, cx);
+        })
+        .on_scroll(move |ev, w, cx| {
+            cx.stop_propagation();
+            let dy = f32::from(ev.delta.pixel_delta(px(16.0)).y);
+            if dy.abs() > 0.1 {
+                let step = if dy > 0.0 { 0.05 } else { -0.05 };
+                cb_wheel((cur_vol + step).clamp(0.0, 1.0), w, cx);
+            }
+        })
+        .p_4()
+        .rounded_lg()
+        .shadow_xl()
+        .bg(palette.bg_surface)
+        .border_1()
+        .border_color(palette.border_popover)
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(
+            div()
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(icon(vol_icon, 14.0, palette.text_primary))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette.text_primary)
+                                .child("Volume"),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if playback.muted {
+                                    palette.accent_primary
+                                } else {
+                                    palette.text_secondary
+                                })
+                                .child(pct_text),
+                        )
+                        .child(
+                            div()
+                                .id("vol-close")
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(22.0))
+                                .rounded_sm()
+                                .flex_shrink_0()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(palette.bg_hover))
+                                .on_click(move |_, w, cx| on_close(w, cx))
+                                .child(icon(IconName::X, 14.0, palette.text_secondary)),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .id("vol-slider")
+                .w_full()
+                .h(px(24.0))
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, move |ev, w, cx| {
+                    cx.stop_propagation();
+                    let b = b_down.get();
+                    let pad = 7.0f32;
+                    let usable = (f32::from(b.size.width) - pad * 2.0).max(1.0);
+                    let r = ((f32::from(ev.position.x) - f32::from(b.origin.x) - pad) / usable)
+                        .clamp(0.0, 1.0);
+                    cb_drag_down(true, w, cx);
+                    cb_down(r, w, cx);
+                })
+                .on_mouse_move(move |ev, w, cx| {
+                    if !dragging {
+                        return;
+                    }
+                    let b = b_move.get();
+                    let pad = 7.0f32;
+                    let usable = (f32::from(b.size.width) - pad * 2.0).max(1.0);
+                    let r = ((f32::from(ev.position.x) - f32::from(b.origin.x) - pad) / usable)
+                        .clamp(0.0, 1.0);
+                    cb_move(r, w, cx);
+                })
+                .child(slider_canvas),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .id("vol-mute-btn")
+                        .px_2p5()
+                        .py_1()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .text_xs()
+                        .when(playback.muted, |el| {
+                            el.bg(palette.accent_primary).text_color(rgb(0xFFFFFF))
+                        })
+                        .when(!playback.muted, |el| {
+                            el.bg(palette.bg_sidebar)
+                                .text_color(palette.text_primary)
+                                .hover(|s| s.bg(palette.bg_hover))
+                        })
+                        .on_click(move |_, w, cx| on_toggle_mute(w, cx))
+                        .child(if playback.muted { "Unmute" } else { "Mute" }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .id("vol-down")
+                                .px_2()
+                                .py_1()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .text_xs()
+                                .bg(palette.bg_sidebar)
+                                .text_color(palette.text_secondary)
+                                .hover(|s| s.bg(palette.bg_hover))
+                                .on_click(move |_, w, cx| {
+                                    cb_step_dn((cur_vol - 0.05).clamp(0.0, 1.0), w, cx);
+                                })
+                                .child("-5%"),
+                        )
+                        .child(
+                            div()
+                                .id("vol-up")
+                                .px_2()
+                                .py_1()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .text_xs()
+                                .bg(palette.bg_sidebar)
+                                .text_color(palette.text_secondary)
+                                .hover(|s| s.bg(palette.bg_hover))
+                                .on_click(move |_, w, cx| {
+                                    cb_step_up((cur_vol + 0.05).clamp(0.0, 1.0), w, cx);
+                                })
+                                .child("+5%"),
+                        ),
+                ),
+        )
 }

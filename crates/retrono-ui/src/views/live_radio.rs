@@ -7,6 +7,19 @@ use gpui_kit::{
 };
 use retrono_core::RadioStation;
 
+fn partition_radio_stations<'a>(
+    saved: &'a [RadioStation],
+    directory: &'a [RadioStation],
+) -> (Vec<&'a RadioStation>, Vec<&'a RadioStation>) {
+    let favs: Vec<&RadioStation> = saved.iter().filter(|s| s.is_favorite).collect();
+    let list_src: Vec<&RadioStation> = if !directory.is_empty() {
+        directory.iter().collect()
+    } else {
+        saved.iter().filter(|s| !s.is_favorite).collect()
+    };
+    (favs, list_src)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn render_live_radio(
     saved: &[RadioStation],
@@ -15,24 +28,34 @@ pub fn render_live_radio(
     layout: LayoutMetrics,
     palette: Palette,
     on_search: impl Fn(&mut Window, &mut App) + 'static,
+    on_play_station: impl Fn(RadioStation, &mut Window, &mut App) + Clone + 'static,
     on_toggle_fav: impl Fn(i64, &mut Window, &mut App) + Clone + 'static,
     on_add_url: impl Fn(String, String, &mut Window, &mut App) + Clone + 'static,
 ) -> impl IntoElement {
-    let favs: Vec<&RadioStation> = saved.iter().filter(|s| s.is_favorite).collect();
-    let list_src: Vec<&RadioStation> = if !directory.is_empty() {
-        directory.iter().collect()
-    } else {
-        saved.iter().collect()
-    };
+    let (favs, list_src) = partition_radio_stations(saved, directory);
 
     let mut fav_section = div().flex().flex_col().gap_2();
     for (i, st) in favs.iter().enumerate() {
-        fav_section = fav_section.child(station_row(("rad-fav", i).into(), st, palette, on_toggle_fav.clone()));
+        fav_section = fav_section.child(station_row(
+            "rad-fav",
+            i,
+            st,
+            palette,
+            on_play_station.clone(),
+            on_toggle_fav.clone(),
+        ));
     }
 
     let mut dir_section = div().flex().flex_col().gap_2();
     for (i, st) in list_src.iter().enumerate() {
-        dir_section = dir_section.child(station_row(("rad-dir", i).into(), st, palette, on_toggle_fav.clone()));
+        dir_section = dir_section.child(station_row(
+            "rad-dir",
+            i,
+            st,
+            palette,
+            on_play_station.clone(),
+            on_toggle_fav.clone(),
+        ));
     }
 
     let pad = layout.page_pad();
@@ -132,30 +155,48 @@ pub fn render_live_radio(
                     .child(fav_section),
             )
         })
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(palette.text_primary)
-                        .child("Stations"),
-                )
-                .child(dir_section),
-        )
+        .when(!list_src.is_empty(), |el| {
+            el.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(palette.text_primary)
+                            .child("Stations"),
+                    )
+                    .child(dir_section),
+            )
+        })
 }
 
 fn station_row(
-    id: ElementId,
+    section_key: &'static str,
+    row_idx: usize,
     st: &RadioStation,
     palette: Palette,
+    on_play_station: impl Fn(RadioStation, &mut Window, &mut App) + Clone + 'static,
     on_toggle_fav: impl Fn(i64, &mut Window, &mut App) + Clone + 'static,
 ) -> impl IntoElement {
     let sid = st.id;
     let is_fav = st.is_favorite;
+    let play_btn_key = if section_key == "rad-fav" {
+        "rad-fav-play"
+    } else {
+        "rad-dir-play"
+    };
+    let fav_btn_key = if section_key == "rad-fav" {
+        "rad-fav-save"
+    } else {
+        "rad-dir-save"
+    };
+    let st_row_play = st.clone();
+    let st_btn_play = st.clone();
+    let cb_row_play = on_play_station.clone();
+    let cb_btn_play = on_play_station;
     let meta = format!(
         "{}{}{}",
         st.codec,
@@ -172,16 +213,20 @@ fn station_row(
     );
 
     div()
-        .id(id)
+        .id((section_key, row_idx))
         .flex()
+        .flex_shrink_0()
         .items_center()
         .justify_between()
         .p_3()
         .gap_3()
         .rounded_md()
+        .cursor_pointer()
         .bg(palette.bg_surface)
         .border_1()
         .border_color(palette.border_subtle)
+        .hover(|s| s.bg(palette.bg_hover))
+        .on_click(move |_, w, cx| cb_row_play(st_row_play.clone(), w, cx))
         .child(
             div()
                 .flex()
@@ -189,11 +234,16 @@ fn station_row(
                 .gap_2p5()
                 .min_w_0()
                 .flex_1()
-                .child(icon(IconName::Radio, 16.0, palette.accent_primary))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .child(icon(IconName::Radio, 16.0, palette.accent_primary)),
+                )
                 .child(
                     div()
                         .flex()
                         .flex_col()
+                        .flex_1()
                         .min_w_0()
                         .child(
                             div()
@@ -212,27 +262,90 @@ fn station_row(
                         ),
                 ),
         )
-        .when(sid > 0, |el| {
-            el.child(
-                div()
-                    .id(("rad-fav-btn", sid as usize))
-                    .px_2()
-                    .py_1()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .text_xs()
-                    .bg(if is_fav {
-                        palette.accent_primary
-                    } else {
-                        palette.bg_sidebar
-                    })
-                    .text_color(if is_fav {
-                        rgb(0xFFFFFF)
-                    } else {
-                        palette.text_secondary
-                    })
-                    .on_click(move |_, w, cx| on_toggle_fav(sid, w, cx))
-                    .child(if is_fav { "Saved" } else { "Save" }),
-            )
-        })
+        .child(
+            div()
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .id((play_btn_key, row_idx))
+                        .flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_center()
+                        .size(px(28.0))
+                        .rounded_full()
+                        .cursor_pointer()
+                        .bg(palette.accent_primary)
+                        .on_click(move |_, w, cx| {
+                            cx.stop_propagation();
+                            cb_btn_play(st_btn_play.clone(), w, cx);
+                        })
+                        .child(icon(IconName::Play, 13.0, rgb(0xFFFFFF))),
+                )
+                .when(sid > 0, |el| {
+                    el.child(
+                        div()
+                            .id((fav_btn_key, row_idx))
+                            .flex_shrink_0()
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .text_xs()
+                            .bg(if is_fav {
+                                palette.accent_primary
+                            } else {
+                                palette.bg_sidebar
+                            })
+                            .text_color(if is_fav {
+                                rgb(0xFFFFFF)
+                            } else {
+                                palette.text_secondary
+                            })
+                            .on_click(move |_, w, cx| {
+                                cx.stop_propagation();
+                                on_toggle_fav(sid, w, cx);
+                            })
+                            .child(if is_fav { "Saved" } else { "Save" }),
+                    )
+                }),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::partition_radio_stations;
+    use retrono_core::RadioStation;
+
+    fn mk(id: i64, name: &str, fav: bool) -> RadioStation {
+        RadioStation {
+            id,
+            name: name.into(),
+            stream_url: format!("https://example.com/{id}.mp3"),
+            country: String::new(),
+            codec: "MP3".into(),
+            bitrate: 128,
+            tags: String::new(),
+            is_favorite: fav,
+        }
+    }
+
+    #[test]
+    fn favorites_are_not_duplicated_when_directory_is_empty() {
+        let saved = vec![mk(1, "Fav One", true), mk(2, "Other", false)];
+        let (favs, list_src) = partition_radio_stations(&saved, &[]);
+        assert_eq!(favs.len(), 1);
+        assert_eq!(favs[0].id, 1);
+        assert_eq!(list_src.len(), 1);
+        assert_eq!(list_src[0].id, 2);
+
+        let dir = vec![mk(10, "Dir Station", false)];
+        let (favs2, list_src2) = partition_radio_stations(&saved, &dir);
+        assert_eq!(favs2.len(), 1);
+        assert_eq!(list_src2.len(), 1);
+        assert_eq!(list_src2[0].id, 10);
+    }
 }
