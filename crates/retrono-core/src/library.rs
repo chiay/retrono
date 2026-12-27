@@ -19,6 +19,49 @@ pub struct LibraryStats {
     pub total_duration_secs: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum AlbumFormatClass {
+    #[default]
+    Standard,
+    HiRes,
+    Mix,
+}
+
+pub fn is_lossless_codec(codec: &str) -> bool {
+    matches!(
+        codec.trim().to_ascii_uppercase().as_str(),
+        "FLAC" | "ALAC" | "WAV" | "AIFF" | "DSD"
+    )
+}
+
+/// Sony / JEITA / JAS Hi-Res content definition:
+/// - Lossless codecs only (`FLAC`, `ALAC`, `WAV`, `AIFF`, `DSD`).
+/// - All DSD rates (`DSD64` / 2.8 MHz and above) qualify.
+/// - Lossless PCM qualifies when `bit_depth >= 24` OR `sample_rate >= 88_200` Hz.
+/// - `16/44.1`, `16/48`, and all lossy formats never qualify.
+pub fn is_hires_track(codec: &str, bit_depth: u8, sample_rate: u32) -> bool {
+    let upper = codec.trim().to_ascii_uppercase();
+    if upper == "DSD" {
+        return true;
+    }
+    if !matches!(upper.as_str(), "FLAC" | "ALAC" | "WAV" | "AIFF") {
+        return false;
+    }
+    bit_depth >= 24 || sample_rate >= 88_200
+}
+
+pub fn estimate_bitrate_kbps(size_bytes: u64, duration_secs: f64) -> Option<u32> {
+    if size_bytes == 0 || !duration_secs.is_finite() || duration_secs <= 0.5 {
+        return None;
+    }
+    let kbps = ((size_bytes as f64) * 8.0 / duration_secs / 1000.0).round();
+    if kbps >= 1.0 && kbps <= u32::MAX as f64 {
+        Some(kbps as u32)
+    } else {
+        None
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AlbumSummary {
     pub id: i64,
@@ -28,6 +71,10 @@ pub struct AlbumSummary {
     pub year: Option<i32>,
     pub genre: Option<String>,
     pub format_badge: String,
+    #[serde(default)]
+    pub format_class: AlbumFormatClass,
+    #[serde(default)]
+    pub format_breakdown: Option<String>,
     pub artwork_path: Option<PathBuf>,
     pub dominant_rgb: Option<[u8; 3]>,
     pub version_count: u32,
@@ -57,6 +104,8 @@ pub struct TrackRow {
     pub track_no: u32,
     pub duration_secs: f64,
     pub format_badge: String,
+    #[serde(default)]
+    pub bitrate_kbps: Option<u32>,
     pub genre: Option<String>,
     #[serde(default)]
     pub is_favorite: bool,
@@ -179,6 +228,7 @@ pub struct ScannedFile {
     pub bit_depth: u8,
     pub channels: u16,
     pub format_badge: String,
+    pub bitrate_kbps: Option<u32>,
     pub artwork_hash: Option<String>,
     pub artwork_sm: Option<PathBuf>,
     pub artwork_lg: Option<PathBuf>,
@@ -191,4 +241,40 @@ pub struct ScannedFile {
     pub movement_title: Option<String>,
     pub movement_no: Option<u32>,
     pub credits: Vec<(String, String, String)>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hires_track_follows_sony_jeita_definition() {
+        assert!(is_hires_track("FLAC", 24, 44_100));
+        assert!(is_hires_track("FLAC", 24, 48_000));
+        assert!(is_hires_track("FLAC", 16, 88_200));
+        assert!(is_hires_track("FLAC", 24, 96_000));
+        assert!(is_hires_track("ALAC", 24, 192_000));
+        assert!(is_hires_track("WAV", 24, 384_000));
+        assert!(is_hires_track("AIFF", 24, 88_200));
+        assert!(is_hires_track("DSD", 1, 2_822_400));
+        assert!(is_hires_track("dsd", 1, 5_644_800));
+
+        assert!(!is_hires_track("FLAC", 16, 44_100));
+        assert!(!is_hires_track("FLAC", 16, 48_000));
+        assert!(!is_hires_track("WAV", 16, 44_100));
+        assert!(!is_hires_track("MP3", 24, 96_000));
+        assert!(!is_hires_track("AAC", 24, 96_000));
+        assert!(!is_hires_track("OPUS", 24, 48_000));
+        assert!(!is_hires_track("OGG", 16, 96_000));
+    }
+
+    #[test]
+    fn estimate_bitrate_kbps_handles_valid_and_degenerate_inputs() {
+        // 44_100 * 2 * 2 bytes/sec = 176_400 bytes/sec = 1411.2 kbps
+        assert_eq!(estimate_bitrate_kbps(176_400 * 10, 10.0), Some(1411));
+        assert_eq!(estimate_bitrate_kbps(0, 10.0), None);
+        assert_eq!(estimate_bitrate_kbps(1024, 0.0), None);
+        assert_eq!(estimate_bitrate_kbps(1024, 0.4), None);
+        assert_eq!(estimate_bitrate_kbps(1024, f64::NAN), None);
+    }
 }

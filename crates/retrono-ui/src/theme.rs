@@ -24,6 +24,21 @@ pub struct Palette {
     pub signal_enhanced: Rgba,
     pub signal_high: Rgba,
     pub signal_low: Rgba,
+    pub badge_hires_bg: Rgba,
+    pub badge_hires_border: Rgba,
+    pub badge_hires_text: Rgba,
+    pub badge_mix_bg: Rgba,
+    pub badge_mix_border: Rgba,
+    pub badge_mix_text: Rgba,
+    pub badge_dsd_bg: Rgba,
+    pub badge_dsd_border: Rgba,
+    pub badge_dsd_text: Rgba,
+    pub badge_pcm_bg: Rgba,
+    pub badge_pcm_border: Rgba,
+    pub badge_pcm_text: Rgba,
+    pub badge_lossless_bg: Rgba,
+    pub badge_lossless_border: Rgba,
+    pub badge_lossless_text: Rgba,
 }
 
 impl Palette {
@@ -46,6 +61,21 @@ impl Palette {
             signal_enhanced: rgb(0x3B9EFF),
             signal_high: rgb(0x38C976),
             signal_low: rgb(0xF5B73B),
+            badge_hires_bg: rgb(0x2E2410),
+            badge_hires_border: rgb(0xC99728),
+            badge_hires_text: rgb(0xF7CA5C),
+            badge_mix_bg: rgb(0x2B2F3A),
+            badge_mix_border: rgb(0x636C7F),
+            badge_mix_text: rgb(0xE2E6EE),
+            badge_dsd_bg: rgb(0x2A1D3B),
+            badge_dsd_border: rgb(0x8A56C9),
+            badge_dsd_text: rgb(0xD5B2FF),
+            badge_pcm_bg: rgb(0x142C2E),
+            badge_pcm_border: rgb(0x2B8F96),
+            badge_pcm_text: rgb(0x6ADEE3),
+            badge_lossless_bg: rgb(0x19253D),
+            badge_lossless_border: rgb(0x3F72C4),
+            badge_lossless_text: rgb(0x90C2FF),
         }
     }
 
@@ -68,6 +98,21 @@ impl Palette {
             signal_enhanced: rgb(0x1B7CE0),
             signal_high: rgb(0x1EA357),
             signal_low: rgb(0xD4920E),
+            badge_hires_bg: rgb(0xFDF4DC),
+            badge_hires_border: rgb(0xB77D0F),
+            badge_hires_text: rgb(0x704B04),
+            badge_mix_bg: rgb(0xEAECEF),
+            badge_mix_border: rgb(0x8B93A3),
+            badge_mix_text: rgb(0x2C323D),
+            badge_dsd_bg: rgb(0xF3ECFC),
+            badge_dsd_border: rgb(0x8D58C7),
+            badge_dsd_text: rgb(0x5B2496),
+            badge_pcm_bg: rgb(0xE4F5F6),
+            badge_pcm_border: rgb(0x248288),
+            badge_pcm_text: rgb(0x0E565B),
+            badge_lossless_bg: rgb(0xE8F0FC),
+            badge_lossless_border: rgb(0x3B6EC4),
+            badge_lossless_text: rgb(0x1A4896),
         }
     }
 
@@ -179,6 +224,20 @@ mod tests {
                     contrast(p.text_secondary, bg) >= 4.5,
                     "{name}: text_secondary on {bg_name} = {:.2}",
                     contrast(p.text_secondary, bg)
+                );
+            }
+            for (badge_name, fg, bg) in [
+                ("hires", p.badge_hires_text, p.badge_hires_bg),
+                ("mix", p.badge_mix_text, p.badge_mix_bg),
+                ("dsd", p.badge_dsd_text, p.badge_dsd_bg),
+                ("pcm", p.badge_pcm_text, p.badge_pcm_bg),
+                ("lossless", p.badge_lossless_text, p.badge_lossless_bg),
+                ("lossy", p.text_secondary, p.bg_surface),
+            ] {
+                assert!(
+                    contrast(fg, bg) >= 4.5,
+                    "{name}: badge {badge_name} contrast = {:.2}",
+                    contrast(fg, bg)
                 );
             }
         }

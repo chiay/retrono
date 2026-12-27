@@ -20,7 +20,12 @@ pub mod settings;
 pub mod tags;
 pub mod tracks;
 
-use crate::{icons::icon, layout::GridLayout, theme::Palette};
+use crate::{
+    format_badge::render_album_badges,
+    icons::icon,
+    layout::GridLayout,
+    theme::Palette,
+};
 use gpui_kit::{assets::IconName, *};
 use retrono_core::AlbumSummary;
 use std::path::Path;
@@ -85,7 +90,7 @@ pub fn album_card(
         (Some(y), true) => format!("{y} · {} vers", album.version_count),
         (Some(y), false) => y.to_string(),
         (None, true) => format!("{} vers", album.version_count),
-        (None, false) => album.format_badge.clone(),
+        (None, false) => String::new(),
     };
 
     div()
@@ -126,11 +131,28 @@ pub fn album_card(
         )
         .child(
             div()
+                .flex()
+                .items_center()
+                .justify_between()
                 .w_full()
-                .text_xs()
-                .text_color(palette.text_secondary)
-                .truncate()
-                .child(meta),
+                .min_w_0()
+                .gap_1p5()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(palette.text_secondary)
+                        .truncate()
+                        .child(meta),
+                )
+                .child(render_album_badges(
+                    ("alb-badge", album.id as usize),
+                    album,
+                    true,
+                    palette,
+                )),
         )
 }
 

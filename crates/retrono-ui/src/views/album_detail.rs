@@ -1,5 +1,10 @@
 use super::{artwork_box, fmt_duration};
-use crate::{icons::icon, layout::LayoutMetrics, theme::Palette};
+use crate::{
+    format_badge::{render_album_badges, render_split_format_badge},
+    icons::icon,
+    layout::LayoutMetrics,
+    theme::Palette,
+};
 use gpui_kit::{
     assets::IconName,
     component::{input::{Input, InputState}, scroll::ScrollableElement as _},
@@ -212,6 +217,13 @@ pub fn render_album_detail(
                                     )
                                 }),
                         )
+                        .when(layout.content_w >= 680.0, |el| {
+                            el.child(render_split_format_badge(
+                                &t.format_badge,
+                                t.bitrate_kbps,
+                                palette,
+                            ))
+                        })
                         .child(
                             div()
                                 .id(("ad-edit", idx))
@@ -316,7 +328,6 @@ pub fn render_album_detail(
         .or(album.artwork_path.as_deref());
     let meta_parts = [
         album.year.map(|y| y.to_string()),
-        Some(album.format_badge.clone()),
         Some(format!("{} tracks", detail.tracks.len())),
         album.genre.clone(),
     ]
@@ -381,8 +392,13 @@ pub fn render_album_detail(
                         })
                         .child(
                             div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_2()
                                 .text_xs()
                                 .text_color(palette.text_secondary)
+                                .child(render_album_badges("ad-hero-badge", album, false, palette))
                                 .child(meta_parts),
                         )
                         .child(

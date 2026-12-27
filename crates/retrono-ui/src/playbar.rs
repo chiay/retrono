@@ -47,32 +47,32 @@ pub fn render_playbar(
         IconName::Volume2
     };
     let led_color = palette.signal_color(playback.signal_path.overall_quality());
-    let (title, subtitle, artwork_path, waveform) = match playback.current_track.as_ref() {
-        Some(track) => {
-            let badge = track.format.display_badge();
-            let sub = match track
-                .artist
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                Some(artist) => format!("{artist} · {badge}"),
-                None => badge,
-            };
-            (
-                track.title.clone(),
-                sub,
-                track.artwork_path.as_deref(),
-                track.waveform.clone(),
-            )
-        }
-        None => (
-            "Nothing Playing".into(),
-            "Open an audio file to begin".into(),
-            None,
-            Arc::from([]),
-        ),
-    };
+    let (title, artist_subtitle, badge_opt, artwork_path, waveform) =
+        match playback.current_track.as_ref() {
+            Some(track) => {
+                let badge = track.format.display_badge();
+                let artist = track
+                    .artist
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                (
+                    track.title.clone(),
+                    artist,
+                    Some(badge),
+                    track.artwork_path.as_deref(),
+                    track.waveform.clone(),
+                )
+            }
+            None => (
+                "Nothing Playing".into(),
+                Some("Open an audio file to begin".into()),
+                None,
+                None,
+                Arc::from([]),
+            ),
+        };
     let base_zone = playback
         .active_device
         .clone()
@@ -136,10 +136,34 @@ pub fn render_playbar(
                         )
                         .child(
                             div()
-                                .text_xs()
-                                .text_color(palette.text_secondary)
-                                .truncate()
-                                .child(subtitle),
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .when_some(artist_subtitle, |el, artist| {
+                                    el.child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .text_color(palette.text_secondary)
+                                            .truncate()
+                                            .child(artist),
+                                    )
+                                })
+                                .when_some(badge_opt, |el, badge| {
+                                    let badge_el = if compact {
+                                        crate::format_badge::render_compact_codec_pill(
+                                            &badge, palette,
+                                        )
+                                    } else {
+                                        crate::format_badge::render_split_format_badge(
+                                            &badge, None, palette,
+                                        )
+                                    };
+                                    el.child(badge_el)
+                                }),
                         ),
                 ),
         )

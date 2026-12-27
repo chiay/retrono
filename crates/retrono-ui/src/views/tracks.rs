@@ -1,5 +1,9 @@
 use super::{empty_state, fmt_duration};
-use crate::{layout::LayoutMetrics, theme::Palette};
+use crate::{
+    format_badge::render_split_format_badge,
+    layout::LayoutMetrics,
+    theme::Palette,
+};
 use gpui_kit::{component::scroll::ScrollableElement as _, prelude::FluentBuilder, *};
 use retrono_core::TrackRow;
 use std::path::PathBuf;
@@ -24,7 +28,7 @@ pub fn render_tracks(
 
     let (show_album, show_format, col_num, col_artist, col_album, col_format, col_time) =
         if layout.content_w >= 980.0 {
-            (true, true, 36.0, 190.0, 190.0, 104.0, 56.0)
+            (true, true, 36.0, 168.0, 168.0, 176.0, 56.0)
         } else if layout.content_w >= 740.0 {
             (true, false, 36.0, 156.0, 156.0, 0.0, 54.0)
         } else {
@@ -193,13 +197,16 @@ pub fn render_tracks(
                             .when(show_format, |el| {
                                 el.child(
                                     div()
+                                        .flex()
+                                        .items_center()
                                         .w(px(col_format))
                                         .flex_shrink_0()
                                         .overflow_hidden()
-                                        .text_xs()
-                                        .text_color(palette.text_secondary)
-                                        .truncate()
-                                        .child(t.format_badge.clone()),
+                                        .child(render_split_format_badge(
+                                            &t.format_badge,
+                                            t.bitrate_kbps,
+                                            palette,
+                                        )),
                                 )
                             })
                             .child(

@@ -826,6 +826,7 @@ mod tests {
             bit_depth: 24,
             channels: 2,
             format_badge: badge.into(),
+            bitrate_kbps: None,
             artwork_hash: None,
             artwork_sm: None,
             artwork_lg: None,
@@ -1221,5 +1222,101 @@ mod tests {
         let detail = store.album_detail(album_id, None).unwrap();
         assert_eq!(detail.summary.title, "Kind of Blue (Legacy Edition)");
         assert_eq!(detail.label.as_deref(), Some("Columbia Legacy"));
+    }
+
+    fn typed_file(
+        root_id: i64,
+        dir: &str,
+        name: &str,
+        album: &str,
+        codec: &str,
+        sample_rate: u32,
+        bit_depth: u8,
+        badge: &str,
+        bitrate_kbps: Option<u32>,
+    ) -> ScannedFile {
+        let mut f = sample_file(root_id, dir, name, album, "Artist", 1, 1, badge);
+        f.codec = codec.into();
+        f.sample_rate = sample_rate;
+        f.bit_depth = bit_depth;
+        f.bitrate_kbps = bitrate_kbps;
+        f
+    }
+
+    #[test]
+    fn album_format_classification_and_bitrate_round_trip() {
+        use retrono_core::library::AlbumFormatClass;
+
+        let store = SqliteStore::open_in_memory().unwrap();
+        let root = store.add_root(PathBuf::from("/music")).unwrap();
+        store
+            .upsert_batch(vec![
+                // Uniform Hi-Res
+                typed_file(root.id, "/music/hr-uni", "01.flac", "HR Uniform", "FLAC", 96_000, 24, "FLAC 24/96", Some(2840)),
+                // Mixed Hi-Res (all tracks qualify)
+                typed_file(root.id, "/music/hr-mix", "01.flac", "HR Mixed", "FLAC", 88_200, 24, "FLAC 24/88.2", Some(2600)),
+                typed_file(root.id, "/music/hr-mix", "02.flac", "HR Mixed", "FLAC", 192_000, 24, "FLAC 24/192", Some(5200)),
+                // Mixed Hi-Res + Lossy -> MIX with breakdown
+                typed_file(root.id, "/music/mixed", "01.flac", "Mixed Album", "FLAC", 96_000, 24, "FLAC 24/96", Some(2800)),
+                typed_file(root.id, "/music/mixed", "02.mp3", "Mixed Album", "MP3", 44_100, 16, "MP3 44.1 kHz", Some(320)),
+                typed_file(root.id, "/music/mixed", "03.mp3", "Mixed Album", "MP3", 44_100, 16, "MP3 44.1 kHz", Some(320)),
+                // Uniform CD
+                typed_file(root.id, "/music/cd", "01.flac", "CD Album", "FLAC", 44_100, 16, "FLAC 16/44.1", Some(910)),
+            ])
+            .unwrap();
+
+        let snap = store.snapshot().unwrap();
+        let by_title = |t: &str| snap.albums.iter().find(|a| a.title == t).unwrap();
+
+        let hr_uni = by_title("HR Uniform");
+        assert_eq!(hr_uni.format_class, AlbumFormatClass::HiRes);
+        assert_eq!(hr_uni.format_badge, "FLAC 24/96");
+
+        let hr_mix = by_title("HR Mixed");
+        assert_eq!(hr_mix.format_class, AlbumFormatClass::HiRes);
+        assert_eq!(hr_mix.format_badge, "FLAC");
+        let hr_bd = hr_mix.format_breakdown.as_deref().unwrap();
+        assert!(hr_bd.contains("FLAC 24/88.2 (1)"));
+        assert!(hr_bd.contains("FLAC 24/192 (1)"));
+
+        let mixed = by_title("Mixed Album");
+        assert_eq!(mixed.format_class, AlbumFormatClass::Mix);
+        assert_eq!(mixed.format_badge, "MIX");
+        let mix_bd = mixed.format_breakdown.as_deref().unwrap();
+        assert!(mix_bd.contains("MP3 320 kbps (2)"));
+        assert!(mix_bd.contains("FLAC 24/96 (1)"));
+
+        let cd = by_title("CD Album");
+        assert_eq!(cd.format_class, AlbumFormatClass::Standard);
+        assert_eq!(cd.format_badge, "FLAC 16/44.1");
+
+        let mp3_track = snap.tracks.iter().find(|t| t.format_badge == "MP3 44.1 kHz").unwrap();
+        assert_eq!(mp3_track.bitrate_kbps, Some(320));
+    }
+
+    #[test]
+    fn migrate_v7_backfills_bitrate_from_file_size() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let root = store.add_root(PathBuf::from("/music")).unwrap();
+        let mut f = typed_file(root.id, "/music/mig", "01.wav", "Mig", "WAV", 44_100, 16, "WAV 16/44.1", None);
+        f.size_bytes = 176_400 * 10;
+        f.duration_secs = 10.0;
+        store.upsert_batch(vec![f]).unwrap();
+
+        store
+            .with_reader(|conn| {
+                conn.execute("UPDATE files SET bitrate_kbps = NULL", [])
+                    .unwrap();
+                conn.execute("UPDATE tracks SET bitrate_kbps = NULL", [])
+                    .unwrap();
+                conn.execute("PRAGMA user_version = 6", []).unwrap();
+                crate::schema::migrate(conn).unwrap();
+                let kbps: Option<i64> = conn
+                    .query_row("SELECT bitrate_kbps FROM tracks LIMIT 1", [], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(kbps, Some(1411));
+                Ok(())
+            })
+            .unwrap();
     }
 }

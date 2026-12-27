@@ -1,4 +1,5 @@
 mod device_picker;
+mod format_badge;
 mod icons;
 mod layout;
 mod media_controls;

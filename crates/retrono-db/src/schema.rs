@@ -56,7 +56,25 @@ pub fn migrate(conn: &Connection) -> CoreResult<()> {
     if version < 6 {
         migrate_v6(conn)?;
     }
+    if version < 7 {
+        migrate_v7(conn)?;
+    }
     Ok(())
+}
+
+fn migrate_v7(conn: &Connection) -> CoreResult<()> {
+    ensure_column(conn, "files", "bitrate_kbps", "INTEGER")?;
+    ensure_column(conn, "tracks", "bitrate_kbps", "INTEGER")?;
+    conn.execute_batch(
+        "UPDATE files
+         SET bitrate_kbps = CAST(ROUND(size_bytes * 8.0 / duration_secs / 1000.0) AS INTEGER)
+         WHERE bitrate_kbps IS NULL AND size_bytes > 0 AND duration_secs > 0.5;
+         UPDATE tracks
+         SET bitrate_kbps = (SELECT f.bitrate_kbps FROM files f WHERE f.id = tracks.file_id)
+         WHERE bitrate_kbps IS NULL;
+         PRAGMA user_version = 7;",
+    )
+    .map_err(db_err)
 }
 
 fn migrate_v6(conn: &Connection) -> CoreResult<()> {

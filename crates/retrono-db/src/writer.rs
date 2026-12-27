@@ -488,8 +488,8 @@ fn upsert_batch(conn: &mut Connection, batch: &[ScannedFile]) -> CoreResult<()> 
         let dir_str = item.dir_path.to_string_lossy().to_string();
         let file_id: i64 = tx
             .prepare_cached(
-                "INSERT INTO files (root_id, path, dir_path, mtime_secs, size_bytes, codec, sample_rate, bit_depth, channels, format_badge, duration_secs, artwork_hash)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                "INSERT INTO files (root_id, path, dir_path, mtime_secs, size_bytes, codec, sample_rate, bit_depth, channels, format_badge, bitrate_kbps, duration_secs, artwork_hash)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
                  ON CONFLICT(path) DO UPDATE SET
                    root_id = excluded.root_id,
                    dir_path = excluded.dir_path,
@@ -500,6 +500,7 @@ fn upsert_batch(conn: &mut Connection, batch: &[ScannedFile]) -> CoreResult<()> 
                    bit_depth = excluded.bit_depth,
                    channels = excluded.channels,
                    format_badge = excluded.format_badge,
+                   bitrate_kbps = excluded.bitrate_kbps,
                    duration_secs = excluded.duration_secs,
                    artwork_hash = COALESCE(excluded.artwork_hash, files.artwork_hash)
                  RETURNING id",
@@ -517,6 +518,7 @@ fn upsert_batch(conn: &mut Connection, batch: &[ScannedFile]) -> CoreResult<()> 
                     item.bit_depth as i64,
                     item.channels as i64,
                     item.format_badge,
+                    item.bitrate_kbps.map(|b| b as i64),
                     item.duration_secs,
                     item.artwork_hash,
                 ],
@@ -551,9 +553,9 @@ fn upsert_batch(conn: &mut Connection, batch: &[ScannedFile]) -> CoreResult<()> 
         let track_id: i64 = tx
             .prepare_cached(
                 "INSERT INTO tracks (file_id, album_id, version_id, artist_id, title, artist_name, disc_no, track_no, genre, duration_secs, format_badge,
-                                     codec, sample_rate, bit_depth, channels, year, label, root_id,
+                                     codec, sample_rate, bit_depth, channels, bitrate_kbps, year, label, root_id,
                                      composer_id, composer_name, work_id, work_title, movement_no, movement_title)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)
                  ON CONFLICT(file_id) DO UPDATE SET
                    album_id = excluded.album_id,
                    version_id = excluded.version_id,
@@ -569,6 +571,7 @@ fn upsert_batch(conn: &mut Connection, batch: &[ScannedFile]) -> CoreResult<()> 
                    sample_rate = excluded.sample_rate,
                    bit_depth = excluded.bit_depth,
                    channels = excluded.channels,
+                   bitrate_kbps = excluded.bitrate_kbps,
                    year = excluded.year,
                    label = excluded.label,
                    root_id = excluded.root_id,
@@ -598,6 +601,7 @@ fn upsert_batch(conn: &mut Connection, batch: &[ScannedFile]) -> CoreResult<()> 
                     item.sample_rate as i64,
                     item.bit_depth as i64,
                     item.channels as i64,
+                    item.bitrate_kbps.map(|b| b as i64),
                     item.year,
                     item.label,
                     item.root_id,

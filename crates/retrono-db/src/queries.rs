@@ -4,6 +4,7 @@ use retrono_core::{
     CoreResult, FolderEntry, GenreSummary, HistoryEntry, LibrarySnapshot, LibraryStats,
     ListenLaterItem, PlayActionPrefs, PlaylistSummary, Profile, QueueEntry, SearchResults,
     StorageRoot, TrackAnalysis, TrackRow, UserStateSnapshot,
+    library::{AlbumFormatClass, is_lossless_codec},
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::{HashMap, HashSet};
@@ -88,7 +89,12 @@ const ALBUM_SELECT: &str = "
         a.artwork_path,
         a.dominant_rgb,
         COALESCE(va.version_count, 0) AS version_count,
-        COALESCE(pt.track_count, 0) AS track_count
+        COALESCE(pt.track_count, 0) AS track_count,
+        COALESCE(pt.hires_count, 0) AS hires_count,
+        COALESCE(pt.distinct_codecs, 0) AS distinct_codecs,
+        COALESCE(pt.min_codec, '') AS min_codec,
+        COALESCE(pt.distinct_specs, 0) AS distinct_specs,
+        pt.track_specs
     FROM albums a
     LEFT JOIN (
         SELECT
@@ -103,14 +109,139 @@ const ALBUM_SELECT: &str = "
         GROUP BY album_id
     ) va ON va.album_id = a.id
     LEFT JOIN (
-        SELECT t.album_id, COUNT(*) AS track_count
+        SELECT
+            t.album_id,
+            COUNT(*) AS track_count,
+            SUM(CASE
+                WHEN UPPER(t.codec) = 'DSD'
+                  OR (UPPER(t.codec) IN ('FLAC', 'ALAC', 'WAV', 'AIFF')
+                      AND (t.bit_depth >= 24 OR t.sample_rate >= 88200))
+                THEN 1 ELSE 0
+            END) AS hires_count,
+            COUNT(DISTINCT UPPER(t.codec)) AS distinct_codecs,
+            MIN(UPPER(t.codec)) AS min_codec,
+            COUNT(DISTINCT t.format_badge) AS distinct_specs,
+            GROUP_CONCAT(
+                UPPER(t.codec) || '|' || t.format_badge || '|' || COALESCE(t.bitrate_kbps, 0),
+                CHAR(31)
+            ) AS track_specs
         FROM tracks t
         JOIN album_versions v ON v.id = t.version_id
         WHERE v.is_primary = 1
         GROUP BY t.album_id
     ) pt ON pt.album_id = a.id";
 
+fn build_format_breakdown(track_specs: &str) -> (String, Option<String>) {
+    let mut lossless_counts: HashMap<String, usize> = HashMap::new();
+    let mut lossy_groups: HashMap<(String, String), (usize, HashSet<u32>)> = HashMap::new();
+    let mut single_badge: Option<String> = None;
+
+    for item in track_specs.split('\x1f') {
+        let mut parts = item.splitn(3, '|');
+        let Some(codec) = parts.next() else { continue };
+        let Some(badge) = parts.next() else { continue };
+        let kbps = parts
+            .next()
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0);
+        if badge.is_empty() {
+            continue;
+        }
+        if single_badge.is_none() {
+            single_badge = Some(badge.to_string());
+        }
+        if is_lossless_codec(codec) {
+            *lossless_counts.entry(badge.to_string()).or_insert(0) += 1;
+        } else {
+            let entry = lossy_groups
+                .entry((codec.to_string(), badge.to_string()))
+                .or_insert_with(|| (0, HashSet::new()));
+            entry.0 += 1;
+            if kbps > 0 {
+                entry.1.insert(kbps);
+            }
+        }
+    }
+
+    let mut entries: Vec<(String, usize)> = lossless_counts.into_iter().collect();
+    for ((codec, badge), (count, rates)) in lossy_groups {
+        let label = if rates.len() == 1 {
+            let kbps = *rates.iter().next().unwrap();
+            format!("{codec} {kbps} kbps")
+        } else {
+            badge
+        };
+        entries.push((label, count));
+    }
+    entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let fallback = single_badge.unwrap_or_default();
+    if entries.is_empty() {
+        (fallback, None)
+    } else {
+        let text = entries
+            .into_iter()
+            .map(|(label, count)| format!("{label} ({count})"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        (fallback, Some(text))
+    }
+}
+
+fn classify_album_format(
+    fallback_badge: String,
+    track_count: u32,
+    hires_count: u32,
+    distinct_codecs: u32,
+    min_codec: &str,
+    distinct_specs: u32,
+    track_specs: Option<&str>,
+) -> (String, AlbumFormatClass, Option<String>) {
+    if track_count == 0 {
+        return (fallback_badge, AlbumFormatClass::Standard, None);
+    }
+    let (first_spec, breakdown) = track_specs
+        .map(build_format_breakdown)
+        .unwrap_or_else(|| (String::new(), None));
+    let single_spec = if !first_spec.is_empty() {
+        first_spec
+    } else {
+        fallback_badge
+    };
+
+    if hires_count == track_count {
+        if distinct_specs <= 1 {
+            (single_spec, AlbumFormatClass::HiRes, None)
+        } else if distinct_codecs == 1 {
+            (min_codec.to_string(), AlbumFormatClass::HiRes, breakdown)
+        } else {
+            (String::new(), AlbumFormatClass::HiRes, breakdown)
+        }
+    } else if distinct_specs > 1 {
+        ("MIX".into(), AlbumFormatClass::Mix, breakdown)
+    } else {
+        (single_spec, AlbumFormatClass::Standard, None)
+    }
+}
+
 fn map_album_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AlbumSummary> {
+    let raw_badge: String = r.get(6)?;
+    let track_count = r.get::<_, i64>(10)? as u32;
+    let hires_count = r.get::<_, i64>(11)? as u32;
+    let distinct_codecs = r.get::<_, i64>(12)? as u32;
+    let min_codec: String = r.get(13)?;
+    let distinct_specs = r.get::<_, i64>(14)? as u32;
+    let track_specs: Option<String> = r.get(15)?;
+    let (format_badge, format_class, format_breakdown) = classify_album_format(
+        raw_badge,
+        track_count,
+        hires_count,
+        distinct_codecs,
+        &min_codec,
+        distinct_specs,
+        track_specs.as_deref(),
+    );
+
     Ok(AlbumSummary {
         id: r.get(0)?,
         title: r.get(1)?,
@@ -118,11 +249,13 @@ fn map_album_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AlbumSummary> {
         artist_name: r.get(3)?,
         year: r.get(4)?,
         genre: r.get(5)?,
-        format_badge: r.get(6)?,
+        format_badge,
+        format_class,
+        format_breakdown,
         artwork_path: r.get::<_, Option<String>>(7)?.map(PathBuf::from),
         dominant_rgb: parse_rgb(r.get(8)?),
         version_count: r.get::<_, i64>(9)? as u32,
-        track_count: r.get::<_, i64>(10)? as u32,
+        track_count,
     })
 }
 
@@ -152,7 +285,12 @@ pub fn load_albums_by_ids(conn: &Connection, ids: &[i64]) -> CoreResult<Vec<Albu
                 a.artwork_path,
                 a.dominant_rgb,
                 COALESCE(va.version_count, 0) AS version_count,
-                COALESCE(pt.track_count, 0) AS track_count
+                COALESCE(pt.track_count, 0) AS track_count,
+                COALESCE(pt.hires_count, 0) AS hires_count,
+                COALESCE(pt.distinct_codecs, 0) AS distinct_codecs,
+                COALESCE(pt.min_codec, '') AS min_codec,
+                COALESCE(pt.distinct_specs, 0) AS distinct_specs,
+                pt.track_specs
             FROM albums a
             LEFT JOIN (
                 SELECT
@@ -168,7 +306,22 @@ pub fn load_albums_by_ids(conn: &Connection, ids: &[i64]) -> CoreResult<Vec<Albu
                 GROUP BY album_id
             ) va ON va.album_id = a.id
             LEFT JOIN (
-                SELECT t.album_id, COUNT(*) AS track_count
+                SELECT
+                    t.album_id,
+                    COUNT(*) AS track_count,
+                    SUM(CASE
+                        WHEN UPPER(t.codec) = 'DSD'
+                          OR (UPPER(t.codec) IN ('FLAC', 'ALAC', 'WAV', 'AIFF')
+                              AND (t.bit_depth >= 24 OR t.sample_rate >= 88200))
+                        THEN 1 ELSE 0
+                    END) AS hires_count,
+                    COUNT(DISTINCT UPPER(t.codec)) AS distinct_codecs,
+                    MIN(UPPER(t.codec)) AS min_codec,
+                    COUNT(DISTINCT t.format_badge) AS distinct_specs,
+                    GROUP_CONCAT(
+                        UPPER(t.codec) || '|' || t.format_badge || '|' || COALESCE(t.bitrate_kbps, 0),
+                        CHAR(31)
+                    ) AS track_specs
                 FROM tracks t
                 JOIN album_versions v ON v.id = t.version_id
                 WHERE v.is_primary = 1 AND t.album_id IN ({ph})
@@ -231,7 +384,8 @@ const TRACK_SELECT: &str = "
         t.play_count,
         t.composer_name,
         t.work_title,
-        t.movement_title
+        t.movement_title,
+        COALESCE(t.bitrate_kbps, f.bitrate_kbps)
     FROM tracks t
     JOIN files f ON f.id = t.file_id
     JOIN albums a ON a.id = t.album_id";
@@ -250,6 +404,7 @@ fn map_track_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TrackRow> {
         track_no: r.get::<_, i64>(9)? as u32,
         duration_secs: r.get(10)?,
         format_badge: r.get(11)?,
+        bitrate_kbps: r.get::<_, Option<i64>>(18)?.filter(|&b| b > 0).map(|b| b as u32),
         genre: r.get(12)?,
         is_favorite: r.get::<_, i64>(13)? != 0,
         play_count: r.get::<_, i64>(14)? as u32,
@@ -690,7 +845,8 @@ pub fn search_fts(conn: &Connection, query: &str, limit: usize) -> CoreResult<Se
                 t.play_count,
                 t.composer_name,
                 t.work_title,
-                t.movement_title
+                t.movement_title,
+                COALESCE(t.bitrate_kbps, f.bitrate_kbps)
              FROM fts_tracks
              JOIN tracks t ON t.id = fts_tracks.rowid
              JOIN files f ON f.id = t.file_id

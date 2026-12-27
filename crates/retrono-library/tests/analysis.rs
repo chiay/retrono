@@ -131,6 +131,7 @@ fn calibrated_sine_matches_itu_bs1770_within_0_1_db() {
         bit_depth: 24,
         channels: 2,
         format_badge: "WAV 24/48".into(),
+        bitrate_kbps: None,
         artwork_hash: None,
         artwork_sm: None,
         artwork_lg: None,

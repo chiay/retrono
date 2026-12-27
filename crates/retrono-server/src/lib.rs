@@ -3051,6 +3051,7 @@ mod tests {
             bit_depth: 16,
             channels: 2,
             format_badge: "WAV 16/44.1".into(),
+            bitrate_kbps: None,
             artwork_hash: Some("cached".into()),
             artwork_sm: Some(fake_art.clone()),
             artwork_lg: None,

@@ -131,7 +131,8 @@ pub fn execute_focus(conn: &Connection, query: &FocusQuery, limit: usize) -> Cor
             .prepare(&format!(
                 "SELECT t.id, t.album_id, t.version_id, t.artist_id, f.path, t.title, t.artist_name,
                         a.title, t.disc_no, t.track_no, t.duration_secs, t.format_badge, t.genre,
-                        t.is_favorite, t.play_count, t.composer_name, t.work_title, t.movement_title
+                        t.is_favorite, t.play_count, t.composer_name, t.work_title, t.movement_title,
+                        COALESCE(t.bitrate_kbps, f.bitrate_kbps)
                  FROM tracks t
                  JOIN files f ON f.id = t.file_id
                  JOIN albums a ON a.id = t.album_id
@@ -154,6 +155,10 @@ pub fn execute_focus(conn: &Connection, query: &FocusQuery, limit: usize) -> Cor
                     track_no: r.get::<_, i64>(9)? as u32,
                     duration_secs: r.get(10)?,
                     format_badge: r.get(11)?,
+                    bitrate_kbps: r
+                        .get::<_, Option<i64>>(18)?
+                        .filter(|&b| b > 0)
+                        .map(|b| b as u32),
                     genre: r.get(12)?,
                     is_favorite: r.get::<_, i64>(13)? != 0,
                     play_count: r.get::<_, i64>(14)? as u32,

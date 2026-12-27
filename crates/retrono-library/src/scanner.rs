@@ -1,10 +1,11 @@
 use crate::artwork::{ArtworkCache, CachedArtwork};
 use lofty::config::ParseOptions;
-use lofty::file::{AudioFile, TaggedFileExt};
+use lofty::file::{AudioFile, FileType, TaggedFileExt};
+use lofty::mp4::{Mp4Codec, Mp4File};
 use lofty::probe::Probe;
 use lofty::tag::{Accessor, ItemKey};
 use rayon::prelude::*;
-use retrono_core::{CoreResult, ScannedFile, StorageRoot};
+use retrono_core::{CoreResult, ScannedFile, StorageRoot, library::estimate_bitrate_kbps};
 use retrono_db::{SqliteStore, schema::version_folder_key};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -208,6 +209,60 @@ fn format_badge(codec: &str, bit_depth: u8, sample_rate: u32) -> String {
     }
 }
 
+fn map_mp4_codec(codec: Option<Mp4Codec>, ext: &str, bit_depth: Option<u8>) -> &'static str {
+    match codec {
+        Some(Mp4Codec::ALAC) => "ALAC",
+        Some(Mp4Codec::AAC) => "AAC",
+        Some(Mp4Codec::FLAC) => "FLAC",
+        Some(Mp4Codec::MP3) => "MP3",
+        _ => {
+            if ext.eq_ignore_ascii_case("alac") || bit_depth.is_some_and(|b| b >= 16) {
+                "ALAC"
+            } else {
+                "AAC"
+            }
+        }
+    }
+}
+
+fn detect_codec(path: &Path, tagged: &lofty::file::TaggedFile) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default();
+    if tagged.file_type() == FileType::Mp4
+        || matches!(ext.to_ascii_lowercase().as_str(), "m4a" | "mp4" | "alac")
+    {
+        let mp4_codec = std::fs::File::open(path).ok().and_then(|mut f| {
+            let opts = ParseOptions::new().read_tags(false).read_cover_art(false);
+            Mp4File::read_from(&mut f, opts)
+                .ok()
+                .and_then(|m| m.properties().codec())
+        });
+        return map_mp4_codec(mp4_codec, ext, tagged.properties().bit_depth());
+    }
+    codec_label(path)
+}
+
+fn peek_dsf_header(path: &Path) -> Option<(u32, u16, f64, u32)> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut hdr = [0u8; 80];
+    f.read_exact(&mut hdr).ok()?;
+    if &hdr[0..4] != b"DSD " || &hdr[28..32] != b"fmt " {
+        return None;
+    }
+    let channels = u32::from_le_bytes(hdr[52..56].try_into().ok()?) as u16;
+    let sample_rate = u32::from_le_bytes(hdr[56..60].try_into().ok()?);
+    let sample_count = u64::from_le_bytes(hdr[64..72].try_into().ok()?);
+    if channels == 0 || sample_rate == 0 {
+        return None;
+    }
+    let duration_secs = sample_count as f64 / sample_rate as f64;
+    let bitrate_kbps = ((sample_rate as u64 * channels as u64 + 500) / 1000) as u32;
+    Some((sample_rate, channels, duration_secs, bitrate_kbps))
+}
+
 fn codec_label(path: &Path) -> &'static str {
     match path
         .extension()
@@ -217,13 +272,14 @@ fn codec_label(path: &Path) -> &'static str {
         .as_str()
     {
         "flac" => "FLAC",
-        "alac" | "m4a" | "mp4" => "ALAC",
+        "alac" => "ALAC",
+        // Default unprobed .m4a/.mp4 containers to lossy AAC so they are never mislabeled as Hi-Res.
+        "m4a" | "mp4" | "aac" => "AAC",
         "wav" => "WAV",
         "aiff" | "aif" | "aifc" | "caf" => "AIFF",
         "mp3" => "MP3",
         "ogg" | "oga" => "OGG",
         "opus" => "OPUS",
-        "aac" => "AAC",
         "dsf" | "dff" => "DSD",
         _ => "AUDIO",
     }
@@ -246,15 +302,20 @@ fn parse_audio_file_with_art(
         .to_string();
     let (_, album_fallback) = version_folder_key(&dir_path);
     let inferred_disc = infer_disc_from_dir(&dir_path);
-    let codec = codec_label(path).to_string();
 
     let opts = ParseOptions::new().read_cover_art(read_cover_art);
     if let Ok(tagged) = Probe::open(path).and_then(|p| p.options(opts).read()) {
+        let codec = detect_codec(path, &tagged).to_string();
         let props = tagged.properties();
         let duration_secs = props.duration().as_secs_f64();
         let sample_rate = props.sample_rate().unwrap_or(44_100);
         let bit_depth = props.bit_depth().unwrap_or(16);
         let channels = props.channels().unwrap_or(2) as u16;
+        let bitrate_kbps = props
+            .audio_bitrate()
+            .filter(|&b| b > 0)
+            .or_else(|| props.overall_bitrate().filter(|&b| b > 0))
+            .or_else(|| estimate_bitrate_kbps(size_bytes, duration_secs));
         let tag = tagged.primary_tag().or_else(|| tagged.first_tag());
 
         let title = tag
@@ -353,6 +414,7 @@ fn parse_audio_file_with_art(
             bit_depth,
             channels,
             format_badge: badge,
+            bitrate_kbps,
             artwork_hash: art.map(|a| a.hash.clone()),
             artwork_sm: art.map(|a| a.path_sm.clone()),
             artwork_lg: art.map(|a| a.path_lg.clone()),
@@ -370,11 +432,17 @@ fn parse_audio_file_with_art(
     }
 
     // Fallback for containers lofty cannot parse (e.g. DSF/DFF or minimal WAV headers)
-    let badge = if codec == "DSD" {
-        "DSD64".into()
+    let codec = codec_label(path).to_string();
+    let (sample_rate, bit_depth, channels, duration_secs, bitrate_kbps) = if codec == "DSD" {
+        if let Some((sr, ch, dur, kbps)) = peek_dsf_header(path) {
+            (sr, 1u8, ch, dur, Some(kbps))
+        } else {
+            (2_822_400u32, 1u8, 2u16, 0.0, None)
+        }
     } else {
-        format_badge(&codec, 16, 44_100)
+        (44_100u32, 16u8, 2u16, 0.0, estimate_bitrate_kbps(size_bytes, 0.0))
     };
+    let badge = format_badge(&codec, bit_depth, sample_rate);
     let file = ScannedFile {
         root_id,
         path: path.to_path_buf(),
@@ -389,12 +457,13 @@ fn parse_audio_file_with_art(
         genre: None,
         disc_no: inferred_disc.unwrap_or(1),
         track_no: 0,
-        duration_secs: 0.0,
+        duration_secs,
         codec,
-        sample_rate: 44_100,
-        bit_depth: 16,
-        channels: 2,
+        sample_rate,
+        bit_depth,
+        channels,
         format_badge: badge,
+        bitrate_kbps,
         artwork_hash: dir_art.map(|a| a.hash.clone()),
         artwork_sm: dir_art.map(|a| a.path_sm.clone()),
         artwork_lg: dir_art.map(|a| a.path_lg.clone()),
@@ -422,4 +491,54 @@ fn infer_disc_from_dir(dir: &Path) -> Option<u32> {
     }
     let digits: String = name.chars().filter(|c| c.is_ascii_digit()).collect();
     digits.parse::<u32>().ok().filter(|&d| d > 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codec_label_defaults_m4a_to_lossy_aac() {
+        assert_eq!(codec_label(Path::new("track.m4a")), "AAC");
+        assert_eq!(codec_label(Path::new("track.mp4")), "AAC");
+        assert_eq!(codec_label(Path::new("track.alac")), "ALAC");
+        assert_eq!(codec_label(Path::new("track.flac")), "FLAC");
+        assert_eq!(codec_label(Path::new("track.wav")), "WAV");
+        assert_eq!(codec_label(Path::new("track.dsf")), "DSD");
+        assert_eq!(codec_label(Path::new("track.mp3")), "MP3");
+        assert_eq!(codec_label(Path::new("track.opus")), "OPUS");
+    }
+
+    #[test]
+    fn map_mp4_codec_distinguishes_alac_and_aac() {
+        assert_eq!(map_mp4_codec(Some(Mp4Codec::ALAC), "m4a", Some(16)), "ALAC");
+        assert_eq!(map_mp4_codec(Some(Mp4Codec::AAC), "m4a", Some(16)), "AAC");
+        assert_eq!(map_mp4_codec(Some(Mp4Codec::FLAC), "m4a", None), "FLAC");
+        assert_eq!(map_mp4_codec(Some(Mp4Codec::MP3), "mp4", None), "MP3");
+        assert_eq!(map_mp4_codec(None, "m4a", None), "AAC");
+        assert_eq!(map_mp4_codec(None, "m4a", Some(24)), "ALAC");
+        assert_eq!(map_mp4_codec(None, "alac", None), "ALAC");
+    }
+
+    #[test]
+    fn peek_dsf_header_reads_rate_channels_duration_and_bitrate() {
+        let mut hdr = [0u8; 80];
+        hdr[0..4].copy_from_slice(b"DSD ");
+        hdr[28..32].copy_from_slice(b"fmt ");
+        hdr[52..56].copy_from_slice(&2u32.to_le_bytes());
+        hdr[56..60].copy_from_slice(&2_822_400u32.to_le_bytes());
+        hdr[64..72].copy_from_slice(&(2_822_400u64 * 10).to_le_bytes());
+        let path = std::env::temp_dir().join(format!(
+            "retrono_dsf_peek_test_{}.dsf",
+            std::process::id()
+        ));
+        std::fs::write(&path, hdr).unwrap();
+        let res = peek_dsf_header(&path);
+        let _ = std::fs::remove_file(&path);
+        let (sr, ch, dur, kbps) = res.unwrap();
+        assert_eq!(sr, 2_822_400);
+        assert_eq!(ch, 2);
+        assert!((dur - 10.0).abs() < 1e-6);
+        assert_eq!(kbps, 5645);
+    }
 }

@@ -1,6 +1,6 @@
 use crate::focus::{build_where, execute_focus};
 use crate::queries::similar_tracks;
-use crate::schema::{db_err, normalize_key, parse_rgb};
+use crate::schema::{db_err, normalize_key};
 use retrono_core::{
     AlbumSummary, AlbumWorkGroup, ArtistCreditAppearance, Bookmark, ComposerSummary, CoreError,
     CoreResult, CreditEntry, DailyMix, FocusQuery, PerformanceSummary, RadioStation, Route,
@@ -277,7 +277,8 @@ pub fn work_detail(conn: &Connection, work_id: i64) -> CoreResult<WorkDetail> {
         .prepare(
             "SELECT t.id, t.album_id, t.version_id, t.artist_id, f.path, t.title, t.artist_name,
                     a.title, t.disc_no, t.track_no, t.duration_secs, t.format_badge, t.genre,
-                    t.is_favorite, t.play_count, t.composer_name, t.work_title, t.movement_title
+                    t.is_favorite, t.play_count, t.composer_name, t.work_title, t.movement_title,
+                    COALESCE(t.bitrate_kbps, f.bitrate_kbps)
              FROM tracks t
              JOIN files f ON f.id = t.file_id
              JOIN albums a ON a.id = t.album_id
@@ -538,38 +539,26 @@ pub fn entity_tags(conn: &Connection, entity_type: &str, entity_id: i64) -> Core
 pub fn tag_items(conn: &Connection, tag_id: i64) -> CoreResult<(Vec<AlbumSummary>, Vec<TrackRow>)> {
     let mut astmt = conn
         .prepare(
-            "SELECT a.id, a.title, a.artist_id, a.artist_name, a.year, a.genre, '', a.artwork_path, a.dominant_rgb, 1, 0
+            "SELECT a.id
              FROM entity_tags et
              JOIN albums a ON a.id = et.entity_id
              WHERE et.tag_id = ?1 AND et.entity_type = 'album'
              ORDER BY a.norm_title ASC",
         )
         .map_err(db_err)?;
-    let albums = astmt
-        .query_map(params![tag_id], |r| {
-            Ok(AlbumSummary {
-                id: r.get(0)?,
-                title: r.get(1)?,
-                artist_id: r.get(2)?,
-                artist_name: r.get(3)?,
-                year: r.get(4)?,
-                genre: r.get(5)?,
-                format_badge: r.get(6)?,
-                artwork_path: r.get::<_, Option<String>>(7)?.map(PathBuf::from),
-                dominant_rgb: parse_rgb(r.get(8)?),
-                version_count: 1,
-                track_count: 0,
-            })
-        })
+    let album_ids: Vec<i64> = astmt
+        .query_map(params![tag_id], |r| r.get::<_, i64>(0))
         .map_err(db_err)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(db_err)?;
+    let albums = crate::queries::load_albums_by_ids(conn, &album_ids)?;
 
     let mut tstmt = conn
         .prepare(
             "SELECT t.id, t.album_id, t.version_id, t.artist_id, f.path, t.title, t.artist_name,
                     a.title, t.disc_no, t.track_no, t.duration_secs, t.format_badge, t.genre,
-                    t.is_favorite, t.play_count, t.composer_name, t.work_title, t.movement_title
+                    t.is_favorite, t.play_count, t.composer_name, t.work_title, t.movement_title,
+                    COALESCE(t.bitrate_kbps, f.bitrate_kbps)
              FROM entity_tags et
              JOIN tracks t ON t.id = et.entity_id
              JOIN files f ON f.id = t.file_id
@@ -963,7 +952,8 @@ pub fn hybrid_local_radio(
     if let Ok(mut stmt) = conn.prepare(&format!(
         "SELECT t.id, t.album_id, t.version_id, t.artist_id, f.path, t.title, t.artist_name,
                 a.title, t.disc_no, t.track_no, t.duration_secs, t.format_badge, t.genre,
-                t.is_favorite, t.play_count, t.composer_name, t.work_title, t.movement_title
+                t.is_favorite, t.play_count, t.composer_name, t.work_title, t.movement_title,
+                COALESCE(t.bitrate_kbps, f.bitrate_kbps)
          FROM tracks t
          JOIN files f ON f.id = t.file_id
          JOIN albums a ON a.id = t.album_id
@@ -1005,6 +995,7 @@ pub fn generate_daily_mixes(conn: &Connection, max_mixes: usize) -> CoreResult<V
                 "SELECT t.id, t.album_id, t.version_id, t.artist_id, f.path, t.title, t.artist_name,
                         a.title, t.disc_no, t.track_no, t.duration_secs, t.format_badge, t.genre,
                         t.is_favorite, t.play_count, t.composer_name, t.work_title, t.movement_title,
+                        COALESCE(t.bitrate_kbps, f.bitrate_kbps),
                         a.artwork_path
                  FROM tracks t
                  JOIN files f ON f.id = t.file_id
@@ -1018,7 +1009,7 @@ pub fn generate_daily_mixes(conn: &Connection, max_mixes: usize) -> CoreResult<V
             .query_map(params![genre], |r| {
                 Ok((
                     map_full_track_row(r)?,
-                    r.get::<_, Option<String>>(18)?.map(PathBuf::from),
+                    r.get::<_, Option<String>>(19)?.map(PathBuf::from),
                 ))
             })
             .map_err(db_err)?
@@ -1054,6 +1045,10 @@ fn map_full_track_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TrackRow> {
         track_no: r.get::<_, i64>(9)? as u32,
         duration_secs: r.get(10)?,
         format_badge: r.get(11)?,
+        bitrate_kbps: r
+            .get::<_, Option<i64>>(18)?
+            .filter(|&b| b > 0)
+            .map(|b| b as u32),
         genre: r.get(12)?,
         is_favorite: r.get::<_, i64>(13)? != 0,
         play_count: r.get::<_, i64>(14)? as u32,
