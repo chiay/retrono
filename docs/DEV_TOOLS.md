@@ -12,8 +12,9 @@ Installation, verification, and uninstallation guide for all core, milestone-spe
 | :--- | :--- | :--- | :--- |
 | **Rust (`rustup` + `1.101.0`)** | M0+ | Required | Compiles workspace (`rust-toolchain.toml` pins `1.101.0`, required by `gpui-macros v0.3.0`). |
 | **MSVC Build Tools / Xcode CLT / Linux dev packages** | M0+ | Required | Native C linker, OS audio headers, and GPU/windowing libraries. |
-| **LLVM / Clang (`libclang`)** | M3 | Recommended | Required by `bindgen` for `bliss-audio-aubio-sys` and optional C-FFI crates. |
-| **CMake** | M3 | Recommended | Builds native C sub-dependencies (e.g., `aubio`) when compiling from source. |
+| **cargo-deny** | CI / Hygiene | Recommended | Enforces dependency license policy against `deny.toml` (`cargo deny check licenses`). |
+| **LLVM / Clang (`libclang`)** | Optional / Linux CI | Optional | Needed by `bindgen` for optional C-FFI `-sys` crates (e.g., `--features pipewire`, `--features ffmpeg`). *Note: M3 audio analysis (`ebur128` + `rustfft`) is 100% pure Rust and does not require LLVM/Clang.* |
+| **CMake** | Optional / Linux CI | Optional | Needed only when building native C sub-dependencies for optional features or Linux CI. *Note: M3 audio analysis does not require CMake.* |
 | **FFmpeg (CLI)** | M3 | Recommended | Cross-checks `ebur128` LUFS/True Peak values (`±0.1 dB` gate) and generates test fixtures. |
 | **FFmpeg Dev Libraries (`vcpkg` / system dev)** | `--features ffmpeg` | Optional | Enables `ffmpeg-next` fallback decoder (`WavPack`, `APE`, `SACD ISO`, WMA, AC3/DTS, HLS). |
 | **Windows ASIO Driver (Runtime / Testing)** | M4+ (Windows) | Optional | Runtime only (e.g., DAC vendor driver or **FlexASIO** for local testing). No Steinberg ASIO SDK or `--features asio` flag is required (`azo` talks to COM directly). |
@@ -101,7 +102,8 @@ sudo rm -rf /Library/Developer/CommandLineTools
 sudo apt-get update
 sudo apt-get install -y \
   build-essential libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev \
-  libxcb1-dev libwayland-dev libfontconfig1-dev libvulkan-dev pkg-config
+  libxcb1-dev libx11-dev libx11-xcb-dev libwayland-dev libfontconfig1-dev \
+  libvulkan-dev pkg-config
 ```
 
 **Verify:**
@@ -113,88 +115,33 @@ pkg-config --modversion alsa xkbcommon vulkan
 ```bash
 sudo apt-get remove --purge -y \
   libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev \
-  libxcb1-dev libwayland-dev libfontconfig1-dev libvulkan-dev pkg-config
+  libxcb1-dev libx11-dev libx11-xcb-dev libwayland-dev libfontconfig1-dev \
+  libvulkan-dev pkg-config
 sudo apt-get autoremove -y
 ```
 
 ---
 
-## 2. Audio Analysis & Verification Tools (M3)
+## 2. Verification & CI Hygiene Tools
 
-### LLVM / Clang (`libclang`)
-Needed by `bindgen` for `bliss-audio-aubio-sys` and any optional C-FFI `-sys` crates.
+### `cargo-deny` (License Policy Check)
+Used by the GitHub Actions CI `hygiene` job to audit third-party dependency licenses against `deny.toml`.
 
 **Install:**
-- **Windows:**
-  ```powershell
-  winget install -e --id LLVM.LLVM
-  # Set LIBCLANG_PATH only if bindgen cannot auto-locate libclang.dll:
-  [Environment]::SetEnvironmentVariable("LIBCLANG_PATH", "C:\Program Files\LLVM\bin", "User")
-  ```
-- **macOS:**
-  ```bash
-  brew install llvm
-  ```
-- **Linux (Debian / Ubuntu):**
-  ```bash
-  sudo apt-get install -y clang libclang-dev
-  ```
+```bash
+cargo install cargo-deny --locked
+```
 
 **Verify:**
 ```bash
-clang --version
+cargo deny --version
+cargo deny check licenses
 ```
 
 **Uninstall:**
-- **Windows:**
-  ```powershell
-  winget uninstall -e --id LLVM.LLVM
-  [Environment]::SetEnvironmentVariable("LIBCLANG_PATH", $null, "User")
-  ```
-- **macOS:**
-  ```bash
-  brew uninstall llvm
-  ```
-- **Linux (Debian / Ubuntu):**
-  ```bash
-  sudo apt-get remove --purge -y clang libclang-dev && sudo apt-get autoremove -y
-  ```
-
-### CMake
-Needed when a `-sys` crate builds native C libraries (such as `aubio`) from source.
-
-**Install:**
-- **Windows:**
-  ```powershell
-  winget install -e --id Kitware.CMake
-  ```
-- **macOS:**
-  ```bash
-  brew install cmake
-  ```
-- **Linux (Debian / Ubuntu):**
-  ```bash
-  sudo apt-get install -y cmake
-  ```
-
-**Verify:**
 ```bash
-cmake --version
+cargo uninstall cargo-deny
 ```
-
-**Uninstall:**
-- **Windows:**
-  ```powershell
-  winget uninstall -e --id Kitware.CMake
-  ```
-- **macOS:**
-  ```bash
-  brew uninstall cmake
-  ```
-- **Linux (Debian / Ubuntu):**
-  ```bash
-  sudo apt-get remove --purge -y cmake && sudo apt-get autoremove -y
-  ```
 
 ### FFmpeg (CLI)
 Used in M3 to cross-check `ebur128` LUFS/True Peak output within `±0.1 dB` and generate audio test fixtures.
@@ -234,7 +181,84 @@ ffmpeg -version
 
 ---
 
-## 3. Optional Feature-Gated Build Dependencies
+## 3. Optional Feature-Gated & C-FFI Build Dependencies
+
+> M3 audio analysis (`ebur128` + `rustfft` 23D acoustic vectors) is **100% pure Rust** and requires neither LLVM/Clang nor CMake. Install the tools below only for optional C-FFI features or matching the Linux CI environment.
+
+### LLVM / Clang (`libclang`)
+Needed by `bindgen` for optional C-FFI `-sys` crates (e.g., `--features pipewire` or `--features ffmpeg`).
+
+**Install:**
+- **Windows:**
+  ```powershell
+  winget install -e --id LLVM.LLVM
+  # Set LIBCLANG_PATH only if bindgen cannot auto-locate libclang.dll:
+  [Environment]::SetEnvironmentVariable("LIBCLANG_PATH", "C:\Program Files\LLVM\bin", "User")
+  ```
+- **macOS:**
+  ```bash
+  brew install llvm
+  ```
+- **Linux (Debian / Ubuntu):**
+  ```bash
+  sudo apt-get install -y clang libclang-dev
+  ```
+
+**Verify:**
+```bash
+clang --version
+```
+
+**Uninstall:**
+- **Windows:**
+  ```powershell
+  winget uninstall -e --id LLVM.LLVM
+  [Environment]::SetEnvironmentVariable("LIBCLANG_PATH", $null, "User")
+  ```
+- **macOS:**
+  ```bash
+  brew uninstall llvm
+  ```
+- **Linux (Debian / Ubuntu):**
+  ```bash
+  sudo apt-get remove --purge -y clang libclang-dev && sudo apt-get autoremove -y
+  ```
+
+### CMake
+Needed only when an optional `-sys` crate builds native C libraries from source or when matching Linux CI packages.
+
+**Install:**
+- **Windows:**
+  ```powershell
+  winget install -e --id Kitware.CMake
+  ```
+- **macOS:**
+  ```bash
+  brew install cmake
+  ```
+- **Linux (Debian / Ubuntu):**
+  ```bash
+  sudo apt-get install -y cmake
+  ```
+
+**Verify:**
+```bash
+cmake --version
+```
+
+**Uninstall:**
+- **Windows:**
+  ```powershell
+  winget uninstall -e --id Kitware.CMake
+  ```
+- **macOS:**
+  ```bash
+  brew uninstall cmake
+  ```
+- **Linux (Debian / Ubuntu):**
+  ```bash
+  sudo apt-get remove --purge -y cmake && sudo apt-get autoremove -y
+  ```
 
 ### FFmpeg Dev Libraries (`--features ffmpeg` / `ffmpeg-next`)
 Only required if building the optional `ffmpeg` fallback decoder (`WavPack`, `APE`, `SACD ISO`, WMA, AC3/DTS, HLS).

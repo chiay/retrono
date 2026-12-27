@@ -1,6 +1,6 @@
 # Retrono — Product & UX Specification
 
-> **Status:** M0 Complete (Workspace & Desktop Shell Built)  
+> **Status:** v0.1.4-alpha (M0–M7 Complete; M8 Planned)  
 > **Target:** Open-Source, Audiophile-Grade Desktop Music Player & Media Library in Rust + GPUI  
 > **Platforms:** Windows, macOS, Linux  
 > **Cost & Auth Model:** 100% Free, Open-Source, Local-First (Zero Sign-In, Zero Subscription)
@@ -46,8 +46,9 @@ Retrono is designed to be completely free, private, and usable offline forever:
   - Optional, user-toggleable open providers: **MusicBrainz** (recordings, releases, works, credits), **Cover Art Archive** (high-res art), **Wikipedia/Wikidata** (biographies), **LRCLIB** (time-synced `.lrc` lyrics), **Radio Browser** (global live radio directory), **OPRA** (`opra-project/OPRA`, CC-BY-SA 4.0 headphone EQ database), and optional **AcoustID (`rusty-chromaprint`)** acoustic fingerprinting for album identification on poorly tagged files.
   - Optional user-supplied API keys for **Discogs** and **Last.fm**.
   - Must operate at 100% functional stability with **no internet connection**.
-- **Local Discovery / Local Radio:** On-device hybrid engine combining metadata-graph scoring (shared genres, credits/producers, era, play history) and **`bliss-audio`** acoustic feature vectors stored in `sqlite-vec` for offline mood/style similarity.
+- **Local Discovery / Local Radio:** On-device hybrid engine combining metadata-graph scoring (shared genres, credits/producers, era, play history) and pure-Rust `rustfft` 23D acoustic feature vectors stored in `sqlite-vec` for offline mood/style similarity.
 - **Local Profiles:** Multi-user listening history, favorites, playlists, and Listen Later stored locally with one-click switching — no passwords or authentication.
+- **Licensing & Compliance:** Retrono is Apache-2.0 licensed ([`LICENSE`](../LICENSE), [`NOTICE`](../NOTICE), [`THIRD_PARTY_LICENSES.md`](../THIRD_PARTY_LICENSES.md)). Dependencies are permissive plus weak file-level copyleft `MPL-2.0` (`symphonia`, `dwrote`, `option-ext`) enforced via `cargo-deny`. Optional OPRA and Wikipedia content carries visible CC BY-SA 4.0 attributions, and patent-encumbered AAC decoding is opt-in via `--features aac`.
 
 ---
 
@@ -96,7 +97,7 @@ Retrono is designed to be completely free, private, and usable offline forever:
   - **Signal Path LED** (glowing color-coded status dot opening the Signal Path popover)
   - **Queue** button (with remaining track count)
   - **DSP** quick toggle & popover trigger
-  - **Zone Picker pill** (active device icon + name; opens Zone list, **Multi-Room Grouping**, and **Zone Transfer**)
+  - **Zone Picker pill** (active device icon + name + synced output mode label: `WASAPI Exclusive`, `WASAPI Shared`, `ASIO`, `CoreAudio Hog`, `ALSA Exclusive`; opens Zone list, **Multi-Room Grouping**, and **Zone Transfer**)
   - **Volume Popover** (volume slider, mute, hardware/DSP/fixed mode indicator, sleep timer, quick Volume Leveling & Crossfade toggles)
 
 ---
@@ -105,7 +106,7 @@ Retrono is designed to be completely free, private, and usable offline forever:
 
 ### 4.1 Album View
 - Dynamic cover-tinted hero header with high-resolution artwork.
-- Metadata strip: Primary artist(s), Release Date & Original Release Date, Format badge (e.g., `FLAC 24/192`, `DSD128`), **Dynamic Range** badge (e.g., `DR12`), total duration & track count, source indicator.
+- Metadata strip: Primary artist(s), Release Date & Original Release Date, styled format/quality badges (`Hi-Res`, `MIX`, `DSD`, `PCM`, lossless/lossy, e.g. `FLAC 24/192`, `DSD128`) and track bitrate display, **Dynamic Range** badge (e.g., `DR12`), total duration & track count, source indicator.
 - Split **`Play Now`** button honoring user Play Actions (Play Now, Play Next, Queue, Start Radio, Shuffle).
 - Action row: Favorite, Listen Later, Add to Playlist, Add Tag, Identify/Edit Album, `...` menu.
 - Tabs:
@@ -226,8 +227,9 @@ Runs automatically in the background (configurable thread count / throttling) an
 | **Library** | Tag vs. online metadata priority per field (Title, Artist, Genre, Artwork, Credits, Dates), background analysis throttling (*Off* / *Throttled* / *Fast*), **Library Cleanup** (purge deleted/orphaned entries), import defaults. |
 | **Play Actions** | Configure default single-click and menu behavior for Albums, Tracks, Artists, Composers, and Playlists (*Play Now*, *Play Next*, *Add to Queue*, *Shuffle*, *Start Radio*, *Prompt*). |
 | **Extensions** | Local WebSocket/REST control API toggle, paired local apps/integrations, OS media key integration (SMTC / MediaPlayer / MPRIS2). |
-| **Setup** | Mode selection (*Embedded Local Core* vs. *Connect to Remote `retrono-server`*), network discovery toggle, metadata provider toggles (MusicBrainz, Cover Art Archive, Wikipedia, LRCLIB, Radio Browser, OPRA). |
+| **Setup & Network** | Mode selection (*Embedded Local Core* vs. *Connect to Remote `retrono-server`*), network discovery, SlimProto & WebSocket JSON-RPC controls, endpoint refresh, metadata provider toggles (MusicBrainz, Cover Art Archive, Wikipedia, LRCLIB, Radio Browser, OPRA). |
 | **Keyboard Shortcuts** | Searchable reference and remappable keybindings table. |
+| **About Retrono** | Version (`v0.1.4-alpha`), Apache-2.0 license, repository link, distribution mode (Portable vs. Installed), Trademark Notice (including Steinberg ASIO), Audio Hardware & Hearing Safety disclaimer, and Open-Source / MPL-2.0 / CC BY-SA 4.0 notices. |
 
 ### 4.11 Default Keyboard Shortcuts
 | Action | Windows / Linux | macOS |
@@ -257,14 +259,19 @@ Runs automatically in the background (configurable thread count / throttling) an
 | `bg.surface` | `#252830` | `#FFFFFF` | Cards, popovers, dialogs, inputs |
 | `bg.hover` | `#2E323D` | `#E6E8EE` | List row & control hover state |
 | `border.subtle` | `#2C303A` | `#DCE0E8` | Dividers, panel edges |
+| `border.popover` | `#3F4554` | `#C0C6D4` | Popover and menu borders |
 | `text.primary` | `#F2F3F5` | `#16181D` | Titles, active items |
-| `text.secondary` | `#9CA3B0` | `#5B6270` | Credits, metadata labels |
-| `accent.primary` | `#7C6CF6` | `#5B4FE9` | Focus chips, active nav, playhead |
+| `text.secondary` | `#A4ACB9` | `#525866` | Credits, metadata labels (WCAG AA) |
+| `accent.primary` | `#6355E0` | `#5B4FE9` | Focus chips, active nav, playhead |
+| `accent.text` | `#A79BFF` | `#4F46E5` | Links and accented inline text (WCAG AA) |
+| `focus.ring` | `#9E91FF` | `#4338CA` | Keyboard focus indicator ring |
 | `signal.lossless` | `#B36BFF` | `#8E3CF0` | Signal Path: Purple (Bit-Perfect) |
 | `signal.enhanced` | `#3B9EFF` | `#1B7CE0` | Signal Path: Blue (Enhanced/DSP) |
 | `signal.high` | `#38C976` | `#1EA357` | Signal Path: Green (High Quality) |
 | `signal.low` | `#F5B73B` | `#D4920E` | Signal Path: Yellow (Low Quality) |
-| `status.clip` | `#F04E58` | `#D93640` | DSP headroom clipping LED |
+| `error.bg` / `error.text` | `#C92A38` / `#FF7A85` | `#C81E2E` / `#B91C2B` | Errors, warnings, and DSP headroom clipping LED |
+
+> Styled format/quality badge tokens (`badge.hires`, `badge.mix`, `badge.dsd`, `badge.pcm`, `badge.lossless`) each define harmonized `bg`, `border`, and `text` triplets for Dark and Light themes in `crates/retrono-ui/src/theme.rs`.
 
 ### 5.2 Typography
 - Editorial sans-serif hierarchy (`Inter` or `Plus Jakarta Sans`) paired with clean system fallbacks.

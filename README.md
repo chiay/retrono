@@ -58,9 +58,9 @@ Every sample travelling from disk to DAC is tracked in real time. Open the **Sig
 | Tier | Color | Meaning |
 | :--- | :--- | :--- |
 | **Lossless** | `#B36BFF` Purple | Bit-perfect PCM or Native DSD / DoP v1.1 straight to exclusive hardware output. |
-| **Enhanced** | `#4DA3FF` Blue | Active 64-bit `f64` DSP (Headroom, PEQ, OPRA, Convolution, Crossfeed, Volume Leveling, SRC). |
-| **High Quality** | `#3DDC84` Green | OS shared mixer resampling or high-bitrate lossy streams (AAC / Ogg Vorbis / Opus). |
-| **Low Quality** | `#F6C343` Amber | Low-bitrate lossy playback or output clipping / attenuation warning. |
+| **Enhanced** | `#3B9EFF` Blue | Active 64-bit `f64` DSP (Headroom, PEQ, OPRA, Convolution, Crossfeed, Volume Leveling, SRC). |
+| **High Quality** | `#38C976` Green | OS shared mixer resampling or high-bitrate lossy streams (AAC / Ogg Vorbis / Opus). |
+| **Low Quality** | `#F5B73B` Amber | Low-bitrate lossy playback or output clipping / attenuation warning. |
 
 ---
 
@@ -186,8 +186,9 @@ Retrono is structured as a modular Cargo workspace with strict trait boundaries 
 - **Linux (Debian/Ubuntu)**:
   ```bash
   sudo apt-get install -y \
-    libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev \
-    libxcb1-dev libwayland-dev libfontconfig1-dev libvulkan-dev pkg-config
+    build-essential libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev \
+    libxcb1-dev libx11-dev libx11-xcb-dev libwayland-dev libfontconfig1-dev \
+    libvulkan-dev pkg-config
   ```
 
 For milestone-specific, optional-feature, and packaging dependencies (with install & uninstall guides), see [docs/DEV_TOOLS.md](docs/DEV_TOOLS.md).

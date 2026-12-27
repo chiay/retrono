@@ -1,7 +1,7 @@
 # Retrono — Technical Architecture
 
-> **Status:** M0 Complete (Workspace & Desktop Shell Built)  
-> **Stack:** Rust + GPUI (`gpui-kit` / `gpui-component`) + SQLite (`rusqlite` + WAL + FTS5 + `sqlite-vec`) + `symphonia` (+ optional `ffmpeg`) + `bliss-audio` + ORAT & SlimProto  
+> **Status:** v0.1.4-alpha (M0–M7 Complete; M8 Planned)  
+> **Stack:** Rust + GPUI (`gpui-kit` / `gpui-component`) + SQLite (`rusqlite` + WAL + FTS5 + `sqlite-vec`) + `symphonia` (opt-in `--features aac`, optional `--features ffmpeg`) + pure-Rust `ebur128` & `rustfft` (23D acoustic vectors) + ORAT & SlimProto  
 > **Platforms:** Windows (DirectX 11/12, WASAPI/ASIO), macOS (Metal, CoreAudio), Linux (Vulkan, ALSA/PipeWire)
 
 ---
@@ -14,30 +14,36 @@ The audio engine, DSP suite, library database, and server state machine are stri
 retrono/
 ├── Cargo.toml                  # Workspace manifest & shared dependency versions
 ├── rust-toolchain.toml         # Pinned Rust toolchain (1.101.0)
-├── docs/                       # Product spec, architecture, and roadmap
+├── deny.toml                   # cargo-deny license policy configuration
+├── LICENSE                     # Apache License 2.0
+├── NOTICE                      # Third-party software & CC BY-SA 4.0 attributions
+├── THIRD_PARTY_LICENSES.md     # Detailed dependency license inventory
+├── docs/                       # Product spec, architecture, roadmap, and guides
+├── packaging/                  # Windows (.nsi/.wxs/portable), macOS (.dmg), Linux (.deb/AppImage/Flatpak)
 ├── crates/
 │   ├── retrono-core/           # Domain types, IDs, Focus AST, DSP configs, SignalPath, Events
 │   ├── retrono-db/             # SQLite (WAL + FTS5 + sqlite-vec) graph schema, migrations, backup
 │   ├── retrono-audio/          # Lock-free real-time playback engine, decoders, OS hardware backends
-│   ├── retrono-dsp/            # Retrono 64-bit f64 DSP pipeline (EQ, SRC, Convolution, Crossfeed, SDM)
-│   ├── retrono-library/        # FS watcher, tag scanner (lofty), classical parser, version grouper
-│   ├── retrono-metadata/       # Async enrichers (MusicBrainz, CoverArt, Wikipedia, LRCLIB, OPRA, Radio)
+│   ├── retrono-dsp/            # Retrono 64-bit f64 DSP pipeline (EQ, SRC, Convolution, Crossfeed, SDM, OPRA)
+│   ├── retrono-library/        # FS watcher, tag scanner (lofty), analysis (ebur128/rustfft), classical parser
+│   ├── retrono-metadata/       # Async enrichers (MusicBrainz, CoverArt, Wikipedia, LRCLIB, Radio)
 │   ├── retrono-transport/      # ORAT & SlimProto network audio protocols
 │   ├── retrono-server/         # Core state machine, Zone/Queue manager, Local Radio, Extensions API
 │   └── retrono-ui/             # GPUI desktop client (views, components, GPU canvases, image cache)
 └── apps/
     ├── retrono/                # Unified desktop app (embedded Core + GPUI UI + Local Outputs)
     ├── retrono-server/         # Headless Core daemon (Linux/NAS/macOS/Windows)
-    └── retrono-bridge/         # Minimal ORAT audio endpoint daemon (<15 MB RSS)
+    └── retrono-bridge/         # Minimal ORAT audio endpoint daemon (~8.2 MB RSS streaming)
 ```
 
 ### Crate Dependency Direction
 - `retrono-core` has zero I/O, DB, or UI dependencies.
 - `retrono-dsp` depends only on `retrono-core` + pure math/FFT/SRC crates.
-- `retrono-audio` depends on `retrono-core` and (from M1) `retrono-dsp`.
+- `retrono-audio` depends on `retrono-core` and `retrono-dsp`.
 - `retrono-db` depends only on `retrono-core` + `rusqlite` (+ `sqlite-vec`).
-- `retrono-library` and `retrono-metadata` depend on `retrono-core` and (from M2/M5) `retrono-db`.
-- `retrono-transport` depends on `retrono-core` and (from M6) `retrono-audio`.
+- `retrono-library` depends on `retrono-core`, `retrono-db`, `retrono-audio`, and `retrono-dsp` (for decoding and DSD→PCM during analysis).
+- `retrono-metadata` depends on `retrono-core` and `retrono-db`.
+- `retrono-transport` depends on `retrono-core` and `retrono-audio`.
 - `retrono-server` orchestrates `retrono-db`, `retrono-library`, `retrono-metadata`, `retrono-audio`, `retrono-dsp`, and `retrono-transport`.
 - `retrono-ui` communicates exclusively via typed command/event channels against `retrono-server` (in-process for unified mode, or over ORAT TCP control for `--remote` mode).
 
@@ -73,7 +79,7 @@ All inter-thread sample transfers use lock-free SPSC ring buffers (`rtrb`). Live
 
 ### 2.2 Decoders & Supported Formats (`AudioDecoder` Trait)
 Hybrid strategy keeping pure-Rust builds effortless while covering archival formats:
-- **Default — `symphonia` (pure Rust):** FLAC, ALAC, WAV, AIFF, MP3, AAC, Ogg/Vorbis, Opus — up to 32-bit integer / 32-bit float and 768 kHz.
+- **Default — `symphonia` (pure Rust):** Royalty-free codecs only — FLAC, ALAC, WAV, AIFF, MP1/MP2/MP3, Ogg Vorbis, PCM, and ADPCM — up to 32-bit integer / 32-bit float and 768 kHz. Patent-encumbered **AAC** decoding is disabled by default in pre-built releases and opt-in at compile time via `--features aac`.
 - **Default — Custom Pure-Rust DSF / DFF (DSDIFF) Parser:** DSD64, DSD128, DSD256, DSD512.
   - **Native DSD:** Direct raw bitstream output on ALSA (`SND_PCM_FORMAT_DSD_U32_LE/BE`) and ASIO DSD.
   - **DoP (DSD over PCM) v1.1:** Encapsulates raw DSD bytes inside 24-bit PCM containers using alternating `0x05` / `0xFA` marker bytes for WASAPI Exclusive, CoreAudio Hog, and ALSA.
@@ -85,9 +91,9 @@ Hybrid strategy keeping pure-Rust builds effortless while covering archival form
 
 | OS | Primary Bit-Perfect Backend | Fallback / Shared Backend | Key Hardware Capabilities |
 | :--- | :--- | :--- | :--- |
-| **Windows** | `wasapi` (Event-Driven **WASAPI Exclusive Mode**) + `azo` (pure-Rust MIT COM **ASIO**, zero Steinberg SDK) | WASAPI Shared Mode (per-track sample rate with autoconvert) | Exact `WAVEFORMATEXTENSIBLE` negotiation, `GetDevicePeriod` alignment, `AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED` retry, automatic sample-rate switching, DoP. Unified WASAPI + ASIO device enumeration, lock-free ASIO buffer-switch callback, PCM (`Int16/24/32`, `Float32/64`), Native ASIO DSD & DoP v1.1, `kAsioResetRequest` recovery, driver Control Panel launch. |
-| **macOS** | `coreaudio-rs` / `objc2-core-audio`: **Hog Mode** (`kAudioDevicePropertyHogMode`) + **Integer Mode** | CoreAudio Shared Mode | `kAudioDevicePropertyNominalSampleRate` switching with listener synchronization, DoP, unplug & sleep recovery guards. |
-| **Linux** | Direct `alsa` (`hw:CARD,DEV` / `plughw:`) bypassing mixers | **PipeWire** (`pipewire-rs`) with dynamic rate matching (`allowed-rates`) | Bit-perfect PCM, Native DSD (`DSD_U32_LE/BE`), DoP, graceful `EBUSY` detection when PipeWire owns device. |
+| **Windows** | `wasapi` (Event-Driven **WASAPI Exclusive Mode**) + `azo` (pure-Rust MIT COM **ASIO**, zero Steinberg SDK) | WASAPI Shared Mode (per-track sample rate with autoconvert; Exclusive gracefully falls back to Shared with synced zone/playbar status and warning banner) | Exact `WAVEFORMATEXTENSIBLE` negotiation, `GetDevicePeriod` alignment, `AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED` retry, automatic sample-rate switching, DoP. Unified WASAPI + ASIO device enumeration (ASIO labeled `"ASIO"` only, without Exclusive/Shared suffix), lock-free ASIO buffer-switch callback, PCM (`Int16/24/32`, `Float32/64`), Native ASIO DSD & DoP v1.1, `kAsioResetRequest` recovery, driver Control Panel launch. |
+| **macOS** | `coreaudio-rs`: **Hog Mode** (`kAudioDevicePropertyHogMode`) + **Integer Mode** | CoreAudio Shared Mode | `kAudioDevicePropertyNominalSampleRate` switching with listener synchronization, DoP, unplug & sleep recovery guards. |
+| **Linux** | Direct `alsa` (`hw:CARD,DEV` → `plughw:CARD,DEV` → `default` fallback chain) bypassing mixers | **PipeWire** (`--features pipewire`) with dynamic rate matching (`allowed-rates`) | Bit-perfect PCM, Native DSD (`DSD_U32_LE/BE`), DoP, `EPIPE` xrun recovery, graceful `EBUSY` detection when PipeWire owns device. |
 
 ### 2.4 Gapless Playback & Resync Delay
 - Dual-decoder lookahead pre-decodes the next queued track into a staging buffer before the current track completes.
@@ -124,12 +130,12 @@ Displayed in Signal Path as `XX.Xx` (e.g., `18.4x`). Values `< 1.0x` indicate re
 
 ### 4.1 Storage Engine (`retrono-db` — `LibraryStore` Trait)
 Embedded **SQLite** via **`rusqlite` (`bundled`)** with **`FTS5`** and **`sqlite-vec`** (registered via `sqlite3_auto_extension`), configured with:
-- `PRAGMA journal_mode = WAL` (concurrent UI reads during background scanning/analysis)
+- `PRAGMA journal_mode = WAL` (concurrent UI reads during background scanning/analysis via a WAL read-connection pool)
 - `PRAGMA mmap_size` tuned for fast index traversal
 - Dedicated **serialized writer thread** with batched transactions so bulk scanning never triggers `SQLITE_BUSY` or stalls UI reads
 - `FTS5` virtual tables powering instant prefix/fuzzy Global Search
-- **`sqlite-vec`** virtual table storing **`bliss-audio`** acoustic vectors for `< 2 ms` offline k-NN similarity lookup
-- Covering composite indexes for sub-10 ms Focus faceted queries across 100k–500k+ tracks
+- **`sqlite-vec`** virtual table storing pure-Rust `ebur128` + `rustfft` 23D acoustic vectors for `< 2 ms` offline k-NN similarity lookup
+- Covering composite indexes (`idx_albums_artist`, `idx_album_versions_album_primary`, `idx_tracks_version`, etc.) for sub-10 ms Focus faceted queries across 100k–500k+ tracks
 - Atomic, lossless backup & restore via `VACUUM INTO`
 
 ### 4.2 Core Graph Schema Overview
@@ -141,12 +147,12 @@ Embedded **SQLite** via **`rusqlite` (`bundled`)** with **`FTS5`** and **`sqlite
 | **Classical Works** | `works`, `performances` | Abstract compositions (title, catalog_no, period, form, key, composer_id) linked to contiguous track/movement spans + conductor, ensemble, soloists, venue, recording date. |
 | **Taxonomy & User** | `genres`, `entity_genres`, `tags`, `entity_tags` | Parent-child genre hierarchy and user tags. |
 | **Collections & State** | `playlists`, `playlist_items`, `smart_playlists`, `bookmarks`, `listen_later`, `profiles`, `play_history` | Standard playlists, serialized Focus AST smart playlists, saved views, discovery inbox, local profiles, and full playback log. |
-| **Analysis & Similarity** | `audio_analysis`, `track_vectors` | Track/album LUFS, true peak, dynamic range (`DR`), silence boundaries (`silence_start_ms`, `silence_end_ms`), quantized `u8` 2048-bin waveform blob, and 20–23D **`bliss-audio`** acoustic feature vectors (`sqlite-vec`) powering offline **Local Radio** & **Daily Mixes**. |
+| **Analysis & Similarity** | `audio_analysis`, `track_vectors` | Track/album LUFS, true peak, dynamic range (`DR`), silence boundaries (`silence_start_ms`, `silence_end_ms`), quantized `u8` 2048-bin waveform blob, and pure-Rust 23D `rustfft` acoustic feature vectors (`sqlite-vec`) powering offline **Local Radio** & **Daily Mixes**. |
 
 ### 4.3 Ingestion, Fingerprinting & Classical Parser (`retrono-library`)
 - Parallel directory walking + incremental live monitoring via `notify`.
 - Tag extraction via `lofty` (FLAC/Vorbis, ID3v2, MP4/iTunes, APE, WAV/AIFF INFO).
-- Background acoustic analysis via `ebur128` + **`bliss-audio`** (`symphonia` feature, pure Rust) extracting tempo, timbre, chroma, and spectral features into `track_vectors`.
+- Background acoustic analysis via pure-Rust `ebur128` + `rustfft` extracting loudness, True Peak, Dynamic Range, waveform envelopes, and 23D acoustic feature vectors (spectral/energy/onset descriptors) into `track_vectors`.
 - Optional acoustic fingerprinting via **`rusty-chromaprint` (AcoustID)** to identify untagged or misnamed rips against MusicBrainz.
 - Deterministic classical Work/Movement grouping priority:
   1. Explicit tags (`WORK` / `PART`, Apple `©wrk` / `©mvn` / `©mvi`, `MUSICBRAINZ_WORKID`).
@@ -160,7 +166,7 @@ All providers are optional, rate-limited, cached locally in SQLite/disk, and tog
 - **Cover Art Archive** (high-resolution album covers & booklets)
 - **Wikipedia / Wikidata** (artist & composer biographies)
 - **LRCLIB** (time-synced `.lrc` and static lyrics)
-- **OPRA** (`opra-project/OPRA` JSONL catalog sync & local cache for headphone EQ)
+- **OPRA** (`retrono-dsp/src/opra.rs`, `opra-project/OPRA` JSONL catalog sync & local cache for headphone EQ, CC BY-SA 4.0 — starter profiles isolated in `crates/retrono-dsp/data/starter_eq_profiles.json`)
 - **Radio Browser** (global live radio directory)
 - Optional user-keyed plugins: **Discogs**, **Last.fm**
 
@@ -187,7 +193,7 @@ Native first-class protocol used by `retrono-bridge` and `--remote` desktop clie
 ### 5.2 SlimProto / Squeezelite Server (Built-In)
 Compact server-side **SlimProto** implementation behind `NetworkTransport` unlocking day-one bit-perfect PCM (up to 384 kHz) and Native DSD / DoP playback to existing audiophile streamers (**WiiM**, **RoPieee**, **piCorePlayer**, **Volumio**, **Holo Red**, and Raspberry Pi **Squeezelite** endpoints) without requiring custom bridge adoption.
 
-### 5.3 Third-Party Output Plugins (Phase 6, Feature-Gated)
+### 5.3 Third-Party Output Plugins (Feature-Gated: `--features airplay,chromecast,upnp`)
 Optional AirPlay 2 (RAOP), Chromecast, and OpenHome/UPnP/DLNA drivers.
 
 ---
@@ -198,19 +204,18 @@ Optional AirPlay 2 (RAOP), Chromecast, and OpenHome/UPnP/DLNA drivers.
   - **`gpui-kit` (`gpui-component`)** heavily themed with Retrono's color/typography tokens for standard dense desktop widgets (Settings dialogs, virtualized Track tables, popovers, context menus, sliders, inputs, splitters, tooltips).
   - **Raw `gpui` primitives + `canvas`** for Retrono's editorial surfaces (Album Hero, Playbar, Waveform Seekbar, Signal Path, EQ Plotter, Focus Bar).
   - Renders natively on Metal (macOS), DirectX 11/12 (Windows), and Vulkan (Linux).
-- **State Management:** Unidirectional reactive stores implemented as GPUI `Entity<T>`:
-  - `NavigationStore` (route stack, history, sidebar state, active modals)
-  - `LibraryStore` (cached page slices, sort/grouping, search results)
-  - `FocusStore` (active Focus AST, facet counts, histograms)
-  - `PlaybackStore` (active track, elapsed position, waveform, Signal Path snapshot)
-  - `ZoneStore` (discovered devices, groups, volume, active zone)
-  - `DspStore` (per-zone presets, live EQ node editing, OPRA catalog)
-  - `ThemeStore` (Dark/Light/System palette tokens, UI scale)
+- **State Management:** Decoupled GPUI `Entity<T>` views and popover subtrees isolate high-frequency playback/scan ticks from library browsing views, paired with `Arc<[_]>` zero-clone `LibrarySnapshot` slices and per-method remote RPC getters:
+  - `ShellView` (route stack, history, sidebar state, cached `LibrarySnapshot` slices, search debouncing, keyboard shortcuts, active popovers)
+  - `PlaybarView` (active track, elapsed position, waveform, transport controls, output mode label, Signal Path LED)
+  - `ScanIndicatorView` (titlebar background scan/analysis progress)
+  - `VolumePopoverEntity` (volume slider, mute toggle, sleep timer, leveling/crossfade toggles)
+  - `SignalPathPopoverEntity` (live Signal Path graph, Processing Speed, clipping indicator)
+  - `DevicePickerEntity` (local/network output selection, grouping, transfer)
 - **Async Runtime & Extension API Boundary:** GPUI runs its own foreground/background executor (`gpui::AsyncApp`). `tokio` is strictly confined inside `retrono-server`, `retrono-metadata`, and `retrono-transport`, communicating with `retrono-ui` strictly via **`flume`** channels and triggering `cx.notify()` on state deltas. `retrono-server` exposes a minimal **WebSocket JSON-RPC Extension API**.
 
 ### High-Scale UI Performance (100k+ Tracks / 10k+ Albums)
 - **Virtualization:** `uniform_list` for tracks, queues, history, and credits; virtualized row-chunked grid for Albums, Artists, and Composers.
-- **Tiered Artwork Pipeline:** Background worker decodes embedded/folder/remote art, persists `256 px` and `512 px` WebP thumbnails + dominant RGB hero color, and serves a bounded in-memory LRU texture cache to GPUI to avoid VRAM exhaustion.
+- **Tiered Artwork Pipeline:** Background worker decodes embedded/folder/remote art, persists `256 px` and `512 px` JPEG (q85) thumbnails (`{hash}_256.jpg`, `{hash}_512.jpg`) plus a 3-byte `{hash}.rgb` dominant-color sidecar for zero-decode cold restarts, and serves a bounded in-memory cache to GPUI to avoid VRAM exhaustion.
 
 ### Custom GPU `canvas` Visualizations
 1. **Waveform Seekbar:** High-DPI mirrored/bar peak envelope with played/unplayed gradient, hover cursor, and zero layout thrashing at 60/120 FPS.
