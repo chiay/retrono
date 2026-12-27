@@ -1,6 +1,9 @@
 use crate::{icons::icon, theme::Palette};
 use gpui_kit::{
-    assets::IconName, component::scroll::ScrollableElement as _, prelude::FluentBuilder, *,
+    assets::IconName,
+    component::{scroll::ScrollableElement as _, tooltip::Tooltip},
+    prelude::FluentBuilder,
+    *,
 };
 use retrono_core::{DeviceInfo, DsdStrategy, OutputConfig, OutputMode, ZonesSnapshot};
 
@@ -21,6 +24,8 @@ pub fn render_device_picker(
     devices: &[DeviceInfo],
     zones: &ZonesSnapshot,
     config: &OutputConfig,
+    active_device: Option<&str>,
+    output_stage_detail: Option<&str>,
     filter: DeviceBackendFilter,
     max_width: f32,
     max_height: f32,
@@ -83,6 +88,9 @@ pub fn render_device_picker(
             .as_deref()
             .is_some_and(|id| id.starts_with("asio:"));
 
+    let fallback_notice =
+        exclusive_fallback_notice(config, is_asio, active_device, output_stage_detail);
+
     let zones_max_h = if max_height < 480.0 { 68.0 } else { 120.0 };
     let zones_h = if zones.zones.len() > 1 {
         (zones.zones.len() as f32 * 36.0 + 24.0).min(zones_max_h + 28.0)
@@ -95,7 +103,8 @@ pub fn render_device_picker(
     let chrome_h = 52.0
         + if multi_backend { 34.0 } else { 0.0 }
         + zones_h
-        + if is_asio { 168.0 } else { 132.0 };
+        + if is_asio { 168.0 } else { 132.0 }
+        + if fallback_notice.is_some() { 30.0 } else { 0.0 };
     let outer_scroll = needs_outer_scroll(chrome_h, max_height);
     let list_content_h = (filtered.len().max(1) as f32 * 40.0 + 8.0).max(56.0);
     let card_h = (chrome_h + list_content_h).min(max_height).max(260.0);
@@ -522,6 +531,42 @@ pub fn render_device_picker(
                     el.child(buf_row)
                 }),
         )
+        .when_some(fallback_notice, |el, msg| {
+            let msg_tip = msg.clone();
+            el.child(
+                div()
+                    .id("dp-excl-fallback")
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_1p5()
+                    .w_full()
+                    .min_w_0()
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .bg(palette.bg_sidebar)
+                    .border_1()
+                    .border_color(palette.signal_low)
+                    .tooltip(move |w, cx| Tooltip::new(msg_tip.clone()).build(w, cx))
+                    .child(
+                        div()
+                            .size(px(6.0))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(palette.signal_low),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(palette.text_primary)
+                            .child(msg),
+                    ),
+            )
+        })
         .when(is_asio, |el| {
             let dev_id = config.device_id.clone();
             let cb_panel = on_open_asio_panel.clone();
@@ -668,6 +713,29 @@ fn needs_outer_scroll(chrome_h: f32, max_height: f32) -> bool {
     chrome_h + 96.0 > max_height
 }
 
+fn exclusive_fallback_notice(
+    config: &OutputConfig,
+    is_asio: bool,
+    active_device: Option<&str>,
+    output_stage_detail: Option<&str>,
+) -> Option<String> {
+    if is_asio
+        || config.mode != OutputMode::Exclusive
+        || active_device != Some("WASAPI Shared")
+    {
+        return None;
+    }
+    let reason = output_stage_detail.and_then(|d| {
+        d.split_once("(Exclusive fallback: ")
+            .map(|(_, rest)| rest.trim_end_matches(')').trim())
+            .filter(|r| !r.is_empty())
+    });
+    Some(match reason {
+        Some(r) => format!("Active: WASAPI Shared ({r})"),
+        None => "Active: WASAPI Shared (Exclusive mode unavailable)".into(),
+    })
+}
+
 fn mode_btn(
     id: &'static str,
     label: &'static str,
@@ -696,7 +764,8 @@ fn mode_btn(
 
 #[cfg(test)]
 mod tests {
-    use super::needs_outer_scroll;
+    use super::{exclusive_fallback_notice, needs_outer_scroll};
+    use retrono_core::{OutputConfig, OutputMode};
 
     #[test]
     fn short_viewport_with_asio_and_zones_enables_outer_scroll() {
@@ -704,5 +773,43 @@ mod tests {
         assert!(needs_outer_scroll(350.0, 430.0));
         // Standard viewport without ASIO/zones: 184 + 96 = 280 <= 520.
         assert!(!needs_outer_scroll(184.0, 520.0));
+    }
+
+    #[test]
+    fn exclusive_fallback_notice_reports_only_on_wasapi_fallback() {
+        let excl = OutputConfig {
+            mode: OutputMode::Exclusive,
+            ..Default::default()
+        };
+        let shared = OutputConfig {
+            mode: OutputMode::Shared,
+            ..Default::default()
+        };
+
+        assert_eq!(
+            exclusive_fallback_notice(
+                &excl,
+                false,
+                Some("WASAPI Shared"),
+                Some("Speakers · 24-bit/48000 Hz (Exclusive fallback: device in use)"),
+            ),
+            Some("Active: WASAPI Shared (device in use)".into())
+        );
+        assert_eq!(
+            exclusive_fallback_notice(&excl, false, Some("WASAPI Shared"), Some("Speakers")),
+            Some("Active: WASAPI Shared (Exclusive mode unavailable)".into())
+        );
+        assert_eq!(
+            exclusive_fallback_notice(&excl, false, Some("WASAPI Exclusive"), None),
+            None
+        );
+        assert_eq!(
+            exclusive_fallback_notice(&shared, false, Some("WASAPI Shared"), None),
+            None
+        );
+        assert_eq!(
+            exclusive_fallback_notice(&excl, true, Some("WASAPI Shared"), None),
+            None
+        );
     }
 }

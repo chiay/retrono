@@ -470,25 +470,25 @@ impl retrono_core::OutputBackend for WasapiBackend {
         self.dop_pad_toggle = false;
         let (device, dev_name) = Self::find_device(config.device_id.as_deref())?;
 
-        let (client, active_fmt, mode) = if self.is_dop {
+        let (client, active_fmt, mode, fallback_reason) = if self.is_dop {
             if config.mode != OutputMode::Exclusive {
                 return Err(CoreError::Backend(
                     "WASAPI Exclusive mode required for DoP playback".into(),
                 ));
             }
             let (c, f) = Self::try_open_exclusive(&device, format)?;
-            (c, f, ShareMode::Exclusive)
+            (c, f, ShareMode::Exclusive, None)
         } else if config.mode == OutputMode::Exclusive {
             match Self::try_open_exclusive(&device, format) {
-                Ok((c, f)) => (c, f, ShareMode::Exclusive),
-                Err(_) => {
+                Ok((c, f)) => (c, f, ShareMode::Exclusive, None),
+                Err(excl_err) => {
                     let (c, f) = Self::open_shared(&device, format)?;
-                    (c, f, ShareMode::Shared)
+                    (c, f, ShareMode::Shared, Some(excl_err.to_string()))
                 }
             }
         } else {
             let (c, f) = Self::open_shared(&device, format)?;
-            (c, f, ShareMode::Shared)
+            (c, f, ShareMode::Shared, None)
         };
 
         let event = client
@@ -541,7 +541,12 @@ impl retrono_core::OutputBackend for WasapiBackend {
             } else {
                 "WASAPI Shared".into()
             },
-            detail: format!("{dev_name} · {}-bit/{} Hz", self.valid_bits, self.sample_rate),
+            detail: format_wasapi_stage_detail(
+                &dev_name,
+                self.valid_bits,
+                self.sample_rate,
+                fallback_reason.as_deref(),
+            ),
             quality: if is_lossless {
                 SignalQuality::Lossless
             } else {
@@ -731,9 +736,35 @@ impl Drop for WasapiBackend {
     }
 }
 
+fn format_wasapi_stage_detail(
+    dev_name: &str,
+    valid_bits: u16,
+    sample_rate: u32,
+    fallback_reason: Option<&str>,
+) -> String {
+    match fallback_reason {
+        Some(reason) => format!(
+            "{dev_name} · {valid_bits}-bit/{sample_rate} Hz (Exclusive fallback: {reason})"
+        ),
+        None => format!("{dev_name} · {valid_bits}-bit/{sample_rate} Hz"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn format_wasapi_stage_detail_includes_fallback_reason() {
+        assert_eq!(
+            format_wasapi_stage_detail("Speakers", 24, 48_000, None),
+            "Speakers · 24-bit/48000 Hz"
+        );
+        assert_eq!(
+            format_wasapi_stage_detail("Speakers", 24, 48_000, Some("exclusive format unsupported")),
+            "Speakers · 24-bit/48000 Hz (Exclusive fallback: exclusive format unsupported)"
+        );
+    }
 
     #[test]
     fn exclusive_accumulator_and_dop_tail_padding_preserve_markers() {

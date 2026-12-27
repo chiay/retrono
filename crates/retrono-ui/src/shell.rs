@@ -706,8 +706,11 @@ impl ShellView {
                                     });
                                 }
                                 view.playback = state;
-                                // Never re-render the shell on playback ticks unless SignalPath popover is open.
-                                notify_shell = view.popover == ActivePopover::SignalPath;
+                                // Re-render the shell on playback updates only while SignalPath or Devices popover is open.
+                                notify_shell = matches!(
+                                    view.popover,
+                                    ActivePopover::SignalPath | ActivePopover::Devices
+                                );
                             }
                             CoreEvent::PlaybackPositionUpdated {
                                 position_secs,
@@ -2349,6 +2352,8 @@ impl Render for ShellView {
                         &self.devices,
                         &self.zones,
                         &self.playback.output_config,
+                        self.playback.active_device.as_deref(),
+                        self.playback.signal_path.stages.last().map(|s| s.detail.as_str()),
                         self.device_filter,
                         pop_w,
                         pop_h,
@@ -2360,8 +2365,10 @@ impl Render for ShellView {
                             });
                         },
                         move |cfg, _, cx| {
-                            let _ = view_dev_sel.update(cx, |this, _| {
+                            let _ = view_dev_sel.update(cx, |this, cx| {
+                                this.playback.output_config = cfg.clone();
                                 this.send_cmd(CoreCommand::SelectDevice(cfg));
+                                cx.notify();
                             });
                         },
                         move |dev_id, _, cx| {
