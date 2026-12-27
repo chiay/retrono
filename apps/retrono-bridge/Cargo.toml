@@ -10,3 +10,6 @@ retrono-audio.workspace = true
 retrono-core.workspace = true
 retrono-transport.workspace = true
 tokio.workspace = true
+
+[target.'cfg(windows)'.build-dependencies]
+winresource.workspace = true

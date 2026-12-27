@@ -12,3 +12,6 @@ aac = ["retrono-server/aac"]
 [dependencies]
 retrono-server.workspace = true
 retrono-ui.workspace = true
+
+[target.'cfg(windows)'.build-dependencies]
+winresource.workspace = true

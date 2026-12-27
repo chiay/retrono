@@ -16,3 +16,6 @@ path = "src/main.rs"
 [dependencies]
 retrono-server.workspace = true
 tokio.workspace = true
+
+[target.'cfg(windows)'.build-dependencies]
+winresource.workspace = true
