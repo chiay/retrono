@@ -47,6 +47,7 @@ struct AsioCallbackCtx {
     is_native_dsd: bool,
     is_dop: bool,
     paused: AtomicBool,
+    muted: AtomicBool,
     reset_requested: AtomicBool,
     resync_requested: AtomicBool,
     dropped_buffers: AtomicU64,
@@ -326,6 +327,7 @@ impl OutputBackend for AsioBackend {
             is_native_dsd: native_dsd,
             is_dop: self.is_dop && !native_dsd,
             paused: AtomicBool::new(false),
+            muted: AtomicBool::new(false),
             reset_requested: AtomicBool::new(false),
             resync_requested: AtomicBool::new(false),
             dropped_buffers: AtomicU64::new(0),
@@ -499,6 +501,12 @@ impl OutputBackend for AsioBackend {
         }
     }
 
+    fn set_muted(&mut self, muted: bool) {
+        if let Some(ref ctx) = self.cb_ctx {
+            ctx.muted.store(muted, Ordering::Release);
+        }
+    }
+
     fn drain(&mut self) {
         if self
             .cb_ctx
@@ -598,6 +606,7 @@ unsafe extern "system" fn on_buffer_switch(double_buffer_index: c_long, _direct_
     let frames = ctx.buffer_size;
     let ch = ctx.channels.max(1);
     let paused = ctx.paused.load(Ordering::Relaxed);
+    let muted = ctx.muted.load(Ordering::Relaxed);
 
     if ctx.is_native_dsd {
         // Per ASIO 2.2 DSD spec, bufferSize is in 1-bit DSD samples -> frames / 8 bytes per channel.
@@ -625,7 +634,9 @@ unsafe extern "system" fn on_buffer_switch(double_buffer_index: c_long, _direct_
             ctx.dropped_buffers.fetch_add(1, Ordering::Relaxed);
         }
         let cap_u8 = need_bytes.min(rt.scratch_u8.len());
-        if copy_bytes < cap_u8 {
+        if muted {
+            rt.scratch_u8[..cap_u8].fill(0x69);
+        } else if copy_bytes < cap_u8 {
             rt.scratch_u8[copy_bytes..cap_u8].fill(0x69);
         }
         for c in 0..ch {
@@ -672,7 +683,20 @@ unsafe extern "system" fn on_buffer_switch(double_buffer_index: c_long, _direct_
     } else if !paused && avail < ch {
         ctx.dropped_buffers.fetch_add(1, Ordering::Relaxed);
     }
-    if copy_n < clamped_need {
+    if muted {
+        if ctx.is_dop {
+            let end_f = clamped_need / ch;
+            for f in 0..end_f {
+                let marker: u32 = if rt.dop_silence_toggle { 0xFA } else { 0x05 };
+                rt.dop_silence_toggle = !rt.dop_silence_toggle;
+                let word = (((marker << 16) | 0x6969) << 8) as i32;
+                let base = f * ch;
+                rt.scratch_i32[base..base + ch].fill(word);
+            }
+        } else {
+            rt.scratch_i32[..clamped_need].fill(0);
+        }
+    } else if copy_n < clamped_need {
         if ctx.is_dop {
             let start_f = copy_n / ch;
             let end_f = clamped_need / ch;

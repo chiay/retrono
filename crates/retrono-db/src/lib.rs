@@ -1319,4 +1319,144 @@ mod tests {
             })
             .unwrap();
     }
+
+    #[test]
+    fn migrate_v8_clears_bleed_and_queues_rescan_without_touching_clean_albums() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let root = store.add_root(PathBuf::from("/music")).unwrap();
+
+        let mut bleed_a = sample_file(root.id, "/music/flat", "01_a.flac", "Bleed A", "Artist A", 1, 1, "FLAC 16/44.1");
+        bleed_a.artwork_hash = Some("hash_bleed".into());
+        bleed_a.artwork_sm = Some(PathBuf::from("/art/hash_bleed_256.jpg"));
+        bleed_a.artwork_lg = Some(PathBuf::from("/art/hash_bleed_512.jpg"));
+        bleed_a.dominant_rgb = Some([10, 20, 30]);
+
+        let mut bleed_b = sample_file(root.id, "/music/flat", "02_b.flac", "Bleed B", "Artist B", 1, 1, "FLAC 16/44.1");
+        bleed_b.artwork_hash = Some("hash_bleed".into());
+        bleed_b.artwork_sm = Some(PathBuf::from("/art/hash_bleed_256.jpg"));
+        bleed_b.artwork_lg = Some(PathBuf::from("/art/hash_bleed_512.jpg"));
+        bleed_b.dominant_rgb = Some([10, 20, 30]);
+
+        let mut dup_x = sample_file(root.id, "/music/dir_x", "01.flac", "Dup X", "Artist X", 1, 1, "FLAC 16/44.1");
+        dup_x.artwork_hash = Some("hash_dup".into());
+        dup_x.artwork_sm = Some(PathBuf::from("/art/hash_dup_256.jpg"));
+
+        let mut dup_y = sample_file(root.id, "/music/dir_y", "01.flac", "Dup Y", "Artist Y", 1, 1, "FLAC 16/44.1");
+        dup_y.artwork_hash = Some("hash_dup".into());
+        dup_y.artwork_sm = Some(PathBuf::from("/art/hash_dup_256.jpg"));
+
+        let mut clean = sample_file(root.id, "/music/clean", "01.flac", "Clean Album", "Artist C", 1, 1, "FLAC 16/44.1");
+        clean.artwork_hash = Some("hash_clean".into());
+        clean.artwork_sm = Some(PathBuf::from("/art/hash_clean_256.jpg"));
+        clean.artwork_lg = Some(PathBuf::from("/art/hash_clean_512.jpg"));
+        clean.dominant_rgb = Some([50, 60, 70]);
+
+        store
+            .upsert_batch(vec![bleed_a, bleed_b, dup_x, dup_y, clean])
+            .unwrap();
+
+        let snap_before = store.snapshot().unwrap();
+        let bleed_track_id = snap_before
+            .tracks
+            .iter()
+            .find(|t| t.album_title == "Bleed A")
+            .unwrap()
+            .id;
+        store
+            .record_play(
+                1,
+                Some(bleed_track_id),
+                PathBuf::from("/music/flat/01_a.flac"),
+                "Track 1-1".into(),
+                "Artist A".into(),
+                "Bleed A".into(),
+                Some(PathBuf::from("/art/hash_bleed_256.jpg")),
+                180.0,
+            )
+            .unwrap();
+
+        store
+            .with_reader(|conn| {
+                conn.execute("PRAGMA user_version = 7", []).unwrap();
+                crate::schema::migrate(conn).unwrap();
+
+                let rescan_flag: String = conn
+                    .query_row(
+                        "SELECT value FROM kv_prefs WHERE key = 'artwork_rescan_pending'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(rescan_flag, "1");
+
+                let hist_art: Option<String> = conn
+                    .query_row(
+                        "SELECT artwork_path FROM play_history WHERE track_id = ?1",
+                        [bleed_track_id],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert!(hist_art.is_none());
+
+                let bleed_mtime: i64 = conn
+                    .query_row(
+                        "SELECT mtime_secs FROM files WHERE path = '/music/flat/01_a.flac'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(bleed_mtime, -1);
+
+                let clean_mtime: i64 = conn
+                    .query_row(
+                        "SELECT mtime_secs FROM files WHERE path = '/music/clean/01.flac'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(clean_mtime, 100);
+                Ok(())
+            })
+            .unwrap();
+
+        let snap_after = store.snapshot().unwrap();
+        let art_of = |t: &str| snap_after.albums.iter().find(|a| a.title == t).unwrap().artwork_path.clone();
+        assert!(art_of("Bleed A").is_none());
+        assert!(art_of("Bleed B").is_none());
+        assert!(art_of("Dup X").is_none());
+        assert!(art_of("Dup Y").is_none());
+        assert_eq!(art_of("Clean Album"), Some(PathBuf::from("/art/hash_clean_256.jpg")));
+    }
+
+    #[test]
+    fn upsert_album_accepts_artwork_after_year_only_track_and_clears_when_all_tracks_lack_art() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let root = store.add_root(PathBuf::from("/music")).unwrap();
+
+        // Track 1 has year + genre but NO artwork; Track 2 in the same batch has artwork.
+        let t1 = sample_file(root.id, "/music/alb", "01.flac", "Mixed Meta", "Artist", 1, 1, "FLAC 16/44.1");
+        let mut t2 = sample_file(root.id, "/music/alb", "02.flac", "Mixed Meta", "Artist", 1, 2, "FLAC 16/44.1");
+        t2.artwork_hash = Some("hash_t2".into());
+        t2.artwork_sm = Some(PathBuf::from("/art/hash_t2_256.jpg"));
+        t2.artwork_lg = Some(PathBuf::from("/art/hash_t2_512.jpg"));
+        t2.dominant_rgb = Some([11, 22, 33]);
+
+        store.upsert_batch(vec![t1.clone(), t2.clone()]).unwrap();
+        let snap1 = store.snapshot().unwrap();
+        assert_eq!(
+            snap1.albums[0].artwork_path,
+            Some(PathBuf::from("/art/hash_t2_256.jpg"))
+        );
+
+        // Re-scan both tracks with artwork removed: files.artwork_hash and albums.artwork_path clear to NULL.
+        let mut t2_cleared = t2;
+        t2_cleared.artwork_hash = None;
+        t2_cleared.artwork_sm = None;
+        t2_cleared.artwork_lg = None;
+        t2_cleared.dominant_rgb = None;
+        store.upsert_batch(vec![t1, t2_cleared]).unwrap();
+
+        let snap2 = store.snapshot().unwrap();
+        assert!(snap2.albums[0].artwork_path.is_none());
+    }
 }

@@ -11,7 +11,7 @@ use crate::metadata::{
     FocusQuery, FocusResult, GraphStateSnapshot, MetadataSettings, NowPlayingEnrichment,
     RadioStation, WorkDetail,
 };
-use crate::nav::Route;
+use crate::nav::{Route, UiPrefs};
 use crate::network::{NetworkSettings, ServerStatus, ZonesSnapshot};
 use crate::settings::{
     AlbumIdentificationCandidate, BackupInfo, LibraryCleanupReport, ShortcutBinding, TrackTagEdit,
@@ -169,6 +169,7 @@ pub enum CoreCommand {
     },
     SetShortcuts(Vec<ShortcutBinding>),
     ResetShortcuts,
+    SetUiPrefs(UiPrefs),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -235,5 +236,6 @@ pub enum CoreEvent {
         candidates: Vec<AlbumIdentificationCandidate>,
     },
     ShortcutsUpdated(Vec<ShortcutBinding>),
+    UiPrefsUpdated(UiPrefs),
     Error(String),
 }

@@ -59,7 +59,70 @@ pub fn migrate(conn: &Connection) -> CoreResult<()> {
     if version < 7 {
         migrate_v7(conn)?;
     }
+    if version < 8 {
+        migrate_v8(conn)?;
+    }
     Ok(())
+}
+
+fn migrate_v8(conn: &Connection) -> CoreResult<()> {
+    conn.execute_batch(
+        "DROP TABLE IF EXISTS _v8_affected_albums;
+         CREATE TEMP TABLE _v8_affected_albums (id INTEGER PRIMARY KEY);
+         INSERT OR IGNORE INTO _v8_affected_albums (id)
+         SELECT DISTINCT t.album_id
+         FROM tracks t
+         JOIN files f ON f.id = t.file_id
+         WHERE f.dir_path IN (
+             SELECT f2.dir_path
+             FROM tracks t2
+             JOIN files f2 ON f2.id = t2.file_id
+             GROUP BY f2.dir_path
+             HAVING COUNT(DISTINCT t2.album_id) > 1
+         );
+         INSERT OR IGNORE INTO _v8_affected_albums (id)
+         SELECT id
+         FROM albums
+         WHERE artwork_path IS NOT NULL
+           AND artwork_path IN (
+               SELECT artwork_path
+               FROM albums
+               WHERE artwork_path IS NOT NULL
+               GROUP BY artwork_path
+               HAVING COUNT(*) > 1
+           );",
+    )
+    .map_err(db_err)?;
+
+    let affected: i64 = conn
+        .query_row("SELECT COUNT(*) FROM _v8_affected_albums", [], |r| r.get(0))
+        .map_err(db_err)?;
+    if affected > 0 {
+        conn.execute_batch(
+            "UPDATE albums
+             SET artwork_path = NULL, artwork_large_path = NULL, dominant_rgb = NULL
+             WHERE id IN (SELECT id FROM _v8_affected_albums);
+             UPDATE files
+             SET mtime_secs = -1, artwork_hash = NULL
+             WHERE id IN (
+                 SELECT file_id FROM tracks WHERE album_id IN (SELECT id FROM _v8_affected_albums)
+             );
+             UPDATE play_history
+             SET artwork_path = NULL
+             WHERE track_id IN (
+                 SELECT id FROM tracks WHERE album_id IN (SELECT id FROM _v8_affected_albums)
+             );
+             INSERT INTO kv_prefs (key, value) VALUES ('artwork_rescan_pending', '1')
+             ON CONFLICT(key) DO UPDATE SET value = '1';",
+        )
+        .map_err(db_err)?;
+    }
+
+    conn.execute_batch(
+        "DROP TABLE IF EXISTS _v8_affected_albums;
+         PRAGMA user_version = 8;",
+    )
+    .map_err(db_err)
 }
 
 fn migrate_v7(conn: &Connection) -> CoreResult<()> {

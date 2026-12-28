@@ -87,3 +87,11 @@ pub enum ThemeMode {
     Light,
     System,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct UiPrefs {
+    #[serde(default)]
+    pub theme_mode: ThemeMode,
+    #[serde(default)]
+    pub sidebar_collapsed: Option<bool>,
+}

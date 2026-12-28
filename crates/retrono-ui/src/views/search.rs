@@ -15,6 +15,14 @@ pub fn render_search_results(
     on_play: impl Fn(Arc<[PathBuf]>, usize, &mut Window, &mut App) + Clone + 'static,
 ) -> impl IntoElement {
     if results.artists.is_empty() && results.albums.is_empty() && results.tracks.is_empty() {
+        if results.query.trim().is_empty() {
+            return empty_state(
+                "Search Your Library",
+                "Type an artist, album, or track title above.",
+                palette,
+            )
+            .into_any_element();
+        }
         return empty_state(
             "No Matching Results",
             "Try a different artist, album, or track title.",

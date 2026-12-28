@@ -143,3 +143,135 @@ fn scan_root_emits_incremental_progress_with_totals() {
     let _ = fs::remove_dir_all(&root);
     let _ = fs::remove_dir_all(&art);
 }
+
+fn make_tiny_jpeg(r: u8, g: u8, b: u8) -> Vec<u8> {
+    use image::{Rgb, RgbImage, codecs::jpeg::JpegEncoder};
+    let img = RgbImage::from_pixel(16, 16, Rgb([r, g, b]));
+    let mut bytes = Vec::new();
+    JpegEncoder::new_with_quality(&mut bytes, 85)
+        .encode_image(&img)
+        .unwrap();
+    bytes
+}
+
+fn write_tagged_wav(path: &Path, title: &str, artist: &str, album: &str, cover_jpeg: Option<Vec<u8>>) {
+    use lofty::config::WriteOptions;
+    use lofty::file::TaggedFileExt;
+    use lofty::picture::{MimeType, Picture, PictureType};
+    use lofty::probe::Probe;
+    use lofty::tag::{Accessor, Tag, TagExt};
+
+    write_wav(path, 44_100, 1024);
+    let mut tagged = Probe::open(path).unwrap().read().unwrap();
+    let tag_type = tagged.primary_tag_type();
+    if tagged.primary_tag_mut().is_none() {
+        tagged.insert_tag(Tag::new(tag_type));
+    }
+    let tag = tagged.primary_tag_mut().unwrap();
+    tag.set_title(title.to_string());
+    tag.set_artist(artist.to_string());
+    tag.set_album(album.to_string());
+    if let Some(bytes) = cover_jpeg {
+        tag.push_picture(
+            Picture::unchecked(bytes)
+                .pic_type(PictureType::CoverFront)
+                .mime_type(MimeType::Jpeg)
+                .build(),
+        );
+    }
+    tag.save_to_path(path, WriteOptions::default()).unwrap();
+}
+
+#[test]
+fn multi_album_dir_does_not_bleed_artwork() {
+    let root = temp_dir("art_iso");
+    let art = temp_dir("art_iso_cache");
+    let music = root.join("music");
+
+    // 1. Flat folder with 3 albums: only Album A has embedded cover art.
+    let mixed_embedded = music.join("mixed_embedded");
+    write_tagged_wav(
+        &mixed_embedded.join("01_a.wav"),
+        "Song A",
+        "Artist A",
+        "Album A",
+        Some(make_tiny_jpeg(220, 40, 40)),
+    );
+    write_tagged_wav(
+        &mixed_embedded.join("02_b.wav"),
+        "Song B",
+        "Artist B",
+        "Album B",
+        None,
+    );
+    write_tagged_wav(
+        &mixed_embedded.join("03_c.wav"),
+        "Song C",
+        "Artist C",
+        "Album C",
+        None,
+    );
+
+    // 2. Flat folder with a stray cover.jpg and 2 distinct albums without embedded art.
+    let mixed_sidecar = music.join("mixed_sidecar");
+    write_tagged_wav(
+        &mixed_sidecar.join("01_d.wav"),
+        "Song D",
+        "Artist D",
+        "Album D",
+        None,
+    );
+    write_tagged_wav(
+        &mixed_sidecar.join("02_e.wav"),
+        "Song E",
+        "Artist E",
+        "Album E",
+        None,
+    );
+    fs::write(mixed_sidecar.join("cover.jpg"), make_tiny_jpeg(40, 200, 60)).unwrap();
+
+    // 3. Dedicated single-album folder with cover.jpg and 2 tracks without embedded art.
+    let single_sidecar = music.join("single_sidecar");
+    write_tagged_wav(
+        &single_sidecar.join("01_f1.wav"),
+        "Song F1",
+        "Artist F",
+        "Album F",
+        None,
+    );
+    write_tagged_wav(
+        &single_sidecar.join("02_f2.wav"),
+        "Song F2",
+        "Artist F",
+        "Album F",
+        None,
+    );
+    fs::write(single_sidecar.join("cover.jpg"), make_tiny_jpeg(40, 90, 230)).unwrap();
+
+    let db = SqliteStore::open(root.join("art_iso.db")).unwrap();
+    db.add_root(music).unwrap();
+    let mgr = LibraryManager::new(db.clone(), &art);
+    mgr.scan_all(&|_| {}).unwrap();
+
+    let snap = db.snapshot().unwrap();
+    let art_of = |title: &str| {
+        snap.albums
+            .iter()
+            .find(|a| a.title == title)
+            .unwrap_or_else(|| panic!("missing album {title}"))
+            .artwork_path
+            .clone()
+    };
+
+    assert!(art_of("Album A").is_some(), "Album A must keep its embedded art");
+    assert!(art_of("Album B").is_none(), "Album B must not inherit Album A's art");
+    assert!(art_of("Album C").is_none(), "Album C must not inherit Album A's art");
+    assert!(art_of("Album D").is_none(), "Album D must not inherit stray sidecar in multi-album dir");
+    assert!(art_of("Album E").is_none(), "Album E must not inherit stray sidecar in multi-album dir");
+    assert!(art_of("Album F").is_some(), "Album F should use cover.jpg in its single-album dir");
+
+    drop(mgr);
+    drop(db);
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&art);
+}

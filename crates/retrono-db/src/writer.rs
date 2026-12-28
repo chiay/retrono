@@ -153,7 +153,8 @@ pub enum WriteOp {
 struct BatchCaches {
     people: HashMap<String, i64>,
     albums: HashMap<(String, String), i64>,
-    albums_meta_updated: HashSet<i64>,
+    albums_year_genre_set: HashSet<i64>,
+    albums_artwork_set: HashSet<i64>,
     versions: HashMap<(i64, String), i64>,
     genres: HashMap<String, i64>,
     album_genres: HashSet<(i64, i64)>,
@@ -434,6 +435,7 @@ fn upsert_batch(conn: &mut Connection, batch: &[ScannedFile]) -> CoreResult<()> 
     let tx = conn.transaction().map_err(db_err)?;
     let ts = now_secs();
     let mut caches = BatchCaches::default();
+    let mut touched_albums_without_art: HashSet<i64> = HashSet::new();
 
     for item in batch {
         let artist_id = upsert_person(&tx, &mut caches, &item.artist)?;
@@ -502,7 +504,7 @@ fn upsert_batch(conn: &mut Connection, batch: &[ScannedFile]) -> CoreResult<()> 
                    format_badge = excluded.format_badge,
                    bitrate_kbps = excluded.bitrate_kbps,
                    duration_secs = excluded.duration_secs,
-                   artwork_hash = COALESCE(excluded.artwork_hash, files.artwork_hash)
+                   artwork_hash = excluded.artwork_hash
                  RETURNING id",
             )
             .map_err(db_err)?
@@ -639,12 +641,36 @@ fn upsert_batch(conn: &mut Connection, batch: &[ScannedFile]) -> CoreResult<()> 
                 .map_err(db_err)?;
         }
 
+        if item.artwork_sm.is_none() && item.artwork_hash.is_none() {
+            touched_albums_without_art.insert(album_id);
+        }
+
         upsert_fts_track(
             &tx,
             track_id,
             &item.title,
             &format!("{} {}", item.artist, item.album),
         )?;
+    }
+
+    for album_id in touched_albums_without_art {
+        if caches.albums_artwork_set.contains(&album_id) {
+            continue;
+        }
+        tx.prepare_cached(
+            "UPDATE albums
+             SET artwork_path = NULL, artwork_large_path = NULL, dominant_rgb = NULL
+             WHERE id = ?1
+               AND artwork_path IS NOT NULL
+               AND NOT EXISTS (
+                   SELECT 1 FROM tracks t
+                   JOIN files f ON f.id = t.file_id
+                   WHERE t.album_id = ?1 AND f.artwork_hash IS NOT NULL
+               )",
+        )
+        .map_err(db_err)?
+        .execute(params![album_id])
+        .map_err(db_err)?;
     }
 
     tx.commit().map_err(db_err)
@@ -720,32 +746,35 @@ fn upsert_album(
     let norm_artist = normalize_key(artist_name);
     let key = (norm_title, norm_artist);
 
+    let update_existing_album =
+        |id: i64, caches: &mut BatchCaches| -> CoreResult<()> {
+            let need_yg = (year.is_some() || genre.is_some())
+                && caches.albums_year_genre_set.insert(id);
+            let need_art = artwork_sm.is_some() && caches.albums_artwork_set.insert(id);
+            if need_yg || need_art {
+                let sm = artwork_sm.map(|p| p.to_string_lossy().to_string());
+                let lg = artwork_lg.map(|p| p.to_string_lossy().to_string());
+                let rgb = dominant_rgb.map(format_rgb);
+                tx.prepare_cached(
+                    "UPDATE albums SET
+                       year = COALESCE(year, ?1),
+                       genre = COALESCE(genre, ?2),
+                       artwork_path = COALESCE(artwork_path, ?3),
+                       artwork_large_path = COALESCE(artwork_large_path, ?4),
+                       dominant_rgb = COALESCE(dominant_rgb, ?5)
+                     WHERE id = ?6",
+                )
+                .map_err(db_err)?
+                .execute(params![year, genre, sm, lg, rgb, id])
+                .map_err(db_err)?;
+            }
+            Ok(())
+        };
+
     if let Some(&id) = caches.albums.get(&key) {
-        if (artwork_sm.is_some() || year.is_some() || genre.is_some())
-            && caches.albums_meta_updated.insert(id)
-        {
-            let sm = artwork_sm.map(|p| p.to_string_lossy().to_string());
-            let lg = artwork_lg.map(|p| p.to_string_lossy().to_string());
-            let rgb = dominant_rgb.map(format_rgb);
-            tx.prepare_cached(
-                "UPDATE albums SET
-                   year = COALESCE(year, ?1),
-                   genre = COALESCE(genre, ?2),
-                   artwork_path = COALESCE(artwork_path, ?3),
-                   artwork_large_path = COALESCE(artwork_large_path, ?4),
-                   dominant_rgb = COALESCE(dominant_rgb, ?5)
-                 WHERE id = ?6",
-            )
-            .map_err(db_err)?
-            .execute(params![year, genre, sm, lg, rgb, id])
-            .map_err(db_err)?;
-        }
+        update_existing_album(id, caches)?;
         return Ok(id);
     }
-
-    let sm = artwork_sm.map(|p| p.to_string_lossy().to_string());
-    let lg = artwork_lg.map(|p| p.to_string_lossy().to_string());
-    let rgb = dominant_rgb.map(format_rgb);
 
     if let Some(id) = tx
         .prepare_cached("SELECT id FROM albums WHERE norm_title = ?1 AND norm_artist = ?2")
@@ -754,25 +783,14 @@ fn upsert_album(
         .optional()
         .map_err(db_err)?
     {
-        if (sm.is_some() || year.is_some() || genre.is_some())
-            && caches.albums_meta_updated.insert(id)
-        {
-            tx.prepare_cached(
-                "UPDATE albums SET
-                   year = COALESCE(year, ?1),
-                   genre = COALESCE(genre, ?2),
-                   artwork_path = COALESCE(artwork_path, ?3),
-                   artwork_large_path = COALESCE(artwork_large_path, ?4),
-                   dominant_rgb = COALESCE(dominant_rgb, ?5)
-                 WHERE id = ?6",
-            )
-            .map_err(db_err)?
-            .execute(params![year, genre, sm, lg, rgb, id])
-            .map_err(db_err)?;
-        }
+        update_existing_album(id, caches)?;
         caches.albums.insert(key, id);
         return Ok(id);
     }
+
+    let sm = artwork_sm.map(|p| p.to_string_lossy().to_string());
+    let lg = artwork_lg.map(|p| p.to_string_lossy().to_string());
+    let rgb = dominant_rgb.map(format_rgb);
 
     tx.prepare_cached(
         "INSERT INTO albums (title, norm_title, artist_id, artist_name, norm_artist, year, genre, artwork_path, artwork_large_path, dominant_rgb, added_at)
@@ -796,8 +814,11 @@ fn upsert_album(
     let id = tx.last_insert_rowid();
     upsert_fts_album(tx, id, display_title, artist_name)?;
     caches.albums.insert(key, id);
+    if year.is_some() || genre.is_some() {
+        caches.albums_year_genre_set.insert(id);
+    }
     if sm.is_some() {
-        caches.albums_meta_updated.insert(id);
+        caches.albums_artwork_set.insert(id);
     }
     Ok(id)
 }

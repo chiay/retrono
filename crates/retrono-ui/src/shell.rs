@@ -35,6 +35,7 @@ use crate::{
 use gpui_kit::{
     assets::IconName,
     component::{
+        Sizable as _,
         TitleBar,
         input::{Input, InputEvent, InputState},
         scroll::ScrollableElement as _,
@@ -50,8 +51,8 @@ use retrono_core::{
     GraphStateSnapshot, HistoryEntry, KeyBinding, LibraryCleanupReport, LibrarySnapshot,
     NetworkSettings, NowPlayingEnrichment, OpraProfile, PlayActionPrefs, PlaybackState,
     QueueSnapshot, RadioStation, Route, SearchResults, ServerStatus, ShortcutAction,
-    ShortcutBinding, ThemeMode, TrackRow, TrackTagEdit, UserStateSnapshot, VolumeLevelingConfig,
-    WorkDetail, WorkSummary, ZonesSnapshot, default_shortcuts,
+    ShortcutBinding, ThemeMode, TrackRow, TrackTagEdit, UiPrefs, UserStateSnapshot,
+    VolumeLevelingConfig, WorkDetail, WorkSummary, ZonesSnapshot, default_shortcuts,
 };
 use retrono_server::CoreHandle;
 use std::path::PathBuf;
@@ -383,6 +384,9 @@ impl Render for VolumePopoverEntity {
                 let _ = self_set.update(cx, |this, cx| {
                     let clamped = vol.clamp(0.0, 1.0);
                     this.playback.volume = clamped;
+                    if clamped > 0.0 {
+                        this.playback.muted = false;
+                    }
                     let should_send = !this.dragging
                         || this
                             .last_sent_at
@@ -430,6 +434,7 @@ pub struct ShellView {
     forward_stack: Vec<Route>,
     sidebar_override: Option<bool>,
     theme_mode: ThemeMode,
+    applied_kit_theme: Option<ThemeMode>,
     playback: PlaybackState,
     devices: Vec<DeviceInfo>,
     zones: ZonesSnapshot,
@@ -593,14 +598,23 @@ impl ShellView {
         let media_controls = OsMediaControls::new(window, core.cmd_tx.clone());
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search library..."));
         let cmd_search = core.cmd_tx.clone();
-        let search_sub = cx.subscribe(&search_input, move |this, state, event: &InputEvent, cx| {
+        let search_sub = cx.subscribe_in(&search_input, window, move |this, state, event: &InputEvent, window, cx| {
             match event {
                 InputEvent::Change => {
                     let q = state.read(cx).value().to_string();
                     let tx = cmd_search.clone();
-                    this._search_debounce = Some(cx.spawn(async move |_, cx| {
+                    this._search_debounce = Some(cx.spawn(async move |this, cx| {
                         cx.background_executor().timer(Duration::from_millis(120)).await;
-                        let _ = tx.send(CoreCommand::SearchLibrary(q));
+                        let _ = tx.send(CoreCommand::SearchLibrary(q.clone()));
+                        let _ = this.update(cx, |view, cx| {
+                            if !q.trim().is_empty() {
+                                if view.route != Route::Search {
+                                    view.navigate(Route::Search, cx);
+                                }
+                            } else if view.route == Route::Search && !view.back_stack.is_empty() {
+                                view.go_back(cx);
+                            }
+                        });
                     }));
                 }
                 InputEvent::PressEnter { .. } => {
@@ -610,6 +624,7 @@ impl ShellView {
                     if !q.trim().is_empty() {
                         this.navigate(Route::Search, cx);
                     }
+                    this.focus_handle.focus(window, cx);
                 }
                 _ => {}
             }
@@ -788,8 +803,13 @@ impl ShellView {
                                 }
                                 if let Some(pos) = view.focus_albums_arc.iter().position(|a| a.id == aid) {
                                     let mut next = view.focus_albums_arc.to_vec();
-                                    next[pos] = summary;
+                                    next[pos] = summary.clone();
                                     view.focus_albums_arc = Arc::from(next);
+                                }
+                                if let Some(ref mut ad) = view.album_detail {
+                                    if ad.summary.id == aid {
+                                        ad.summary = summary;
+                                    }
                                 }
                                 notify_shell = matches!(
                                     view.route,
@@ -817,6 +837,14 @@ impl ShellView {
                                 notify_shell = view.route == Route::Dsp;
                             }
                             CoreEvent::GraphStateUpdated(graph) => {
+                                if view
+                                    .selected_tag_id
+                                    .is_some_and(|tid| !graph.tags.iter().any(|t| t.id == tid))
+                                {
+                                    view.selected_tag_id = None;
+                                    view.tagged_albums.clear();
+                                    view.tagged_tracks_arc = Arc::from([]);
+                                }
                                 view.composers_arc = Arc::from(graph.composers.as_slice());
                                 view.works_arc = Arc::from(graph.works.as_slice());
                                 view.graph = graph;
@@ -831,7 +859,10 @@ impl ShellView {
                                         | Route::LiveRadio
                                         | Route::Playlists
                                         | Route::Settings
-                                ) || view.popover == ActivePopover::Bookmarks;
+                                ) || matches!(
+                                    view.popover,
+                                    ActivePopover::Bookmarks | ActivePopover::Queue
+                                );
                             }
                             CoreEvent::FocusResultsLoaded(res) => {
                                 view.focus_albums_arc = Arc::from(res.albums.as_slice());
@@ -909,7 +940,10 @@ impl ShellView {
                             CoreEvent::QueueUpdated(queue) => {
                                 view.queue = queue;
                                 notify_shell = view.popover == ActivePopover::Queue
-                                    || matches!(view.route, Route::Home | Route::NowPlaying);
+                                    || matches!(
+                                        view.route,
+                                        Route::Home | Route::NowPlaying | Route::Settings
+                                    );
                             }
                             CoreEvent::UserStateUpdated(us) => {
                                 view.history_arc = Arc::from(us.history.as_slice());
@@ -980,6 +1014,18 @@ impl ShellView {
                                 view.shortcuts = bindings;
                                 notify_shell = view.route == Route::Settings;
                             }
+                            CoreEvent::UiPrefsUpdated(prefs) => {
+                                let mut changed = false;
+                                if view.theme_mode != prefs.theme_mode {
+                                    view.apply_theme_to_entities(prefs.theme_mode, cx);
+                                    changed = true;
+                                }
+                                if view.sidebar_override != prefs.sidebar_collapsed {
+                                    view.sidebar_override = prefs.sidebar_collapsed;
+                                    changed = true;
+                                }
+                                notify_shell = changed;
+                            }
                             CoreEvent::Error(err) => view.last_error = Some(err),
                         }
                         if notify_shell {
@@ -1000,6 +1046,7 @@ impl ShellView {
             forward_stack: Vec::new(),
             sidebar_override: None,
             theme_mode,
+            applied_kit_theme: Some(theme_mode),
             playback: PlaybackState::default(),
             devices: Vec::new(),
             zones: ZonesSnapshot::default(),
@@ -1245,9 +1292,6 @@ impl ShellView {
             return;
         }
         let other_focused = window.focused(cx).is_some_and(|h| h != self.focus_handle);
-        if !has_mod && other_focused {
-            return;
-        }
         let Some(matched) = self
             .shortcuts
             .iter()
@@ -1262,6 +1306,9 @@ impl ShellView {
         else {
             return;
         };
+        if other_focused && matched != ShortcutAction::GlobalSearch {
+            return;
+        }
         match matched {
             ShortcutAction::PlayPause => self.send_cmd(CoreCommand::TogglePlayPause),
             ShortcutAction::NextTrack => self.send_cmd(CoreCommand::NextTrack),
@@ -1294,15 +1341,7 @@ impl ShellView {
                 self.send_cmd(CoreCommand::SetVolume(v));
             }
             ShortcutAction::ToggleMute => self.send_cmd(CoreCommand::ToggleMute),
-            ShortcutAction::ToggleSidebar => {
-                let current = LayoutMetrics::from_viewport(
-                    window.viewport_size(),
-                    self.sidebar_override,
-                )
-                .sidebar_collapsed;
-                self.sidebar_override = Some(!current);
-                cx.notify();
-            }
+            ShortcutAction::ToggleSidebar => self.toggle_sidebar(window, cx),
             ShortcutAction::ToggleSignalPath => {
                 self.toggle_popover(ActivePopover::SignalPath, cx);
             }
@@ -1310,14 +1349,8 @@ impl ShellView {
         }
     }
 
-    fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.theme_mode = if is_dark(self.theme_mode, window.appearance()) {
-            ThemeMode::Light
-        } else {
-            ThemeMode::Dark
-        };
-        apply_kit_theme(self.theme_mode, window, cx);
-        let mode = self.theme_mode;
+    fn apply_theme_to_entities(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
+        self.theme_mode = mode;
         self.playbar_entity.update(cx, |pb, cx| {
             pb.theme_mode = mode;
             cx.notify();
@@ -1338,6 +1371,36 @@ impl ShellView {
             vp.theme_mode = mode;
             cx.notify();
         });
+    }
+
+    fn persist_ui_prefs(&self) {
+        self.send_cmd(CoreCommand::SetUiPrefs(UiPrefs {
+            theme_mode: self.theme_mode,
+            sidebar_collapsed: self.sidebar_override,
+        }));
+    }
+
+    fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let current = LayoutMetrics::from_viewport(
+            window.viewport_size(),
+            self.sidebar_override,
+        )
+        .sidebar_collapsed;
+        self.sidebar_override = Some(!current);
+        self.persist_ui_prefs();
+        cx.notify();
+    }
+
+    fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mode = if is_dark(self.theme_mode, window.appearance()) {
+            ThemeMode::Light
+        } else {
+            ThemeMode::Dark
+        };
+        apply_kit_theme(mode, window, cx);
+        self.applied_kit_theme = Some(mode);
+        self.apply_theme_to_entities(mode, cx);
+        self.persist_ui_prefs();
         cx.notify();
     }
 
@@ -2261,6 +2324,10 @@ impl Render for ShellView {
         if window.focused(cx).is_none() {
             window.focus(&self.focus_handle, cx);
         }
+        if self.applied_kit_theme != Some(self.theme_mode) {
+            apply_kit_theme(self.theme_mode, window, cx);
+            self.applied_kit_theme = Some(self.theme_mode);
+        }
         let palette = Palette::for_mode(self.theme_mode, window.appearance());
         let layout = LayoutMetrics::from_viewport(window.viewport_size(), self.sidebar_override);
         let view = cx.entity().downgrade();
@@ -2674,7 +2741,10 @@ impl Render for ShellView {
             deferred(
                 div()
                     .absolute()
-                    .inset_0()
+                    .top(px(34.0))
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
                     .bg(rgba(0x00000033))
                     .occlude()
                     .on_any_mouse_down(move |_, window, cx| {
@@ -2727,20 +2797,21 @@ impl Render for ShellView {
                                     .gap_1p5()
                                     .child(topbar_icon_btn("tb-sidebar", IconName::PanelLeft, "Toggle Sidebar", true, palette, move |window, cx| {
                                         let _ = view_collapse.update(cx, |this, cx| {
-                                            let current = LayoutMetrics::from_viewport(
-                                                window.viewport_size(),
-                                                this.sidebar_override,
-                                            )
-                                            .sidebar_collapsed;
-                                            this.sidebar_override = Some(!current);
-                                            cx.notify();
+                                            this.toggle_sidebar(window, cx);
+                                            this.focus_handle.focus(window, cx);
                                         });
                                     }))
-                                    .child(topbar_icon_btn("tb-back", IconName::ChevronLeft, "Back", can_back, palette, move |_, cx| {
-                                        let _ = view_back.update(cx, |this, cx| this.go_back(cx));
+                                    .child(topbar_icon_btn("tb-back", IconName::ChevronLeft, "Back", can_back, palette, move |window, cx| {
+                                        let _ = view_back.update(cx, |this, cx| {
+                                            this.go_back(cx);
+                                            this.focus_handle.focus(window, cx);
+                                        });
                                     }))
-                                    .child(topbar_icon_btn("tb-fwd", IconName::ChevronRight, "Forward", can_fwd, palette, move |_, cx| {
-                                        let _ = view_fwd.update(cx, |this, cx| this.go_forward(cx));
+                                    .child(topbar_icon_btn("tb-fwd", IconName::ChevronRight, "Forward", can_fwd, palette, move |window, cx| {
+                                        let _ = view_fwd.update(cx, |this, cx| {
+                                            this.go_forward(cx);
+                                            this.focus_handle.focus(window, cx);
+                                        });
                                     }))
                                     .when(layout.viewport_w >= 840.0, |el| {
                                         el.child(
@@ -2762,6 +2833,7 @@ impl Render for ShellView {
                                     .max_w(px(if layout.viewport_w < 960.0 { 200.0 } else { 300.0 }))
                                     .h(px(24.0))
                                     .px_2()
+                                    .overflow_hidden()
                                     .rounded_md()
                                     .bg(palette.bg_surface)
                                     .border_1()
@@ -2777,6 +2849,7 @@ impl Render for ShellView {
                                     })
                                     .child(
                                         Input::new(&self.search_input)
+                                            .xsmall()
                                             .appearance(false)
                                             .cleanable(true)
                                             .prefix(icon(IconName::Search, 13.0, palette.text_secondary)),
@@ -2789,9 +2862,10 @@ impl Render for ShellView {
                                     .flex_shrink_0()
                                     .gap_1p5()
                                     .child(self.status_entity.clone())
-                                    .child(topbar_icon_btn("tb-bookmarks", IconName::Bookmark, "Bookmarks", true, palette, move |_, cx| {
+                                    .child(topbar_icon_btn("tb-bookmarks", IconName::Bookmark, "Bookmarks", true, palette, move |window, cx| {
                                         let _ = view_bm_btn.update(cx, |this, cx| {
                                             this.toggle_popover(ActivePopover::Bookmarks, cx);
+                                            this.focus_handle.focus(window, cx);
                                         });
                                     }))
                                     .child(
@@ -2810,12 +2884,14 @@ impl Render for ShellView {
                                             .occlude()
                                             .hover(|s| s.bg(palette.bg_hover))
                                             .tooltip(|w, cx| Tooltip::new("Profile & Settings").build(w, cx))
-                                            .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                            .on_mouse_down(MouseButton::Left, |_, window, cx| {
                                                 window.prevent_default();
+                                                cx.stop_propagation();
                                             })
-                                            .on_click(move |_, _, cx| {
+                                            .on_click(move |_, window, cx| {
                                                 let _ = view_profile.update(cx, |this, cx| {
                                                     this.navigate(Route::Settings, cx);
+                                                    this.focus_handle.focus(window, cx);
                                                 });
                                             })
                                             .child(icon(IconName::User, 12.0, palette.text_secondary))
@@ -2843,12 +2919,14 @@ impl Render for ShellView {
                                             .occlude()
                                             .hover(|s| s.bg(palette.bg_hover))
                                             .tooltip(|w, cx| Tooltip::new("Open Audio Files").build(w, cx))
-                                            .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                            .on_mouse_down(MouseButton::Left, |_, window, cx| {
                                                 window.prevent_default();
+                                                cx.stop_propagation();
                                             })
-                                            .on_click(move |_, _, cx| {
+                                            .on_click(move |_, window, cx| {
                                                 let _ = view_open.update(cx, |this, cx| {
                                                     this.prompt_open_files(cx);
+                                                    this.focus_handle.focus(window, cx);
                                                 });
                                             })
                                             .child(icon(IconName::FolderOpen, 13.0, palette.text_primary))
@@ -2857,6 +2935,7 @@ impl Render for ShellView {
                                     .child(topbar_icon_btn("tb-theme", theme_icon, "Toggle Light / Dark Theme", true, palette, move |window, cx| {
                                         let _ = view_theme.update(cx, |this, cx| {
                                             this.toggle_theme(window, cx);
+                                            this.focus_handle.focus(window, cx);
                                         });
                                     })),
                             ),
@@ -2976,8 +3055,9 @@ fn topbar_icon_btn(
         .rounded_sm()
         .occlude()
         .tooltip(move |w, cx| Tooltip::new(tooltip).build(w, cx))
-        .on_mouse_down(MouseButton::Left, |_, window, _| {
+        .on_mouse_down(MouseButton::Left, |_, window, cx| {
             window.prevent_default();
+            cx.stop_propagation();
         })
         .when(enabled, |el| {
             el.cursor_pointer()

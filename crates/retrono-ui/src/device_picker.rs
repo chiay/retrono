@@ -154,10 +154,12 @@ pub fn render_device_picker(
     let zones_section = if zones.zones.len() > 1 {
         let active_id = zones.active_zone_id.clone();
         let mut zlist = div()
+            .id("dp-zones-list")
             .flex()
             .flex_col()
             .flex_shrink_0()
             .max_h(px(zones_max_h))
+            .overflow_y_scrollbar()
             .gap_1();
         for (zi, z) in zones.zones.iter().enumerate() {
             let is_active = z.id == active_id;

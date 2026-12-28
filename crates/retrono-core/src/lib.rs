@@ -36,7 +36,7 @@ pub use metadata::{
     GraphStateSnapshot, LyricLine, MetadataSettings, NowPlayingEnrichment, PerformanceSummary,
     RadioStation, SmartPlaylistSummary, TagSummary, TrackLyrics, WorkDetail, WorkSummary,
 };
-pub use nav::{Route, ThemeMode};
+pub use nav::{Route, ThemeMode, UiPrefs};
 pub use network::{
     EndpointCapabilities, EndpointKind, NetworkEndpoint, NetworkSettings, ServerStatus,
     ZoneSummary, ZonesSnapshot,

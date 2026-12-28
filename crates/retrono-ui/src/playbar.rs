@@ -12,6 +12,25 @@ fn fmt_time(secs: f64) -> String {
     format!("{}:{:02}", total / 60, total % 60)
 }
 
+fn volume_icon_name(muted: bool, volume: f32) -> IconName {
+    if muted || volume <= 0.001 {
+        IconName::VolumeX
+    } else {
+        IconName::Volume2
+    }
+}
+
+fn volume_tooltip_text(muted: bool, volume: f32) -> String {
+    if muted {
+        "Muted (Right-click to Unmute)".to_string()
+    } else {
+        format!(
+            "Volume {}% (Right-click to Mute)",
+            (volume.clamp(0.0, 1.0) * 100.0).round() as u32
+        )
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn render_playbar(
     playback: &PlaybackState,
@@ -41,11 +60,8 @@ pub fn render_playbar(
     } else {
         IconName::Play
     };
-    let vol_icon = if playback.muted {
-        IconName::VolumeX
-    } else {
-        IconName::Volume2
-    };
+    let vol_icon = volume_icon_name(playback.muted, playback.volume);
+    let vol_tooltip = volume_tooltip_text(playback.muted, playback.volume);
     let led_color = palette.signal_color(playback.signal_path.overall_quality());
     let (title, artist_subtitle, badge_opt, artwork_path, waveform) =
         match playback.current_track.as_ref() {
@@ -153,7 +169,7 @@ pub fn render_playbar(
                                     )
                                 })
                                 .when_some(badge_opt, |el, badge| {
-                                    let badge_el = if compact {
+                                    let badge_el = if compact || medium {
                                         crate::format_badge::render_compact_codec_pill(
                                             &badge, palette,
                                         )
@@ -348,7 +364,7 @@ pub fn render_playbar(
                         .size(px(28.0))
                         .rounded_md()
                         .cursor_pointer()
-                        .tooltip(|w, cx| Tooltip::new("Volume (Right-click to Mute)").build(w, cx))
+                        .tooltip(move |w, cx| Tooltip::new(vol_tooltip.clone()).build(w, cx))
                         .when(vol_open, |el| el.bg(palette.accent_primary))
                         .when(!vol_open, |el| {
                             el.bg(palette.bg_surface)
@@ -357,16 +373,18 @@ pub fn render_playbar(
                                 .hover(|s| s.bg(palette.bg_hover))
                         })
                         .on_mouse_down(MouseButton::Right, move |_, w, cx| {
+                            w.prevent_default();
                             cx.stop_propagation();
                             on_toggle_mute(w, cx);
                         })
+                        .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                         .on_click(move |_, w, cx| on_toggle_volume(w, cx))
                         .child(icon(
                             vol_icon,
                             14.0,
                             if vol_open {
                                 rgb(0xFFFFFF)
-                            } else if playback.muted {
+                            } else if playback.muted || playback.volume <= 0.001 {
                                 palette.accent_text
                             } else {
                                 palette.text_primary
@@ -444,7 +462,7 @@ pub fn render_volume_popover(
     palette: Palette,
     on_set_volume: impl Fn(f32, &mut Window, &mut App) + Clone + 'static,
     on_drag_change: impl Fn(bool, &mut Window, &mut App) + Clone + 'static,
-    on_toggle_mute: impl Fn(&mut Window, &mut App) + 'static,
+    on_toggle_mute: impl Fn(&mut Window, &mut App) + Clone + 'static,
     on_close: impl Fn(&mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let effective = if playback.muted {
@@ -457,11 +475,7 @@ pub fn render_volume_popover(
     } else {
         format!("{}%", (playback.volume.clamp(0.0, 1.0) * 100.0).round() as u32)
     };
-    let vol_icon = if playback.muted || playback.volume <= 0.001 {
-        IconName::VolumeX
-    } else {
-        IconName::Volume2
-    };
+    let vol_icon = volume_icon_name(playback.muted, playback.volume);
 
     let bounds_cell = Rc::new(Cell::new(Bounds::<Pixels>::default()));
     let b_pre = bounds_cell.clone();
@@ -479,6 +493,7 @@ pub fn render_volume_popover(
     let cb_drag_down = on_drag_change.clone();
     let cb_drag_up = on_drag_change.clone();
     let cb_drag_out = on_drag_change;
+    let cb_hdr_mute = on_toggle_mute.clone();
     let cur_vol = playback.volume.clamp(0.0, 1.0);
 
     let slider_canvas = canvas(
@@ -581,7 +596,20 @@ pub fn render_volume_popover(
                         .flex()
                         .items_center()
                         .gap_1p5()
-                        .child(icon(vol_icon, 14.0, palette.text_primary))
+                        .child(
+                            div()
+                                .id("vol-hdr-mute")
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(22.0))
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(palette.bg_hover))
+                                .tooltip(|w, cx| Tooltip::new("Toggle Mute").build(w, cx))
+                                .on_click(move |_, w, cx| cb_hdr_mute(w, cx))
+                                .child(icon(vol_icon, 14.0, palette.text_primary)),
+                        )
                         .child(
                             div()
                                 .text_sm()
@@ -705,4 +733,31 @@ pub fn render_volume_popover(
                         ),
                 ),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{volume_icon_name, volume_tooltip_text};
+    use gpui_kit::assets::IconName;
+
+    #[test]
+    fn volume_icon_unifies_muted_and_zero() {
+        assert_eq!(volume_icon_name(true, 0.8), IconName::VolumeX);
+        assert_eq!(volume_icon_name(false, 0.0), IconName::VolumeX);
+        assert_eq!(volume_icon_name(false, 0.0005), IconName::VolumeX);
+        assert_eq!(volume_icon_name(false, 0.5), IconName::Volume2);
+    }
+
+    #[test]
+    fn volume_tooltip_reflects_mute_and_level() {
+        assert_eq!(volume_tooltip_text(true, 0.5), "Muted (Right-click to Unmute)");
+        assert_eq!(
+            volume_tooltip_text(false, 0.754),
+            "Volume 75% (Right-click to Mute)"
+        );
+        assert_eq!(
+            volume_tooltip_text(false, 0.0),
+            "Volume 0% (Right-click to Mute)"
+        );
+    }
 }

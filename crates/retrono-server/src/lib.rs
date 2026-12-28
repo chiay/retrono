@@ -5,7 +5,7 @@ use retrono_core::{
     AlbumIdentificationCandidate, CoreCommand, CoreEvent, CoreResult, DspConfig, DspPreset,
     EndpointKind, GraphStateSnapshot, MetadataSettings, NetworkSettings, OpraProfile, OutputConfig,
     PlayActionPrefs, PlaybackState, QueueEntry, QueueSnapshot, RadioStation, ServerStatus,
-    ShortcutBinding, VolumeLevelingConfig, VolumeLevelingMode, ZoneSummary, ZonesSnapshot,
+    ShortcutBinding, UiPrefs, VolumeLevelingConfig, VolumeLevelingMode, ZoneSummary, ZonesSnapshot,
     default_shortcuts,
 };
 use retrono_db::SqliteStore;
@@ -276,6 +276,7 @@ struct CoreRuntime {
     network_settings: NetworkSettings,
     server_status: ServerStatus,
     shortcuts: Vec<ShortcutBinding>,
+    ui_prefs: UiPrefs,
     enricher: Enricher,
     transport: Arc<Mutex<TransportManager>>,
     shared: CoreSharedState,
@@ -463,6 +464,13 @@ impl CoreRuntime {
             .and_then(|s| serde_json::from_str(&s).ok())
             .filter(|v: &Vec<ShortcutBinding>| !v.is_empty())
             .unwrap_or_else(default_shortcuts);
+        let ui_prefs: UiPrefs = library
+            .db()
+            .get_pref("ui_prefs_json")
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
         let server_status = ServerStatus {
             mode: mode_label,
             data_dir: data_dir.to_string_lossy().to_string(),
@@ -504,6 +512,7 @@ impl CoreRuntime {
             network_settings,
             server_status,
             shortcuts,
+            ui_prefs,
             enricher,
             transport: Arc::new(Mutex::new(TransportManager::new())),
             shared,
@@ -1434,7 +1443,8 @@ impl CoreRuntime {
             CoreCommand::TogglePlayPause => {
                 let mut state = self.audio.toggle_play_pause();
                 self.meta_resolver.enrich(&mut state);
-                let _ = self.evt_tx.send(CoreEvent::PlaybackUpdated(state));
+                self.last_full_playback_key = Some(playback_key(&state));
+                self.emit(CoreEvent::PlaybackUpdated(state));
             }
             CoreCommand::Stop => {
                 self.cancel_radio();
@@ -1450,8 +1460,18 @@ impl CoreRuntime {
                 self.audio.prev_track();
                 self.emit_queue();
             }
-            CoreCommand::SetVolume(vol) => self.audio.set_volume(vol),
-            CoreCommand::ToggleMute => self.audio.toggle_mute(),
+            CoreCommand::SetVolume(vol) => {
+                let mut state = self.audio.set_volume(vol);
+                self.meta_resolver.enrich(&mut state);
+                self.last_full_playback_key = Some(playback_key(&state));
+                self.emit(CoreEvent::PlaybackUpdated(state));
+            }
+            CoreCommand::ToggleMute => {
+                let mut state = self.audio.toggle_mute();
+                self.meta_resolver.enrich(&mut state);
+                self.last_full_playback_key = Some(playback_key(&state));
+                self.emit(CoreEvent::PlaybackUpdated(state));
+            }
             CoreCommand::SelectDevice(cfg) => {
                 if let Ok(json) = serde_json::to_string(&cfg) {
                     let _ = self.library.db().set_pref("output_config_json".into(), json);
@@ -1943,6 +1963,13 @@ impl CoreRuntime {
                         let _ = tx.send(CoreEvent::UserStateUpdated(us));
                         let gs = build_graph_state_from_db(&db, profile_id, local_radio, meta_settings);
                         let _ = tx.send(CoreEvent::GraphStateUpdated(gs));
+                        let restored_ui_prefs: UiPrefs = db
+                            .get_pref("ui_prefs_json")
+                            .ok()
+                            .flatten()
+                            .and_then(|s| serde_json::from_str(&s).ok())
+                            .unwrap_or_default();
+                        let _ = tx.send(CoreEvent::UiPrefsUpdated(restored_ui_prefs));
                     }
                     Err(e) => {
                         let _ = tx.send(CoreEvent::Error(format!("restore failed: {e}")));
@@ -1977,6 +2004,13 @@ impl CoreRuntime {
                         }
                         let gs = build_graph_state_from_db(&db, profile_id, local_radio, meta_settings);
                         let _ = tx.send(CoreEvent::GraphStateUpdated(gs));
+                        let restored_ui_prefs: UiPrefs = db
+                            .get_pref("ui_prefs_json")
+                            .ok()
+                            .flatten()
+                            .and_then(|s| serde_json::from_str(&s).ok())
+                            .unwrap_or_default();
+                        let _ = tx.send(CoreEvent::UiPrefsUpdated(restored_ui_prefs));
                     }
                     Err(e) => {
                         let _ = tx.send(CoreEvent::Error(format!("cleanup failed: {e}")));
@@ -2062,6 +2096,13 @@ impl CoreRuntime {
                 }
                 self.shortcuts = defs.clone();
                 self.emit(CoreEvent::ShortcutsUpdated(defs));
+            }
+            CoreCommand::SetUiPrefs(prefs) => {
+                if let Ok(json) = serde_json::to_string(&prefs) {
+                    let _ = self.library.db().set_pref("ui_prefs_json".into(), json);
+                }
+                self.ui_prefs = prefs;
+                self.emit(CoreEvent::UiPrefsUpdated(prefs));
             }
         }
     }
@@ -2445,6 +2486,22 @@ fn start_with_config(cfg: ServerConfig) -> CoreResult<HeadlessServer> {
                     evt_bcast.clone(),
                 );
 
+                if core
+                    .library
+                    .db()
+                    .get_pref("artwork_rescan_pending")
+                    .ok()
+                    .flatten()
+                    .as_deref()
+                    == Some("1")
+                {
+                    let _ = core
+                        .library
+                        .db()
+                        .set_pref("artwork_rescan_pending".into(), "0".into());
+                    core.spawn_scan();
+                }
+
                 let mut orat_srv: Option<OratRemoteServer> = None;
                 let mut ws_srv: Option<WsRpcServer> = None;
                 let mut orat_addr = None;
@@ -2543,6 +2600,7 @@ fn start_with_config(cfg: ServerConfig) -> CoreResult<HeadlessServer> {
                 core.emit_zones();
                 core.emit_network_status();
                 core.emit(CoreEvent::ShortcutsUpdated(core.shortcuts.clone()));
+                core.emit(CoreEvent::UiPrefsUpdated(core.ui_prefs));
                 let mut init_state = core.audio.state();
                 core.meta_resolver.enrich(&mut init_state);
                 core.emit(CoreEvent::PlaybackUpdated(init_state));
@@ -2575,6 +2633,13 @@ fn start_with_config(cfg: ServerConfig) -> CoreResult<HeadlessServer> {
                         }
                         let gs = build_graph_state_from_db(&db, profile_id, local_radio, meta_settings);
                         let _ = tx.send(CoreEvent::GraphStateUpdated(gs));
+                        let restored_ui_prefs: UiPrefs = db
+                            .get_pref("ui_prefs_json")
+                            .ok()
+                            .flatten()
+                            .and_then(|s| serde_json::from_str(&s).ok())
+                            .unwrap_or_default();
+                        let _ = tx.send(CoreEvent::UiPrefsUpdated(restored_ui_prefs));
                     });
                 }
 
@@ -3470,5 +3535,55 @@ mod tests {
 
         drop(handle);
         let _ = std::fs::remove_dir_all(&portable_dir);
+    }
+
+    #[test]
+    fn ui_prefs_persist_across_restart() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let data_dir = std::env::temp_dir().join(format!("retrono_ui_prefs_{nanos}"));
+        let expected = UiPrefs {
+            theme_mode: retrono_core::ThemeMode::Light,
+            sidebar_collapsed: Some(true),
+        };
+
+        {
+            let handle = start_embedded_in(data_dir.clone());
+            handle.cmd_tx.send(CoreCommand::SetUiPrefs(expected)).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut saved = false;
+            while Instant::now() < deadline {
+                if let Ok(CoreEvent::UiPrefsUpdated(p)) =
+                    handle.evt_rx.recv_timeout(Duration::from_millis(100))
+                {
+                    if p == expected {
+                        saved = true;
+                        break;
+                    }
+                }
+            }
+            assert!(saved, "expected UiPrefsUpdated after SetUiPrefs");
+            drop(handle);
+        }
+
+        {
+            let handle = start_embedded_in(data_dir.clone());
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut restored = None;
+            while Instant::now() < deadline {
+                if let Ok(CoreEvent::UiPrefsUpdated(p)) =
+                    handle.evt_rx.recv_timeout(Duration::from_millis(100))
+                {
+                    restored = Some(p);
+                    break;
+                }
+            }
+            assert_eq!(restored, Some(expected), "ui prefs should persist across restart");
+            drop(handle);
+        }
+
+        let _ = std::fs::remove_dir_all(&data_dir);
     }
 }

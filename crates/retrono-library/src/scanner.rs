@@ -2,11 +2,15 @@ use crate::artwork::{ArtworkCache, CachedArtwork};
 use lofty::config::ParseOptions;
 use lofty::file::{AudioFile, FileType, TaggedFileExt};
 use lofty::mp4::{Mp4Codec, Mp4File};
+use lofty::picture::PictureType;
 use lofty::probe::Probe;
 use lofty::tag::{Accessor, ItemKey};
 use rayon::prelude::*;
 use retrono_core::{CoreResult, ScannedFile, StorageRoot, library::estimate_bitrate_kbps};
-use retrono_db::{SqliteStore, schema::version_folder_key};
+use retrono_db::{
+    SqliteStore,
+    schema::{normalize_key, version_folder_key},
+};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -50,6 +54,7 @@ pub fn scan_root(
 ) -> CoreResult<u64> {
     let existing = db.existing_file_mtimes(root.id)?;
     let mut keep_paths = HashSet::new();
+    let mut dir_file_counts: HashMap<PathBuf, usize> = HashMap::new();
     let mut by_dir: HashMap<PathBuf, Vec<(PathBuf, i64, u64)>> = HashMap::new();
     let mut total = 0u64;
 
@@ -60,6 +65,8 @@ pub fn scan_root(
         }
         let path_str = path.to_string_lossy().to_string();
         keep_paths.insert(path_str.clone());
+        let dir = path.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
+        *dir_file_counts.entry(dir.clone()).or_insert(0) += 1;
 
         let Ok(meta) = entry.metadata() else { continue };
         let mtime = meta
@@ -73,7 +80,6 @@ pub fn scan_root(
         if existing.get(&path_str) == Some(&(mtime, size)) {
             continue;
         }
-        let dir = path.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
         by_dir
             .entry(dir)
             .or_default()
@@ -98,30 +104,51 @@ pub fn scan_root(
     std::thread::scope(|s| {
         let tx_prod = tx.clone();
         let done_ref = &done;
+        let dir_counts_ref = &dir_file_counts;
         s.spawn(move || {
             dir_groups.par_iter().for_each(|(dir, files)| {
-                let mut dir_art = artwork.find_sidecar(dir);
+                let mut scanned_dir = Vec::with_capacity(files.len());
                 for (path, mtime, size) in files {
-                    let read_cover = dir_art.is_none();
-                    let (scanned, found_art) = parse_audio_file_with_art(
+                    let (scanned, _) = parse_audio_file_with_art(
                         root.id,
                         path,
                         *mtime,
                         *size,
                         artwork,
-                        dir_art.as_ref(),
-                        read_cover,
+                        None,
+                        true,
                     );
-                    if dir_art.is_none() {
-                        dir_art = found_art;
-                    }
                     if let Some(item) = scanned {
-                        let _ = tx_prod.send(item);
+                        scanned_dir.push(item);
                     }
                     let n = done_ref.fetch_add(1, Ordering::Relaxed) + 1;
                     if n % PROGRESS_INTERVAL == 0 || n == total {
                         on_progress(n, total);
                     }
+                }
+
+                // Only apply folder sidecar artwork when all files in the directory were scanned
+                // and belong to a single album, preventing cross-album artwork bleed.
+                let is_complete_dir =
+                    dir_counts_ref.get(dir).copied() == Some(scanned_dir.len());
+                if is_complete_dir && scanned_dir.iter().any(|f| f.artwork_sm.is_none()) {
+                    let distinct_albums: HashSet<(String, String)> = scanned_dir
+                        .iter()
+                        .map(|f| (normalize_key(&f.album), normalize_key(&f.album_artist)))
+                        .collect();
+                    if distinct_albums.len() == 1 {
+                        if let Some(sidecar) = artwork.find_sidecar(dir) {
+                            for item in &mut scanned_dir {
+                                if item.artwork_sm.is_none() {
+                                    apply_artwork_fields(item, &sidecar);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                for item in scanned_dir {
+                    let _ = tx_prod.send(item);
                 }
             });
             drop(tx_prod);
@@ -178,18 +205,57 @@ pub fn scan_single_file(
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
-    let sidecar = path.parent().and_then(|d| artwork.find_sidecar(d));
-    let read_cover = sidecar.is_none();
-    parse_audio_file_with_art(
-        root_id,
-        path,
-        mtime,
-        meta.len(),
-        artwork,
-        sidecar.as_ref(),
-        read_cover,
-    )
-    .0
+    let (mut file, embedded_art) =
+        parse_audio_file_with_art(root_id, path, mtime, meta.len(), artwork, None, true);
+    if embedded_art.is_none() {
+        if let Some(item) = file.as_mut() {
+            if let Some(sidecar) = path.parent().and_then(|d| artwork.find_sidecar(d)) {
+                apply_artwork_fields(item, &sidecar);
+            }
+        }
+    }
+    file
+}
+
+fn apply_artwork_fields(item: &mut ScannedFile, art: &CachedArtwork) {
+    item.artwork_hash = Some(art.hash.clone());
+    item.artwork_sm = Some(art.path_sm.clone());
+    item.artwork_lg = Some(art.path_lg.clone());
+    item.dominant_rgb = Some(art.dominant_rgb);
+}
+
+fn extract_embedded_art(
+    tagged: &lofty::file::TaggedFile,
+    artwork: &ArtworkCache,
+) -> Option<CachedArtwork> {
+    let primary_type = tagged.primary_tag().map(|t| t.tag_type());
+    let iter_tags = || {
+        tagged.primary_tag().into_iter().chain(
+            tagged
+                .tags()
+                .iter()
+                .filter(move |t| Some(t.tag_type()) != primary_type),
+        )
+    };
+    for tag in iter_tags() {
+        for pic in tag.pictures() {
+            if pic.pic_type() == PictureType::CoverFront {
+                if let Some(art) = artwork.from_bytes(pic.data()) {
+                    return Some(art);
+                }
+            }
+        }
+    }
+    for tag in iter_tags() {
+        for pic in tag.pictures() {
+            if pic.pic_type() != PictureType::CoverFront {
+                if let Some(art) = artwork.from_bytes(pic.data()) {
+                    return Some(art);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn format_badge(codec: &str, bit_depth: u8, sample_rate: u32) -> String {
@@ -386,8 +452,7 @@ fn parse_audio_file_with_art(
         let track_no = tag.and_then(|t| t.track()).unwrap_or(0);
 
         let embedded_art = if read_cover_art {
-            tag.and_then(|t| t.pictures().first())
-                .and_then(|pic| artwork.from_bytes(pic.data()))
+            extract_embedded_art(&tagged, artwork)
         } else {
             None
         };

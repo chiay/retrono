@@ -367,14 +367,27 @@ impl AudioEngine {
     }
 
     pub fn toggle_play_pause(&mut self) -> PlaybackState {
+        if self.pipeline.as_ref().is_some_and(|p| p.is_finished()) {
+            self.pipeline = None;
+        }
         if let Some(pipeline) = &self.pipeline {
             let snap = pipeline.snapshot();
-            if snap.playing {
-                pipeline.send(EngineCtrl::Pause);
+            let sent = if snap.playing {
+                pipeline.send(EngineCtrl::Pause)
             } else {
-                pipeline.send(EngineCtrl::Resume);
+                pipeline.send(EngineCtrl::Resume)
+            };
+            if sent {
+                return pipeline.snapshot();
             }
-            return pipeline.snapshot();
+            self.pipeline = None;
+        }
+        if let Some(path) = self
+            .current_path
+            .clone()
+            .filter(|p| !p.to_str().is_some_and(|s| s.starts_with("radio://")))
+        {
+            self.start_track(path);
         }
         self.state()
     }
@@ -388,8 +401,24 @@ impl AudioEngine {
     }
 
     pub fn seek(&mut self, secs: f64) {
+        if self.pipeline.as_ref().is_some_and(|p| p.is_finished()) {
+            self.pipeline = None;
+        }
         if let Some(pipeline) = &self.pipeline {
-            pipeline.send(EngineCtrl::Seek(secs));
+            if pipeline.send(EngineCtrl::Seek(secs)) {
+                return;
+            }
+            self.pipeline = None;
+        }
+        if self
+            .current_path
+            .as_ref()
+            .is_some_and(|p| !p.to_str().is_some_and(|s| s.starts_with("radio://")))
+        {
+            let mut snap = self.capture_transfer();
+            snap.position_secs = secs.max(0.0);
+            snap.playing = false;
+            self.restore_transfer(snap);
         }
     }
 
@@ -419,22 +448,39 @@ impl AudioEngine {
         }
     }
 
-    pub fn set_volume(&mut self, vol: f32) {
+    pub fn set_volume(&mut self, vol: f32) -> PlaybackState {
         self.volume = vol.clamp(0.0, 1.0);
-        if let Some(pipeline) = &self.pipeline {
-            pipeline.send(EngineCtrl::SetVolume(self.volume));
-        } else {
-            (self.on_update)(self.state());
+        if self.volume > 0.0 {
+            self.muted = false;
         }
+        if self.pipeline.as_ref().is_some_and(|p| p.is_finished()) {
+            self.pipeline = None;
+        }
+        if let Some(pipeline) = &self.pipeline {
+            if pipeline.send(EngineCtrl::SetVolume(self.volume)) {
+                return pipeline.snapshot();
+            }
+            self.pipeline = None;
+        }
+        let st = self.state();
+        (self.on_update)(st.clone());
+        st
     }
 
-    pub fn toggle_mute(&mut self) {
+    pub fn toggle_mute(&mut self) -> PlaybackState {
         self.muted = !self.muted;
-        if let Some(pipeline) = &self.pipeline {
-            pipeline.send(EngineCtrl::SetMuted(self.muted));
-        } else {
-            (self.on_update)(self.state());
+        if self.pipeline.as_ref().is_some_and(|p| p.is_finished()) {
+            self.pipeline = None;
         }
+        if let Some(pipeline) = &self.pipeline {
+            if pipeline.send(EngineCtrl::SetMuted(self.muted)) {
+                return pipeline.snapshot();
+            }
+            self.pipeline = None;
+        }
+        let st = self.state();
+        (self.on_update)(st.clone());
+        st
     }
 
     pub fn set_output_config(&mut self, config: OutputConfig) {
@@ -557,5 +603,276 @@ fn shuffle_deque<T>(q: &mut VecDeque<T>) {
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         let j = (seed >> 33) as usize % (i + 1);
         q.swap(i, j);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use retrono_core::{AudioFormat, SignalQuality, SignalStage};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    fn write_test_wav(path: &std::path::Path, frames: u32, sample_val: i16) {
+        let sample_rate: u32 = 44_100;
+        let channels: u16 = 2;
+        let bits: u16 = 16;
+        let data_bytes = frames * channels as u32 * (bits as u32 / 8);
+        let byte_rate = sample_rate * channels as u32 * (bits as u32 / 8);
+        let block_align = channels * (bits / 8);
+        let mut buf = Vec::with_capacity(44 + data_bytes as usize);
+        buf.extend_from_slice(b"RIFF");
+        buf.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        buf.extend_from_slice(b"WAVEfmt ");
+        buf.extend_from_slice(&16u32.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&channels.to_le_bytes());
+        buf.extend_from_slice(&sample_rate.to_le_bytes());
+        buf.extend_from_slice(&byte_rate.to_le_bytes());
+        buf.extend_from_slice(&block_align.to_le_bytes());
+        buf.extend_from_slice(&bits.to_le_bytes());
+        buf.extend_from_slice(b"data");
+        buf.extend_from_slice(&data_bytes.to_le_bytes());
+        for _ in 0..(frames * channels as u32) {
+            buf.extend_from_slice(&sample_val.to_le_bytes());
+        }
+        std::fs::write(path, buf).unwrap();
+    }
+
+    #[derive(Default)]
+    struct MockStats {
+        frames_written: AtomicUsize,
+        nonzero_after_mute: AtomicUsize,
+        muted_seen: AtomicBool,
+        expect_zero: AtomicBool,
+    }
+
+    struct SlowMockBackend {
+        stats: Arc<MockStats>,
+        write_delay: Duration,
+        max_frames_per_write: usize,
+    }
+
+    impl OutputBackend for SlowMockBackend {
+        fn name(&self) -> &'static str {
+            "Mock"
+        }
+
+        fn list_devices(&self) -> CoreResult<Vec<DeviceInfo>> {
+            Ok(Vec::new())
+        }
+
+        fn open(&mut self, _format: AudioFormat, _config: &OutputConfig) -> CoreResult<SignalStage> {
+            Ok(SignalStage {
+                name: "Mock".into(),
+                detail: "Test".into(),
+                quality: SignalQuality::Lossless,
+            })
+        }
+
+        fn set_muted(&mut self, muted: bool) {
+            if muted {
+                self.stats.muted_seen.store(true, Ordering::Release);
+            }
+        }
+
+        fn write_i32(&mut self, samples: &[i32], channels: usize) -> CoreResult<usize> {
+            if !self.write_delay.is_zero() {
+                std::thread::sleep(self.write_delay);
+            }
+            let ch = channels.max(1);
+            let avail_frames = samples.len() / ch;
+            let take = avail_frames.min(self.max_frames_per_write.max(1));
+            if self.stats.expect_zero.load(Ordering::Acquire) {
+                let nz = samples[..take * ch].iter().filter(|&&s| s != 0).count();
+                self.stats.nonzero_after_mute.fetch_add(nz, Ordering::Relaxed);
+            }
+            self.stats.frames_written.fetch_add(take, Ordering::Relaxed);
+            Ok(take)
+        }
+
+        fn drain(&mut self) {}
+        fn close(&mut self) {}
+    }
+
+    fn temp_wav_path(prefix: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("retrono_{prefix}_{nanos}.wav"))
+    }
+
+    fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if pred() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        pred()
+    }
+
+    #[test]
+    fn pause_and_resume_do_not_deadlock_when_ring_buffer_is_full() {
+        // 7 seconds stereo 44.1 kHz = ~617k samples > 524,288 ring capacity so decoder hits backpressure.
+        let path = temp_wav_path("pause_full");
+        write_test_wav(&path, 44_100 * 7, 1000);
+
+        let stats = Arc::new(MockStats::default());
+        let updates: Arc<Mutex<Vec<bool>>> = Arc::new(Mutex::new(Vec::new()));
+        let updates_cb = updates.clone();
+        let on_update: Arc<dyn Fn(PlaybackState) + Send + Sync> = Arc::new(move |st| {
+            updates_cb.lock().unwrap().push(st.playing);
+        });
+        let stats_fac = stats.clone();
+        let factory: BackendFactory = Arc::new(move || {
+            Box::new(SlowMockBackend {
+                stats: stats_fac.clone(),
+                write_delay: Duration::from_millis(5),
+                max_frames_per_write: 1024,
+            })
+        });
+
+        let mut engine = AudioEngine::with_backend_factory(factory, on_update);
+        engine.open_files(vec![path.clone()]);
+        assert!(wait_until(Duration::from_secs(2), || {
+            stats.frames_written.load(Ordering::Acquire) >= 2048
+        }));
+        // Give decoder time to completely saturate the ring buffer and hit pending backpressure.
+        std::thread::sleep(Duration::from_millis(100));
+
+        let paused_snap = engine.toggle_play_pause();
+        assert!(!paused_snap.playing, "pause must immediately report playing=false");
+        assert!(wait_until(Duration::from_secs(1), || {
+            updates.lock().unwrap().contains(&false)
+        }), "pipeline thread must process Pause and emit playing=false");
+
+        let frames_at_pause = stats.frames_written.load(Ordering::Acquire);
+        std::thread::sleep(Duration::from_millis(120));
+        assert_eq!(
+            stats.frames_written.load(Ordering::Acquire),
+            frames_at_pause,
+            "consumer must stop writing frames while paused"
+        );
+
+        let resumed_snap = engine.toggle_play_pause();
+        assert!(resumed_snap.playing, "resume must immediately report playing=true");
+        assert!(wait_until(Duration::from_secs(2), || {
+            stats.frames_written.load(Ordering::Acquire) > frames_at_pause + 1024
+        }), "consumer must resume writing frames after Pause -> Resume");
+
+        engine.stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn toggle_mute_works_while_playing_and_paused_and_volume_auto_unmutes() {
+        let path = temp_wav_path("mute_vol");
+        write_test_wav(&path, 44_100 * 7, 1200);
+
+        let stats = Arc::new(MockStats::default());
+        let updates: Arc<Mutex<Vec<PlaybackState>>> = Arc::new(Mutex::new(Vec::new()));
+        let updates_cb = updates.clone();
+        let on_update: Arc<dyn Fn(PlaybackState) + Send + Sync> = Arc::new(move |st| {
+            updates_cb.lock().unwrap().push(st);
+        });
+        let stats_fac = stats.clone();
+        let factory: BackendFactory = Arc::new(move || {
+            Box::new(SlowMockBackend {
+                stats: stats_fac.clone(),
+                write_delay: Duration::from_millis(5),
+                max_frames_per_write: 1024,
+            })
+        });
+
+        let mut engine = AudioEngine::with_backend_factory(factory, on_update);
+        engine.open_files(vec![path.clone()]);
+        assert!(wait_until(Duration::from_secs(2), || {
+            stats.frames_written.load(Ordering::Acquire) >= 2048
+        }));
+
+        let muted_snap = engine.toggle_mute();
+        assert!(muted_snap.muted, "toggle_mute must immediately report muted=true");
+        assert!(wait_until(Duration::from_secs(1), || {
+            stats.muted_seen.load(Ordering::Acquire)
+        }), "backend.set_muted(true) must be called");
+
+        // Next writes after mute propagates must be silent zeroes.
+        stats.nonzero_after_mute.store(0, Ordering::Release);
+        stats.expect_zero.store(true, Ordering::Release);
+        let before = stats.frames_written.load(Ordering::Acquire);
+        assert!(wait_until(Duration::from_secs(1), || {
+            stats.frames_written.load(Ordering::Acquire) > before + 2048
+        }));
+        stats.expect_zero.store(false, Ordering::Release);
+        assert_eq!(
+            stats.nonzero_after_mute.load(Ordering::Acquire),
+            0,
+            "PCM samples written while muted must all be zero"
+        );
+
+        // Adjusting volume > 0 must auto-unmute.
+        let vol_snap = engine.set_volume(0.6);
+        assert!(!vol_snap.muted, "set_volume(>0) must auto-unmute");
+        assert!((vol_snap.volume - 0.6).abs() < 1e-4);
+
+        // Muting while paused (even with full ring buffer) must report immediately.
+        assert!(!engine.toggle_play_pause().playing);
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(engine.toggle_mute().muted);
+        assert!(wait_until(Duration::from_secs(1), || {
+            updates.lock().unwrap().iter().any(|s| !s.playing && s.muted)
+        }));
+
+        engine.stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn eof_dead_pipeline_allows_mute_and_replay() {
+        let path = temp_wav_path("eof_replay");
+        write_test_wav(&path, 2048, 800);
+
+        let stats = Arc::new(MockStats::default());
+        let updates: Arc<Mutex<Vec<PlaybackState>>> = Arc::new(Mutex::new(Vec::new()));
+        let updates_cb = updates.clone();
+        let on_update: Arc<dyn Fn(PlaybackState) + Send + Sync> = Arc::new(move |st| {
+            updates_cb.lock().unwrap().push(st);
+        });
+        let stats_fac = stats.clone();
+        let factory: BackendFactory = Arc::new(move || {
+            Box::new(SlowMockBackend {
+                stats: stats_fac.clone(),
+                write_delay: Duration::ZERO,
+                max_frames_per_write: 4096,
+            })
+        });
+
+        let mut engine = AudioEngine::with_backend_factory(factory, on_update);
+        engine.open_files(vec![path.clone()]);
+        assert!(wait_until(Duration::from_secs(2), || {
+            engine.pipeline.as_ref().is_some_and(|p| p.is_finished())
+        }), "short track should reach EOF naturally");
+
+        let before_updates = updates.lock().unwrap().len();
+        let muted = engine.toggle_mute();
+        assert!(muted.muted, "mute must work after EOF");
+        assert!(
+            updates.lock().unwrap().len() > before_updates,
+            "mute after EOF must emit PlaybackUpdated"
+        );
+
+        let before_replay_frames = stats.frames_written.load(Ordering::Acquire);
+        let replay = engine.toggle_play_pause();
+        assert!(replay.playing, "play after EOF must restart playback");
+        assert!(wait_until(Duration::from_secs(2), || {
+            stats.frames_written.load(Ordering::Acquire) > before_replay_frames
+        }), "restarted track must write frames to backend");
+
+        engine.stop();
+        let _ = std::fs::remove_file(path);
     }
 }

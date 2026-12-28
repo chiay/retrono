@@ -45,6 +45,82 @@ pub fn fmt_total_hours(secs: u64) -> String {
     }
 }
 
+fn default_artwork_content(size_px: f32, rounded_full: bool, palette: Palette) -> impl IntoElement {
+    let icon_name = if rounded_full {
+        IconName::Users
+    } else {
+        IconName::Music
+    };
+    if size_px < 56.0 {
+        let inner_size = (size_px * 0.76).max(20.0);
+        let icon_size = (size_px * 0.40).max(14.0);
+        div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .size_full()
+            .bg(palette.bg_sidebar)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(inner_size))
+                    .rounded_full()
+                    .bg(palette.bg_surface)
+                    .border_1()
+                    .border_color(palette.border_popover)
+                    .child(icon(icon_name, icon_size, palette.accent_text)),
+            )
+            .into_any_element()
+    } else {
+        let disc_size = (size_px * 0.74).max(36.0);
+        let groove_size = (size_px * 0.56).max(26.0);
+        let label_size = (size_px * 0.34).max(18.0);
+        let icon_size = (size_px * 0.16).max(14.0);
+        div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .size_full()
+            .bg(palette.bg_sidebar)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(disc_size))
+                    .rounded_full()
+                    .bg(palette.bg_base)
+                    .border_1()
+                    .border_color(palette.border_popover)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(groove_size))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(palette.border_subtle)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(label_size))
+                                    .rounded_full()
+                                    .bg(palette.bg_surface)
+                                    .border_1()
+                                    .border_color(palette.accent_primary)
+                                    .child(icon(icon_name, icon_size, palette.accent_text)),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
 pub fn artwork_box(
     path: Option<&Path>,
     size_px: f32,
@@ -57,7 +133,7 @@ pub fn artwork_box(
         .justify_center()
         .size(px(size_px))
         .flex_shrink_0()
-        .bg(palette.bg_surface)
+        .bg(palette.bg_sidebar)
         .border_1()
         .border_color(palette.border_subtle)
         .overflow_hidden();
@@ -67,14 +143,20 @@ pub fn artwork_box(
         base.rounded_md()
     };
 
-    if let Some(p) = path {
+    if let Some(p) = path.filter(|p| !p.as_os_str().is_empty()) {
         base.child(
             img(p.to_path_buf())
                 .size_full()
-                .object_fit(ObjectFit::Cover),
+                .object_fit(ObjectFit::Cover)
+                .with_loading(move || {
+                    default_artwork_content(size_px, rounded_full, palette).into_any_element()
+                })
+                .with_fallback(move || {
+                    default_artwork_content(size_px, rounded_full, palette).into_any_element()
+                }),
         )
     } else {
-        base.child(icon(IconName::Disc3, (size_px * 0.36).max(16.0), palette.text_secondary))
+        base.child(default_artwork_content(size_px, rounded_full, palette))
     }
 }
 

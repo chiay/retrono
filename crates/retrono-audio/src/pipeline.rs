@@ -122,8 +122,12 @@ pub struct ActivePipeline {
     ctrl_tx: flume::Sender<EngineCtrl>,
     paused: Arc<AtomicBool>,
     stopped: Arc<AtomicBool>,
+    finished: Arc<AtomicBool>,
+    wake: Arc<RingWake>,
     played_frames: Arc<AtomicU64>,
     active_out_rate: Arc<AtomicU32>,
+    volume_bits: Arc<AtomicU32>,
+    muted: Arc<AtomicBool>,
     dsp_handle: DspHandle,
     state: Arc<Mutex<PlaybackState>>,
     queue_state: Arc<Mutex<PipelineQueueState>>,
@@ -222,6 +226,8 @@ impl ActivePipeline {
         let (ctrl_tx, ctrl_rx) = flume::unbounded();
         let paused = Arc::new(AtomicBool::new(start_paused));
         let stopped = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicBool::new(false));
+        let wake = Arc::new(RingWake::new());
         let played_frames = Arc::new(AtomicU64::new(0));
         let active_out_rate = Arc::new(AtomicU32::new(44_100));
         let volume_bits = Arc::new(AtomicU32::new(initial_volume.to_bits()));
@@ -254,6 +260,8 @@ impl ActivePipeline {
 
         let paused_c = paused.clone();
         let stopped_c = stopped.clone();
+        let finished_c = finished.clone();
+        let wake_c = wake.clone();
         let played_c = played_frames.clone();
         let rate_c = active_out_rate.clone();
         let vol_c = volume_bits.clone();
@@ -276,6 +284,8 @@ impl ActivePipeline {
                     ctrl_rx,
                     paused_c,
                     stopped_c,
+                    finished_c,
+                    wake_c,
                     played_c,
                     rate_c,
                     vol_c,
@@ -299,8 +309,12 @@ impl ActivePipeline {
             ctrl_tx,
             paused,
             stopped,
+            finished,
+            wake,
             played_frames,
             active_out_rate,
+            volume_bits,
+            muted,
             dsp_handle,
             state,
             queue_state,
@@ -312,18 +326,66 @@ impl ActivePipeline {
         self.queue_state.lock().unwrap().clone()
     }
 
-    pub fn send(&self, cmd: EngineCtrl) {
+    pub fn is_finished(&self) -> bool {
+        self.finished.load(Ordering::Acquire)
+            || self.join.as_ref().is_none_or(|j| j.is_finished())
+    }
+
+    pub fn send(&self, cmd: EngineCtrl) -> bool {
         match cmd {
-            EngineCtrl::Pause => self.paused.store(true, Ordering::Release),
-            EngineCtrl::Resume => self.paused.store(false, Ordering::Release),
-            EngineCtrl::Stop => self.stopped.store(true, Ordering::Release),
-            _ => {}
+            EngineCtrl::Pause => {
+                self.paused.store(true, Ordering::Release);
+                self.state.lock().unwrap().playing = false;
+                self.wake.notify_data();
+                self.wake.notify_space();
+            }
+            EngineCtrl::Resume => {
+                self.paused.store(false, Ordering::Release);
+                if !self.finished.load(Ordering::Acquire) && !self.stopped.load(Ordering::Acquire) {
+                    self.state.lock().unwrap().playing = true;
+                }
+                self.wake.notify_data();
+                self.wake.notify_space();
+            }
+            EngineCtrl::SetMuted(m) => {
+                self.muted.store(m, Ordering::Release);
+                self.state.lock().unwrap().muted = m;
+                self.wake.notify_data();
+                self.wake.notify_space();
+            }
+            EngineCtrl::SetVolume(v) => {
+                let v = v.clamp(0.0, 1.0);
+                self.volume_bits.store(v.to_bits(), Ordering::Release);
+                {
+                    let mut s = self.state.lock().unwrap();
+                    s.volume = v;
+                    if v > 0.0 && self.muted.swap(false, Ordering::AcqRel) {
+                        s.muted = false;
+                    }
+                }
+                self.wake.notify_data();
+                self.wake.notify_space();
+            }
+            EngineCtrl::Stop => {
+                self.stopped.store(true, Ordering::Release);
+                self.state.lock().unwrap().playing = false;
+                self.wake.notify_data();
+                self.wake.notify_space();
+            }
+            _ => {
+                self.wake.notify_space();
+            }
         }
-        let _ = self.ctrl_tx.send(cmd);
+        self.ctrl_tx.send(cmd).is_ok()
     }
 
     pub fn snapshot(&self) -> PlaybackState {
         let mut s = self.state.lock().unwrap().clone();
+        s.muted = self.muted.load(Ordering::Acquire);
+        s.volume = f32::from_bits(self.volume_bits.load(Ordering::Acquire));
+        s.playing = !self.finished.load(Ordering::Acquire)
+            && !self.stopped.load(Ordering::Acquire)
+            && !self.paused.load(Ordering::Acquire);
         if s.current_track.is_some() {
             let div = self.active_out_rate.load(Ordering::Relaxed).max(1) as f64;
             let pos = self.played_frames.load(Ordering::Relaxed) as f64 / div;
@@ -488,6 +550,8 @@ fn run_output_consumer(
     let mut is_dop = false;
     let mut is_native_dsd = false;
     let mut opened = false;
+    let mut was_paused = false;
+    let mut was_muted = false;
     let mut dop_mute_toggle = false;
     let mut track_boundaries: VecDeque<u64> = VecDeque::new();
     let mut local_played: u64 = 0;
@@ -517,10 +581,16 @@ fn run_output_consumer(
                     return;
                 }
                 OutCtrl::Pause => {
-                    backend.pause();
+                    if opened && !was_paused {
+                        backend.pause();
+                        was_paused = true;
+                    }
                 }
                 OutCtrl::Resume => {
-                    backend.resume();
+                    if opened && was_paused {
+                        backend.resume();
+                        was_paused = false;
+                    }
                 }
                 OutCtrl::MarkTrackBoundary { frames } => {
                     if frames > 0 {
@@ -668,6 +738,14 @@ fn run_output_consumer(
                             track_boundaries.clear();
                             local_played = 0;
                             played_frames.store(0, Ordering::Relaxed);
+                            let m = muted.load(Ordering::Acquire);
+                            backend.set_muted(m);
+                            was_muted = m;
+                            let p = paused.load(Ordering::Acquire);
+                            if p {
+                                backend.pause();
+                            }
+                            was_paused = p;
                             let neg_bits = backend
                                 .negotiated_valid_bits()
                                 .unwrap_or(actual_fmt.bit_depth);
@@ -723,7 +801,23 @@ fn run_output_consumer(
             wake.notify_space();
             return;
         }
-        if !opened || paused.load(Ordering::Relaxed) {
+        if opened {
+            let cur_muted = muted.load(Ordering::Acquire);
+            if cur_muted != was_muted {
+                backend.set_muted(cur_muted);
+                was_muted = cur_muted;
+            }
+            let cur_paused = paused.load(Ordering::Acquire);
+            if cur_paused != was_paused {
+                if cur_paused {
+                    backend.pause();
+                } else {
+                    backend.resume();
+                }
+                was_paused = cur_paused;
+            }
+        }
+        if !opened || was_paused {
             wake.wait_data(Duration::from_millis(5));
             continue;
         }
@@ -737,6 +831,7 @@ fn run_output_consumer(
                     &mut *backend,
                     channels,
                     &mut consume_dsd_buf,
+                    &muted,
                 ) {
                     FlushResult::Wrote(written_bytes) => {
                         wake.notify_space();
@@ -813,6 +908,8 @@ fn run_pipeline(
     ctrl_rx: flume::Receiver<EngineCtrl>,
     paused: Arc<AtomicBool>,
     stopped: Arc<AtomicBool>,
+    finished: Arc<AtomicBool>,
+    wake: Arc<RingWake>,
     played_frames: Arc<AtomicU64>,
     active_out_rate: Arc<AtomicU32>,
     volume_bits: Arc<AtomicU32>,
@@ -834,7 +931,6 @@ fn run_pipeline(
     let (mut dsd_prod, dsd_cons): (Producer<u8>, Consumer<u8>) =
         RingBuffer::new(DSD_RING_CAPACITY_BYTES);
     let (out_tx, out_rx) = flume::unbounded::<OutCtrl>();
-    let wake = Arc::new(RingWake::new());
 
     let out_wake = wake.clone();
     let out_paused = paused.clone();
@@ -878,6 +974,10 @@ fn run_pipeline(
     let mut scratch_pcm = Vec::with_capacity(8192);
     let mut f64_buf = Vec::with_capacity(8192);
     let mut chunk_buf = DecodedChunk::PcmI32(Vec::with_capacity(8192));
+    let mut pending_pcm: Vec<i32> = Vec::new();
+    let mut pending_pcm_pos: usize;
+    let mut pending_dsd: Vec<u8> = Vec::new();
+    let mut pending_dsd_pos: usize;
     let mut dsd_leftover: Vec<u8> = Vec::new();
     let mut dsd_combined: Vec<u8> = Vec::new();
     let mut dsp_proc = DspProcessor::new(dsp_handle.clone());
@@ -940,6 +1040,10 @@ fn run_pipeline(
         active_out_rate.store(out_fmt.sample_rate, Ordering::Relaxed);
         let duration_secs = decoder.duration_secs();
         let mut total_est_frames = (duration_secs * pcm_equiv_rate as f64) as u64;
+        pending_pcm.clear();
+        pending_pcm_pos = 0;
+        pending_dsd.clear();
+        pending_dsd_pos = 0;
         dsd_leftover.clear();
         dsd_src.reset();
 
@@ -1114,12 +1218,20 @@ fn run_pipeline(
             );
             decoded_frames += tail_in_frames;
             emitted_out_frames += (scratch_pcm.len() / channels) as u64;
-            push_all_bulk(&mut prod, &scratch_pcm, &stopped, &wake);
+            enqueue_pcm(
+                &mut prod,
+                &scratch_pcm,
+                &mut pending_pcm,
+                &mut pending_pcm_pos,
+                &wake,
+            );
             initial_tail.clear();
         }
         let mut eof = false;
 
-        while !eof && !stopped.load(Ordering::Acquire) {
+        while (!eof || pending_pcm_pos < pending_pcm.len() || pending_dsd_pos < pending_dsd.len())
+            && !stopped.load(Ordering::Acquire)
+        {
             while let Ok(cmd) = ctrl_rx.try_recv() {
                 match cmd {
                     EngineCtrl::Stop => {
@@ -1150,6 +1262,11 @@ fn run_pipeline(
                                 ack: ack_tx,
                             });
                             let _ = ack_rx.recv();
+                            pending_pcm.clear();
+                            pending_pcm_pos = 0;
+                            pending_dsd.clear();
+                            pending_dsd_pos = 0;
+                            eof = false;
                             dsd_leftover.clear();
                             dsp_proc.reset_state();
                             dsd_dec.reset();
@@ -1165,8 +1282,14 @@ fn run_pipeline(
                     EngineCtrl::SetVolume(v) => {
                         let v = v.clamp(0.0, 1.0);
                         volume_bits.store(v.to_bits(), Ordering::Relaxed);
+                        if v > 0.0 {
+                            muted.store(false, Ordering::Release);
+                        }
                         let mut s = state.lock().unwrap();
                         s.volume = v;
+                        if v > 0.0 {
+                            s.muted = false;
+                        }
                         if let Some(out_stage) = s.signal_path.stages.last().cloned() {
                             let dsp_names = dsp_handle.load().active_stage_names();
                             s.signal_path = rebuild_path(
@@ -1381,9 +1504,34 @@ fn run_pipeline(
             if stopped.load(Ordering::Acquire) {
                 break;
             }
-            if paused.load(Ordering::Relaxed) {
+            if paused.load(Ordering::Acquire) {
                 wake.wait_space(Duration::from_millis(10));
                 continue;
+            }
+            if pending_dsd_pos < pending_dsd.len() {
+                let wrote = push_some_bulk_u8(&mut dsd_prod, &pending_dsd[pending_dsd_pos..], &wake);
+                pending_dsd_pos += wrote;
+                if pending_dsd_pos >= pending_dsd.len() {
+                    pending_dsd.clear();
+                    pending_dsd_pos = 0;
+                } else {
+                    wake.wait_space(Duration::from_millis(5));
+                    continue;
+                }
+            }
+            if pending_pcm_pos < pending_pcm.len() {
+                let wrote = push_some_bulk(&mut prod, &pending_pcm[pending_pcm_pos..], &wake);
+                pending_pcm_pos += wrote;
+                if pending_pcm_pos >= pending_pcm.len() {
+                    pending_pcm.clear();
+                    pending_pcm_pos = 0;
+                } else {
+                    wake.wait_space(Duration::from_millis(5));
+                    continue;
+                }
+            }
+            if eof {
+                break;
             }
 
             let can_decode = if active_native_dsd {
@@ -1480,7 +1628,13 @@ fn run_pipeline(
                                     let f = (dsd.len() / (channels * 2)) as u64;
                                     decoded_frames += f;
                                     emitted_out_frames += f;
-                                    push_all_bulk_u8(&mut dsd_prod, dsd, &stopped, &wake);
+                                    enqueue_dsd(
+                                        &mut dsd_prod,
+                                        dsd,
+                                        &mut pending_dsd,
+                                        &mut pending_dsd_pos,
+                                        &wake,
+                                    );
                                     continue;
                                 }
                                 // Carry any odd leftover DSD byte per channel across chunk boundaries.
@@ -1537,7 +1691,13 @@ fn run_pipeline(
                                         );
                                         let f = (scratch_pcm.len() / channels) as u64;
                                         emitted_out_frames += f;
-                                        push_all_bulk(&mut prod, &scratch_pcm, &stopped, &wake);
+                                        enqueue_pcm(
+                                            &mut prod,
+                                            &scratch_pcm,
+                                            &mut pending_pcm,
+                                            &mut pending_pcm_pos,
+                                            &wake,
+                                        );
                                     }
                                     decoded_frames += (usable / pair_stride) as u64;
                                     continue;
@@ -1614,7 +1774,13 @@ fn run_pipeline(
                                 &mut scratch_pcm,
                             );
                             emitted_out_frames += (scratch_pcm.len() / channels) as u64;
-                            push_all_bulk(&mut prod, &scratch_pcm, &stopped, &wake);
+                            enqueue_pcm(
+                                &mut prod,
+                                &scratch_pcm,
+                                &mut pending_pcm,
+                                &mut pending_pcm_pos,
+                                &wake,
+                            );
                             continue;
                         }
 
@@ -1697,7 +1863,13 @@ fn run_pipeline(
                         }
 
                         emitted_out_frames += (samples.len() / channels) as u64;
-                        push_all_bulk(&mut prod, samples, &stopped, &wake);
+                        enqueue_pcm(
+                            &mut prod,
+                            samples,
+                            &mut pending_pcm,
+                            &mut pending_pcm_pos,
+                            &wake,
+                        );
                     }
                     chunk_res @ (Ok(false) | Err(_)) => {
                         if let Err(err) = chunk_res {
@@ -1761,7 +1933,13 @@ fn run_pipeline(
                             }
                             if !scratch_pcm.is_empty() {
                                 emitted_out_frames += (scratch_pcm.len() / channels) as u64;
-                                push_all_bulk(&mut prod, &scratch_pcm, &stopped, &wake);
+                                enqueue_pcm(
+                                    &mut prod,
+                                    &scratch_pcm,
+                                    &mut pending_pcm,
+                                    &mut pending_pcm_pos,
+                                    &wake,
+                                );
                             }
                             dsd_leftover.clear();
                         }
@@ -1792,7 +1970,13 @@ fn run_pipeline(
                                     &mut scratch_pcm,
                                 );
                                 emitted_out_frames += (scratch_pcm.len() / channels) as u64;
-                                push_all_bulk(&mut prod, &scratch_pcm, &stopped, &wake);
+                                enqueue_pcm(
+                                    &mut prod,
+                                    &scratch_pcm,
+                                    &mut pending_pcm,
+                                    &mut pending_pcm_pos,
+                                    &wake,
+                                );
                             }
                         }
                         if let Some(xf) = fade_ctx.take() {
@@ -1819,7 +2003,13 @@ fn run_pipeline(
                                     &mut scratch_pcm,
                                 );
                                 emitted_out_frames += (scratch_pcm.len() / channels) as u64;
-                                push_all_bulk(&mut prod, &scratch_pcm, &stopped, &wake);
+                                enqueue_pcm(
+                                    &mut prod,
+                                    &scratch_pcm,
+                                    &mut pending_pcm,
+                                    &mut pending_pcm_pos,
+                                    &wake,
+                                );
                             }
                         }
                         eof = true;
@@ -1861,6 +2051,7 @@ fn run_pipeline(
     }
     let _ = out_handle.join();
 
+    finished.store(true, Ordering::Release);
     let mut s = state.lock().unwrap();
     s.playing = false;
     s.queue_len = queue.len();
@@ -1931,63 +2122,89 @@ impl CrossfadeState {
     }
 }
 
-fn push_all_bulk(
-    prod: &mut Producer<i32>,
-    samples: &[i32],
-    stopped: &AtomicBool,
-    wake: &RingWake,
-) {
-    let mut idx = 0;
-    while idx < samples.len() && !stopped.load(Ordering::Acquire) {
-        let slots = prod.slots();
-        if slots == 0 {
-            wake.wait_space(Duration::from_millis(2));
-            continue;
+fn push_some_bulk(prod: &mut Producer<i32>, samples: &[i32], wake: &RingWake) -> usize {
+    let slots = prod.slots();
+    if slots == 0 || samples.is_empty() {
+        return 0;
+    }
+    let take = slots.min(samples.len());
+    if let Ok(mut chunk) = prod.write_chunk(take) {
+        let (first, second) = chunk.as_mut_slices();
+        let n1 = first.len();
+        first.copy_from_slice(&samples[..n1]);
+        if !second.is_empty() {
+            second.copy_from_slice(&samples[n1..take]);
         }
-        let take = slots.min(samples.len() - idx);
-        if let Ok(mut chunk) = prod.write_chunk(take) {
-            let (first, second) = chunk.as_mut_slices();
-            let n1 = first.len();
-            first.copy_from_slice(&samples[idx..idx + n1]);
-            if !second.is_empty() {
-                second.copy_from_slice(&samples[idx + n1..idx + take]);
-            }
-            chunk.commit_all();
-            wake.notify_data();
-            idx += take;
-        } else {
-            wake.wait_space(Duration::from_millis(2));
-        }
+        chunk.commit_all();
+        wake.notify_data();
+        take
+    } else {
+        0
     }
 }
 
-fn push_all_bulk_u8(
-    prod: &mut Producer<u8>,
-    bytes: &[u8],
-    stopped: &AtomicBool,
+fn push_some_bulk_u8(prod: &mut Producer<u8>, bytes: &[u8], wake: &RingWake) -> usize {
+    let slots = prod.slots();
+    if slots == 0 || bytes.is_empty() {
+        return 0;
+    }
+    let take = slots.min(bytes.len());
+    if let Ok(mut chunk) = prod.write_chunk(take) {
+        let (first, second) = chunk.as_mut_slices();
+        let n1 = first.len();
+        first.copy_from_slice(&bytes[..n1]);
+        if !second.is_empty() {
+            second.copy_from_slice(&bytes[n1..take]);
+        }
+        chunk.commit_all();
+        wake.notify_data();
+        take
+    } else {
+        0
+    }
+}
+
+fn enqueue_pcm(
+    prod: &mut Producer<i32>,
+    samples: &[i32],
+    pending: &mut Vec<i32>,
+    pending_pos: &mut usize,
     wake: &RingWake,
 ) {
-    let mut idx = 0;
-    while idx < bytes.len() && !stopped.load(Ordering::Acquire) {
-        let slots = prod.slots();
-        if slots == 0 {
-            wake.wait_space(Duration::from_millis(2));
-            continue;
-        }
-        let take = slots.min(bytes.len() - idx);
-        if let Ok(mut chunk) = prod.write_chunk(take) {
-            let (first, second) = chunk.as_mut_slices();
-            let n1 = first.len();
-            first.copy_from_slice(&bytes[idx..idx + n1]);
-            if !second.is_empty() {
-                second.copy_from_slice(&bytes[idx + n1..idx + take]);
-            }
-            chunk.commit_all();
-            wake.notify_data();
-            idx += take;
-        } else {
-            wake.wait_space(Duration::from_millis(2));
-        }
+    if samples.is_empty() {
+        return;
+    }
+    if *pending_pos < pending.len() {
+        pending.extend_from_slice(samples);
+        return;
+    }
+    let wrote = push_some_bulk(prod, samples, wake);
+    if wrote < samples.len() {
+        pending.clear();
+        pending.extend_from_slice(&samples[wrote..]);
+        *pending_pos = 0;
+    }
+}
+
+fn enqueue_dsd(
+    prod: &mut Producer<u8>,
+    bytes: &[u8],
+    pending: &mut Vec<u8>,
+    pending_pos: &mut usize,
+    wake: &RingWake,
+) {
+    if bytes.is_empty() {
+        return;
+    }
+    if *pending_pos < pending.len() {
+        pending.extend_from_slice(bytes);
+        return;
+    }
+    let wrote = push_some_bulk_u8(prod, bytes, wake);
+    if wrote < bytes.len() {
+        pending.clear();
+        pending.extend_from_slice(&bytes[wrote..]);
+        *pending_pos = 0;
     }
 }
 
@@ -1996,6 +2213,7 @@ fn flush_some_dsd(
     backend: &mut dyn OutputBackend,
     channels: usize,
     consume_buf: &mut [u8],
+    muted: &AtomicBool,
 ) -> FlushResult {
     let ch = channels.max(1);
     let pair_stride = ch * 2;
@@ -2008,11 +2226,15 @@ fn flush_some_dsd(
     let Ok(chunk) = cons.read_chunk(take) else {
         return FlushResult::WouldBlock;
     };
-    let (first, second) = chunk.as_slices();
-    let n1 = first.len();
-    consume_buf[..n1].copy_from_slice(first);
-    if !second.is_empty() {
-        consume_buf[n1..take].copy_from_slice(second);
+    if muted.load(Ordering::Relaxed) {
+        consume_buf[..take].fill(0x69);
+    } else {
+        let (first, second) = chunk.as_slices();
+        let n1 = first.len();
+        consume_buf[..n1].copy_from_slice(first);
+        if !second.is_empty() {
+            consume_buf[n1..take].copy_from_slice(second);
+        }
     }
     match backend.write_dsd_bytes(&consume_buf[..take], ch) {
         Ok(written_bytes) if written_bytes > 0 => {
@@ -2144,10 +2366,12 @@ fn drain_ring(
     if is_native_dsd {
         while dsd_cons.slots() >= pair_stride && !stopped.load(Ordering::Acquire) {
             if paused.load(Ordering::Acquire) {
+                backend.set_muted(muted.load(Ordering::Acquire));
                 std::thread::sleep(Duration::from_millis(10));
                 continue;
             }
-            match flush_some_dsd(dsd_cons, backend, ch, consume_dsd_buf) {
+            backend.set_muted(muted.load(Ordering::Acquire));
+            match flush_some_dsd(dsd_cons, backend, ch, consume_dsd_buf, muted) {
                 FlushResult::Wrote(_) => stalled = 0,
                 FlushResult::WouldBlock => {
                     stalled += 1;
@@ -2164,9 +2388,11 @@ fn drain_ring(
 
     while cons.slots() >= ch && !stopped.load(Ordering::Acquire) {
         if paused.load(Ordering::Acquire) {
+            backend.set_muted(muted.load(Ordering::Acquire));
             std::thread::sleep(Duration::from_millis(10));
             continue;
         }
+        backend.set_muted(muted.load(Ordering::Acquire));
         match flush_some(
             cons,
             backend,

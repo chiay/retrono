@@ -67,6 +67,7 @@ pub trait OutputBackend: Send {
     }
     fn pause(&mut self) {}
     fn resume(&mut self) {}
+    fn set_muted(&mut self, _muted: bool) {}
     fn drain(&mut self);
     fn close(&mut self);
 }
