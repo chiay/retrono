@@ -4,7 +4,7 @@ use retrono_core::{
     TagSummary, TrackRow,
 };
 use rusqlite::{Connection, types::Value};
-use std::collections::{BTreeMap, BinaryHeap, HashMap};
+use std::collections::{BTreeMap, BinaryHeap, HashSet};
 use std::path::PathBuf;
 
 pub fn build_where(query: &FocusQuery) -> (String, Vec<Value>) {
@@ -89,7 +89,7 @@ pub fn execute_focus(conn: &Connection, query: &FocusQuery, limit: usize) -> Cor
         .map_err(db_err)?;
 
     let mut total_tracks = 0u64;
-    let mut album_counts: HashMap<i64, u32> = HashMap::new();
+    let mut album_ids_set: HashSet<i64> = HashSet::new();
     let mut decade_counts: BTreeMap<i32, u32> = BTreeMap::new();
     let mut top_tracks: BinaryHeap<(i64, i64)> = BinaryHeap::with_capacity(limit.saturating_add(1));
 
@@ -102,7 +102,7 @@ pub fn execute_focus(conn: &Connection, query: &FocusQuery, limit: usize) -> Cor
         let year: Option<i32> = r.get(2).map_err(db_err)?;
 
         total_tracks += 1;
-        *album_counts.entry(album_id).or_insert(0) += 1;
+        album_ids_set.insert(album_id);
         if let Some(y) = year {
             *decade_counts.entry((y / 10) * 10).or_insert(0) += 1;
         }
@@ -119,7 +119,7 @@ pub fn execute_focus(conn: &Connection, query: &FocusQuery, limit: usize) -> Cor
         }
     }
 
-    let total_albums = album_counts.len() as u64;
+    let total_albums = album_ids_set.len() as u64;
     let decades: Vec<(i32, u32)> = decade_counts.into_iter().collect();
 
     let tracks = if top_tracks.is_empty() {
@@ -173,25 +173,21 @@ pub fn execute_focus(conn: &Connection, query: &FocusQuery, limit: usize) -> Cor
     };
 
     let mut albums = Vec::new();
-    if limit > 0 && !album_counts.is_empty() {
+    if limit > 0 && !album_ids_set.is_empty() {
         let mut id_stmt = conn
-            .prepare(&format!(
-                "SELECT DISTINCT a.id
-                 FROM albums a
-                 JOIN tracks t ON t.album_id = a.id
-                 WHERE {where_sql}
-                 ORDER BY a.norm_title ASC
-                 LIMIT ?{}",
-                params.len() + 1
-            ))
+            .prepare("SELECT id FROM albums ORDER BY norm_title ASC")
             .map_err(db_err)?;
-        let mut alb_params = params.clone();
-        alb_params.push(rusqlite::types::Value::Integer(limit as i64));
-        let album_ids: Vec<i64> = id_stmt
-            .query_map(rusqlite::params_from_iter(alb_params.iter()), |r| r.get::<_, i64>(0))
-            .map_err(db_err)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(db_err)?;
+        let mut rows = id_stmt.query([]).map_err(db_err)?;
+        let mut album_ids = Vec::with_capacity(limit.min(album_ids_set.len()));
+        while let Some(r) = rows.next().map_err(db_err)? {
+            let id: i64 = r.get(0).map_err(db_err)?;
+            if album_ids_set.contains(&id) {
+                album_ids.push(id);
+                if album_ids.len() >= limit {
+                    break;
+                }
+            }
+        }
         albums = crate::queries::load_albums_by_ids(conn, &album_ids)?;
     }
 
