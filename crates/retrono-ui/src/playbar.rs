@@ -36,6 +36,7 @@ pub fn render_playbar(
     playback: &PlaybackState,
     palette: Palette,
     hover_ratio: Option<f32>,
+    scrub_ratio: Option<f32>,
     queue_open: bool,
     vol_open: bool,
     dsp_active: bool,
@@ -44,7 +45,8 @@ pub fn render_playbar(
     on_toggle_play: impl Fn(&mut Window, &mut App) + 'static,
     on_prev: impl Fn(&mut Window, &mut App) + 'static,
     on_next: impl Fn(&mut Window, &mut App) + 'static,
-    on_seek: impl Fn(f64, &mut Window, &mut App) + 'static,
+    on_seek: impl Fn(f64, &mut Window, &mut App) + Clone + 'static,
+    on_scrub: impl Fn(Option<f32>, &mut Window, &mut App) + Clone + 'static,
     on_hover_wf: impl Fn(Option<f32>, &mut Window, &mut App) + Clone + 'static,
     on_open_now_playing: impl Fn(&mut Window, &mut App) + 'static,
     on_open_display: impl Fn(&mut Window, &mut App) + 'static,
@@ -99,6 +101,10 @@ pub fn render_playbar(
         base_zone
     };
 
+    let display_pos = scrub_ratio
+        .filter(|_| playback.duration_secs > 0.0)
+        .map(|r| r.clamp(0.0, 1.0) as f64 * playback.duration_secs)
+        .unwrap_or(playback.position_secs);
     let compact = viewport_w < 900.0;
     let medium = viewport_w >= 900.0 && viewport_w < 1160.0;
     let (pad_x, bar_gap, left_w, art_size, zone_max_w) = if compact {
@@ -221,7 +227,7 @@ pub fn render_playbar(
                                 .w(px(42.0))
                                 .flex_shrink_0()
                                 .text_right()
-                                .child(fmt_time(playback.position_secs)),
+                                .child(fmt_time(display_pos)),
                         )
                         .child(render_waveform_seekbar(
                             "pb-waveform",
@@ -232,7 +238,9 @@ pub fn render_playbar(
                             -68.0,
                             palette,
                             hover_ratio,
+                            scrub_ratio,
                             on_seek,
+                            on_scrub,
                             on_hover_wf,
                         ))
                         .child(

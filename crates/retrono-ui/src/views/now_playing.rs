@@ -45,11 +45,13 @@ pub fn render_now_playing(
     enrichment: Option<&NowPlayingEnrichment>,
     tab: NowPlayingTab,
     hover_ratio: Option<f32>,
+    scrub_ratio: Option<f32>,
     layout: LayoutMetrics,
     palette: Palette,
     on_tab: impl Fn(NowPlayingTab, &mut Window, &mut App) + Clone + 'static,
     on_display_mode: impl Fn(&mut Window, &mut App) + 'static,
     on_seek: impl Fn(f64, &mut Window, &mut App) + Clone + 'static,
+    on_scrub: impl Fn(Option<f32>, &mut Window, &mut App) + Clone + 'static,
     on_hover: impl Fn(Option<f32>, &mut Window, &mut App) + Clone + 'static,
 ) -> impl IntoElement {
     let Some(track) = playback.current_track.as_ref() else {
@@ -135,6 +137,10 @@ pub fn render_now_playing(
             .child(artwork_box(track.artwork_path.as_deref(), np_art_size, false, palette))
             .into_any_element(),
         NowPlayingTab::Waveform => {
+            let display_pos = scrub_ratio
+                .filter(|_| playback.duration_secs > 0.0)
+                .map(|r| r.clamp(0.0, 1.0) as f64 * playback.duration_secs)
+                .unwrap_or(playback.position_secs);
             let metrics = div()
                 .flex()
                 .items_center()
@@ -163,7 +169,7 @@ pub fn render_now_playing(
                         .gap_3()
                         .text_xs()
                         .text_color(palette.text_secondary)
-                        .child(fmt_duration(playback.position_secs))
+                        .child(fmt_duration(display_pos))
                         .child(render_waveform_seekbar(
                             "np-waveform",
                             track.waveform.clone(),
@@ -173,7 +179,9 @@ pub fn render_now_playing(
                             -26.0,
                             palette,
                             hover_ratio,
+                            scrub_ratio,
                             on_seek,
+                            on_scrub,
                             on_hover,
                         ))
                         .child(fmt_duration(playback.duration_secs)),
@@ -506,12 +514,18 @@ pub fn render_now_playing(
 pub fn render_display_mode(
     playback: &PlaybackState,
     hover_ratio: Option<f32>,
+    scrub_ratio: Option<f32>,
     layout: LayoutMetrics,
     palette: Palette,
     on_exit: impl Fn(&mut Window, &mut App) + 'static,
-    on_seek: impl Fn(f64, &mut Window, &mut App) + 'static,
+    on_seek: impl Fn(f64, &mut Window, &mut App) + Clone + 'static,
+    on_scrub: impl Fn(Option<f32>, &mut Window, &mut App) + Clone + 'static,
     on_hover: impl Fn(Option<f32>, &mut Window, &mut App) + Clone + 'static,
 ) -> impl IntoElement {
+    let display_pos = scrub_ratio
+        .filter(|_| playback.duration_secs > 0.0)
+        .map(|r| r.clamp(0.0, 1.0) as f64 * playback.duration_secs)
+        .unwrap_or(playback.position_secs);
     let stack = layout.viewport_w < 860.0;
     let dm_pad = if stack { 24.0 } else { 40.0 };
     let dm_art_size = if stack {
@@ -646,7 +660,7 @@ pub fn render_display_mode(
                 .gap_4()
                 .text_sm()
                 .text_color(palette.text_secondary)
-                .child(fmt_duration(playback.position_secs))
+                .child(fmt_duration(display_pos))
                 .child(render_waveform_seekbar(
                     "dm-waveform",
                     wf,
@@ -656,7 +670,9 @@ pub fn render_display_mode(
                     -26.0,
                     palette,
                     hover_ratio,
+                    scrub_ratio,
                     on_seek,
+                    on_scrub,
                     on_hover,
                 ))
                 .child(fmt_duration(playback.duration_secs)),

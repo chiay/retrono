@@ -76,6 +76,7 @@ struct PlaybarEntity {
     cmd_tx: flume::Sender<CoreCommand>,
     playback: PlaybackState,
     hover_ratio: Option<f32>,
+    scrub_ratio: Option<f32>,
     queue_open: bool,
     vol_open: bool,
     dsp_active: bool,
@@ -91,6 +92,7 @@ impl Render for PlaybarEntity {
         let cmd_next = self.cmd_tx.clone();
         let cmd_seek = self.cmd_tx.clone();
         let cmd_mute = self.cmd_tx.clone();
+        let self_scrub = cx.entity().downgrade();
         let self_hov = cx.entity().downgrade();
         let sh_np = self.shell.clone();
         let sh_dm = self.shell.clone();
@@ -105,6 +107,7 @@ impl Render for PlaybarEntity {
             &self.playback,
             palette,
             self.hover_ratio,
+            self.scrub_ratio,
             self.queue_open,
             self.vol_open,
             self.dsp_active,
@@ -121,6 +124,14 @@ impl Render for PlaybarEntity {
             },
             move |secs, _, _| {
                 let _ = cmd_seek.send(CoreCommand::Seek(secs));
+            },
+            move |ratio, _, cx| {
+                let _ = self_scrub.update(cx, |this, cx| {
+                    if this.scrub_ratio != ratio {
+                        this.scrub_ratio = ratio;
+                        cx.notify();
+                    }
+                });
             },
             move |ratio, _, cx| {
                 let _ = self_hov.update(cx, |this, cx| {
@@ -285,6 +296,7 @@ struct NowPlayingEntity {
     enrichment: Option<NowPlayingEnrichment>,
     tab: NowPlayingTab,
     hover_ratio: Option<f32>,
+    scrub_ratio: Option<f32>,
     display_mode: bool,
     theme_mode: ThemeMode,
 }
@@ -298,6 +310,7 @@ impl Render for NowPlayingEntity {
         let layout = LayoutMetrics::from_dims(vw, vh, sidebar_override);
 
         let cmd_seek = self.cmd_tx.clone();
+        let self_scrub = cx.entity().downgrade();
         let self_hov = cx.entity().downgrade();
         let sh_nav = self.shell.clone();
 
@@ -305,6 +318,7 @@ impl Render for NowPlayingEntity {
             return render_display_mode(
                 &self.playback,
                 self.hover_ratio,
+                self.scrub_ratio,
                 layout,
                 palette,
                 move |_, cx| {
@@ -312,6 +326,14 @@ impl Render for NowPlayingEntity {
                 },
                 move |secs, _, _| {
                     let _ = cmd_seek.send(CoreCommand::Seek(secs));
+                },
+                move |ratio, _, cx| {
+                    let _ = self_scrub.update(cx, |this, cx| {
+                        if this.scrub_ratio != ratio {
+                            this.scrub_ratio = ratio;
+                            cx.notify();
+                        }
+                    });
                 },
                 move |ratio, _, cx| {
                     let _ = self_hov.update(cx, |this, cx| {
@@ -331,6 +353,7 @@ impl Render for NowPlayingEntity {
             self.enrichment.as_ref(),
             self.tab,
             self.hover_ratio,
+            self.scrub_ratio,
             layout,
             palette,
             move |tab, _, cx| {
@@ -344,6 +367,14 @@ impl Render for NowPlayingEntity {
             },
             move |secs, _, _| {
                 let _ = cmd_seek.send(CoreCommand::Seek(secs));
+            },
+            move |ratio, _, cx| {
+                let _ = self_scrub.update(cx, |this, cx| {
+                    if this.scrub_ratio != ratio {
+                        this.scrub_ratio = ratio;
+                        cx.notify();
+                    }
+                });
             },
             move |ratio, _, cx| {
                 let _ = self_hov.update(cx, |this, cx| {
@@ -556,6 +587,7 @@ impl ShellView {
             cmd_tx: core.cmd_tx.clone(),
             playback: PlaybackState::default(),
             hover_ratio: None,
+            scrub_ratio: None,
             queue_open: false,
             vol_open: false,
             dsp_active: false,
@@ -583,6 +615,7 @@ impl ShellView {
             enrichment: None,
             tab: NowPlayingTab::AlbumArt,
             hover_ratio: None,
+            scrub_ratio: None,
             display_mode: false,
             theme_mode,
         });
@@ -701,7 +734,20 @@ impl ShellView {
                                 view.media_controls.sync(&state);
                                 let spd = state.signal_path.processing_speed;
                                 let clip = state.signal_path.clipping;
+                                let track_changed = state
+                                    .current_track
+                                    .as_ref()
+                                    .map(|t| &t.path)
+                                    != view
+                                        .playback
+                                        .current_track
+                                        .as_ref()
+                                        .map(|t| &t.path)
+                                    || state.current_track.is_none();
                                 view.playbar_entity.update(cx, |pb, cx| {
+                                    if track_changed {
+                                        pb.scrub_ratio = None;
+                                    }
                                     pb.playback = state.clone();
                                     cx.notify();
                                 });
@@ -714,12 +760,18 @@ impl ShellView {
                                 });
                                 if matches!(view.route, Route::NowPlaying | Route::DisplayMode) {
                                     view.now_playing_entity.update(cx, |np, cx| {
+                                        if track_changed {
+                                            np.scrub_ratio = None;
+                                        }
                                         np.playback = state.clone();
                                         np.display_mode = view.route == Route::DisplayMode;
                                         cx.notify();
                                     });
                                 } else {
                                     view.now_playing_entity.update(cx, |np, _| {
+                                        if track_changed {
+                                            np.scrub_ratio = None;
+                                        }
                                         np.playback = state.clone();
                                     });
                                 }
