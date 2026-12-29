@@ -5,7 +5,7 @@ use gpui_kit::{
     prelude::FluentBuilder,
     *,
 };
-use retrono_core::{DeviceInfo, DsdStrategy, OutputConfig, OutputMode, ZonesSnapshot};
+use retrono_core::{DeviceInfo, DsdStrategy, NetworkEndpoint, OutputConfig, OutputMode, ZonesSnapshot};
 
 const RESYNC_PRESETS_MS: &[u32] = &[0, 100, 500, 1000];
 const ASIO_BUFFERS: &[Option<u32>] = &[None, Some(128), Some(256), Some(512), Some(1024)];
@@ -100,13 +100,15 @@ pub fn render_device_picker(
 
     // GPUI/Taffy requires a definite height on the outer card for `.flex_1().min_h_0().overflow_y_scroll()`
     // to create a real scroll viewport instead of overflowing or squishing rows.
+    let shown_endpoints = visible_network_endpoints(active_filter, zones);
+    let total_shown = filtered.len() + shown_endpoints.len();
     let chrome_h = 52.0
         + if multi_backend { 34.0 } else { 0.0 }
         + zones_h
         + if is_asio { 168.0 } else { 132.0 }
         + if fallback_notice.is_some() { 30.0 } else { 0.0 };
     let outer_scroll = needs_outer_scroll(chrome_h, max_height);
-    let list_content_h = (filtered.len().max(1) as f32 * 40.0 + 8.0).max(56.0);
+    let list_content_h = device_list_content_height(total_shown);
     let card_h = (chrome_h + list_content_h).min(max_height).max(260.0);
 
     let filter_bar = if multi_backend {
@@ -316,14 +318,18 @@ pub fn render_device_picker(
         .gap_1()
         .pr_1();
 
-    if filtered.is_empty() {
+    if total_shown == 0 {
         list = list.child(
             div()
                 .flex_shrink_0()
                 .py_3()
                 .text_xs()
                 .text_color(palette.text_secondary)
-                .child("No audio output devices found."),
+                .child(if active_filter == DeviceBackendFilter::Network {
+                    "No network audio endpoints discovered."
+                } else {
+                    "No audio output devices found."
+                }),
         );
     } else {
         for (idx, dev) in filtered.iter().enumerate() {
@@ -403,6 +409,95 @@ pub fn render_device_picker(
                                         palette.text_secondary
                                     })
                                     .child(dev.backend.clone()),
+                            )
+                            .when(active, |el| {
+                                el.child(icon(IconName::Check, 13.0, palette.accent_text))
+                            }),
+                    ),
+            );
+        }
+
+        for (idx, ep) in shown_endpoints.iter().enumerate() {
+            let active = zones.active_zone_id == ep.id;
+            let ep_id = ep.id.clone();
+            let cb_ep = on_select_zone.clone();
+            list = list.child(
+                div()
+                    .id(("net-ep", idx))
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_between()
+                    .w_full()
+                    .h(px(36.0))
+                    .min_w_0()
+                    .overflow_hidden()
+                    .px_2()
+                    .gap_2()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .when(active, |el| el.bg(palette.bg_hover))
+                    .when(!active, |el| el.hover(|s| s.bg(palette.bg_hover)))
+                    .on_click(move |_, w, cx| cb_ep(ep_id.clone(), w, cx))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .child(icon(
+                                IconName::Wifi,
+                                14.0,
+                                if active {
+                                    palette.accent_text
+                                } else {
+                                    palette.text_secondary
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_sm()
+                                            .text_color(if active {
+                                                palette.accent_text
+                                            } else {
+                                                palette.text_primary
+                                            })
+                                            .child(ep.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_xs()
+                                            .text_color(palette.text_secondary)
+                                            .child(format!("{}:{}", ep.host, ep.control_port)),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .text_xs()
+                                    .bg(palette.bg_sidebar)
+                                    .text_color(palette.text_secondary)
+                                    .child(ep.kind.label()),
                             )
                             .when(active, |el| {
                                 el.child(icon(IconName::Check, 13.0, palette.accent_text))
@@ -715,6 +810,21 @@ fn needs_outer_scroll(chrome_h: f32, max_height: f32) -> bool {
     chrome_h + 96.0 > max_height
 }
 
+fn visible_network_endpoints(
+    filter: DeviceBackendFilter,
+    zones: &ZonesSnapshot,
+) -> &[NetworkEndpoint] {
+    if filter == DeviceBackendFilter::Network {
+        &zones.discovered_endpoints
+    } else {
+        &[]
+    }
+}
+
+fn device_list_content_height(total_shown: usize) -> f32 {
+    (total_shown.max(1) as f32 * 40.0 + 8.0).max(56.0)
+}
+
 fn exclusive_fallback_notice(
     config: &OutputConfig,
     is_asio: bool,
@@ -766,8 +876,39 @@ fn mode_btn(
 
 #[cfg(test)]
 mod tests {
-    use super::{exclusive_fallback_notice, needs_outer_scroll};
-    use retrono_core::{OutputConfig, OutputMode};
+    use super::{
+        device_list_content_height, exclusive_fallback_notice, needs_outer_scroll,
+        visible_network_endpoints, DeviceBackendFilter,
+    };
+    use retrono_core::{
+        EndpointCapabilities, EndpointKind, NetworkEndpoint, OutputConfig, OutputMode,
+        ZonesSnapshot,
+    };
+
+    #[test]
+    fn network_filter_shows_discovered_endpoints_and_grows_list_height() {
+        let ep = NetworkEndpoint {
+            id: "orat:pi".into(),
+            name: "Raspberry Pi DAC".into(),
+            kind: EndpointKind::Orat,
+            host: "192.168.1.42".into(),
+            control_port: 9400,
+            audio_port: 9401,
+            capabilities: EndpointCapabilities::default(),
+            online: true,
+        };
+        let zones = ZonesSnapshot {
+            active_zone_id: String::new(),
+            zones: Vec::new(),
+            discovered_endpoints: vec![ep],
+        };
+
+        assert_eq!(visible_network_endpoints(DeviceBackendFilter::All, &zones).len(), 0);
+        assert_eq!(visible_network_endpoints(DeviceBackendFilter::Wasapi, &zones).len(), 0);
+        assert_eq!(visible_network_endpoints(DeviceBackendFilter::Asio, &zones).len(), 0);
+        assert_eq!(visible_network_endpoints(DeviceBackendFilter::Network, &zones).len(), 1);
+        assert!(device_list_content_height(2) > device_list_content_height(1));
+    }
 
     #[test]
     fn short_viewport_with_asio_and_zones_enables_outer_scroll() {
