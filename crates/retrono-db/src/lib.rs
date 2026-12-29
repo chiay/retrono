@@ -346,6 +346,40 @@ impl SqliteStore {
         rx.recv().map_err(|e| CoreError::Backend(e.to_string()))?
     }
 
+    pub fn rename_profile(&self, id: i64, name: String) -> CoreResult<Profile> {
+        let (tx, rx) = flume::bounded(1);
+        self.writer_tx
+            .send(WriteOp::RenameProfile { id, name, ack: tx })
+            .map_err(|e| CoreError::Backend(e.to_string()))?;
+        rx.recv().map_err(|e| CoreError::Backend(e.to_string()))?
+    }
+
+    pub fn delete_profile(&self, id: i64) -> CoreResult<()> {
+        let (tx, rx) = flume::bounded(1);
+        self.writer_tx
+            .send(WriteOp::DeleteProfile(id, tx))
+            .map_err(|e| CoreError::Backend(e.to_string()))?;
+        rx.recv().map_err(|e| CoreError::Backend(e.to_string()))?
+    }
+
+    pub fn set_profile_pref(
+        &self,
+        profile_id: i64,
+        key: String,
+        value: String,
+    ) -> CoreResult<()> {
+        let (tx, rx) = flume::bounded(1);
+        self.writer_tx
+            .send(WriteOp::SetProfilePref {
+                profile_id,
+                key,
+                value,
+                ack: tx,
+            })
+            .map_err(|e| CoreError::Backend(e.to_string()))?;
+        rx.recv().map_err(|e| CoreError::Backend(e.to_string()))?
+    }
+
     pub fn add_listen_later(
         &self,
         profile_id: i64,
@@ -436,6 +470,14 @@ impl SqliteStore {
 
     pub fn get_pref(&self, key: &str) -> CoreResult<Option<String>> {
         self.with_reader(|c| queries::get_pref(c, key))
+    }
+
+    pub fn list_profiles(&self) -> CoreResult<Vec<Profile>> {
+        self.with_reader(queries::list_profiles)
+    }
+
+    pub fn get_profile_pref(&self, profile_id: i64, key: &str) -> CoreResult<Option<String>> {
+        self.with_reader(|c| queries::get_profile_pref(c, profile_id, key))
     }
 
     pub fn user_state_snapshot(
@@ -1475,5 +1517,183 @@ mod tests {
 
         let snap2 = store.snapshot().unwrap();
         assert!(snap2.albums[0].artwork_path.is_none());
+    }
+
+    #[test]
+    fn profile_crud_delete_safeguard_and_cascade() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let root = store.add_root(PathBuf::from("/music")).unwrap();
+        store
+            .upsert_batch(vec![sample_file(
+                root.id,
+                "/music/p",
+                "01.flac",
+                "Cascade Album",
+                "Artist",
+                1,
+                1,
+                "FLAC 16/44.1",
+            )])
+            .unwrap();
+        let snap = store.snapshot().unwrap();
+        let album_id = snap.albums[0].id;
+        let track_path = snap.tracks[0].path.clone();
+
+        // Cannot delete the final remaining profile.
+        let initial = store.list_profiles().unwrap();
+        assert_eq!(initial.len(), 1);
+        assert!(store.delete_profile(initial[0].id).is_err());
+
+        let studio = store.create_profile("Studio".into()).unwrap();
+        assert_eq!(studio.name, "Studio");
+
+        // Rename validation: empty, duplicate, and valid.
+        assert!(store.rename_profile(studio.id, "   ".into()).is_err());
+        assert!(store.rename_profile(studio.id, "Default".into()).is_err());
+        let renamed = store.rename_profile(studio.id, "Headphones".into()).unwrap();
+        assert_eq!(renamed.name, "Headphones");
+
+        // Populate profile-scoped data + preferences.
+        store
+            .set_profile_pref(studio.id, "crossfade_secs".into(), "5.00".into())
+            .unwrap();
+        store
+            .add_listen_later(studio.id, "album".into(), album_id)
+            .unwrap();
+        store
+            .record_play(
+                studio.id,
+                None,
+                track_path.clone(),
+                "Track".into(),
+                "Artist".into(),
+                "Cascade Album".into(),
+                None,
+                180.0,
+            )
+            .unwrap();
+        store
+            .create_playlist(studio.id, "Mix".into(), vec![(None, track_path)])
+            .unwrap();
+        store
+            .save_smart_playlist(studio.id, "Favs".into(), FocusQuery::default())
+            .unwrap();
+        assert_eq!(
+            store
+                .get_profile_pref(studio.id, "crossfade_secs")
+                .unwrap(),
+            Some("5.00".into())
+        );
+
+        // Delete cascades all scoped rows including profile_prefs.
+        store.delete_profile(studio.id).unwrap();
+        assert_eq!(store.list_profiles().unwrap().len(), 1);
+        assert_eq!(
+            store
+                .get_profile_pref(studio.id, "crossfade_secs")
+                .unwrap(),
+            None
+        );
+        let counts: (i64, i64, i64, i64, i64) = store
+            .with_reader(|c| {
+                let ll = c
+                    .query_row(
+                        "SELECT COUNT(*) FROM listen_later WHERE profile_id = ?1",
+                        [studio.id],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                let ph = c
+                    .query_row(
+                        "SELECT COUNT(*) FROM play_history WHERE profile_id = ?1",
+                        [studio.id],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                let pl = c
+                    .query_row(
+                        "SELECT COUNT(*) FROM playlists WHERE profile_id = ?1",
+                        [studio.id],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                let sp = c
+                    .query_row(
+                        "SELECT COUNT(*) FROM smart_playlists WHERE profile_id = ?1",
+                        [studio.id],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                let pp = c
+                    .query_row(
+                        "SELECT COUNT(*) FROM profile_prefs WHERE profile_id = ?1",
+                        [studio.id],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                Ok((ll, ph, pl, sp, pp))
+            })
+            .unwrap();
+        assert_eq!(counts, (0, 0, 0, 0, 0));
+
+        // Still cannot delete the last remaining profile.
+        assert!(store.delete_profile(initial[0].id).is_err());
+    }
+
+    #[test]
+    fn migrate_v8_to_v9_copies_active_profile_prefs() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let studio = store.create_profile("Studio".into()).unwrap();
+        store
+            .set_pref("active_profile_id".into(), studio.id.to_string())
+            .unwrap();
+        store
+            .set_pref("crossfade_secs".into(), "8.00".into())
+            .unwrap();
+        store
+            .set_pref("local_radio_enabled".into(), "1".into())
+            .unwrap();
+        store
+            .set_pref("output_config_json".into(), "{}".into())
+            .unwrap();
+
+        // Simulate a v8 DB before profile_prefs existed.
+        store
+            .with_reader(|c| {
+                c.execute_batch(
+                    "DROP TABLE IF EXISTS profile_prefs;
+                     PRAGMA user_version = 8;",
+                )
+                .map_err(schema::db_err)?;
+                schema::migrate(c)?;
+                let ver: i64 = c
+                    .query_row("PRAGMA user_version", [], |r| r.get(0))
+                    .map_err(schema::db_err)?;
+                assert_eq!(ver, 9);
+                Ok(())
+            })
+            .unwrap();
+
+        assert_eq!(
+            store
+                .get_profile_pref(studio.id, "crossfade_secs")
+                .unwrap(),
+            Some("8.00".into())
+        );
+        assert_eq!(
+            store
+                .get_profile_pref(studio.id, "local_radio_enabled")
+                .unwrap(),
+            Some("1".into())
+        );
+        // Machine/global keys stay out of profile_prefs.
+        assert_eq!(
+            store
+                .get_profile_pref(studio.id, "output_config_json")
+                .unwrap(),
+            None
+        );
+        // Profile 1 did not inherit Studio's migrated prefs.
+        assert_eq!(store.get_profile_pref(1, "crossfade_secs").unwrap(), None);
     }
 }

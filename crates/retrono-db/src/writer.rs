@@ -48,6 +48,18 @@ pub enum WriteOp {
         ack: flume::Sender<CoreResult<()>>,
     },
     CreateProfile(String, flume::Sender<CoreResult<Profile>>),
+    RenameProfile {
+        id: i64,
+        name: String,
+        ack: flume::Sender<CoreResult<Profile>>,
+    },
+    DeleteProfile(i64, flume::Sender<CoreResult<()>>),
+    SetProfilePref {
+        profile_id: i64,
+        key: String,
+        value: String,
+        ack: flume::Sender<CoreResult<()>>,
+    },
     AddListenLater {
         profile_id: i64,
         entity_type: String,
@@ -240,6 +252,20 @@ pub fn apply_op(conn: &mut Connection, op: WriteOp) {
         }
         WriteOp::CreateProfile(name, ack) => {
             let _ = ack.send(create_profile(conn, &name));
+        }
+        WriteOp::RenameProfile { id, name, ack } => {
+            let _ = ack.send(rename_profile(conn, id, &name));
+        }
+        WriteOp::DeleteProfile(id, ack) => {
+            let _ = ack.send(delete_profile(conn, id));
+        }
+        WriteOp::SetProfilePref {
+            profile_id,
+            key,
+            value,
+            ack,
+        } => {
+            let _ = ack.send(set_profile_pref(conn, profile_id, &key, &value));
         }
         WriteOp::AddListenLater {
             profile_id,
@@ -1179,6 +1205,80 @@ fn create_profile(conn: &mut Connection, name: &str) -> CoreResult<Profile> {
         },
     )
     .map_err(db_err)
+}
+
+fn rename_profile(conn: &mut Connection, id: i64, name: &str) -> CoreResult<Profile> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::Backend("profile name cannot be empty".into()));
+    }
+    let conflict: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM profiles WHERE name = ?1 AND id != ?2",
+            params![trimmed, id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(db_err)?;
+    if conflict.is_some() {
+        return Err(CoreError::Backend(format!(
+            "profile '{trimmed}' already exists"
+        )));
+    }
+    let updated = conn
+        .execute(
+            "UPDATE profiles SET name = ?1 WHERE id = ?2",
+            params![trimmed, id],
+        )
+        .map_err(db_err)?;
+    if updated == 0 {
+        return Err(CoreError::Backend("profile not found".into()));
+    }
+    conn.query_row(
+        "SELECT id, name, created_at FROM profiles WHERE id = ?1",
+        params![id],
+        |r| {
+            Ok(Profile {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                created_at: r.get(2)?,
+            })
+        },
+    )
+    .map_err(db_err)
+}
+
+fn delete_profile(conn: &mut Connection, id: i64) -> CoreResult<()> {
+    let count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM profiles", [], |r| r.get(0))
+        .map_err(db_err)?;
+    if count <= 1 {
+        return Err(CoreError::Backend(
+            "cannot delete the last remaining profile".into(),
+        ));
+    }
+    let deleted = conn
+        .execute("DELETE FROM profiles WHERE id = ?1", params![id])
+        .map_err(db_err)?;
+    if deleted == 0 {
+        return Err(CoreError::Backend("profile not found".into()));
+    }
+    Ok(())
+}
+
+fn set_profile_pref(
+    conn: &mut Connection,
+    profile_id: i64,
+    key: &str,
+    value: &str,
+) -> CoreResult<()> {
+    conn.execute(
+        "INSERT INTO profile_prefs (profile_id, key, value) VALUES (?1, ?2, ?3)
+         ON CONFLICT(profile_id, key) DO UPDATE SET value = excluded.value",
+        params![profile_id, key, value],
+    )
+    .map_err(db_err)?;
+    Ok(())
 }
 
 fn add_listen_later(

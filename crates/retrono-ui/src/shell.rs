@@ -27,7 +27,7 @@ use crate::{
         now_playing::{NowPlayingTab, render_display_mode, render_now_playing},
         playlists::render_playlists,
         search::render_search_results,
-        settings::render_settings,
+        settings::{next_default_profile_name, render_settings},
         tags::render_tags,
         tracks::render_tracks,
     },
@@ -538,6 +538,10 @@ pub struct ShellView {
     last_backup: Option<BackupInfo>,
     cleanup_report: Option<LibraryCleanupReport>,
     cleanup_confirm_pending: bool,
+    profile_new_input: Entity<InputState>,
+    profile_rename_input: Entity<InputState>,
+    profile_rename_id: Option<i64>,
+    profile_delete_confirm_id: Option<i64>,
     album_id_candidates: Vec<AlbumIdentificationCandidate>,
     editing_track_id: Option<i64>,
     tag_title_input: Entity<InputState>,
@@ -569,6 +573,8 @@ pub struct ShellView {
     _opra_sub: Subscription,
     _radio_sub: Subscription,
     _tag_sub: Subscription,
+    _profile_new_sub: Subscription,
+    _profile_rename_sub: Subscription,
     _search_debounce: Option<Task<()>>,
     _opra_debounce: Option<Task<()>>,
 }
@@ -684,6 +690,10 @@ impl ShellView {
         let tag_album_input = cx.new(|cx| InputState::new(window, cx).placeholder("Album"));
         let tag_year_input = cx.new(|cx| InputState::new(window, cx).placeholder("Year"));
         let tag_genre_input = cx.new(|cx| InputState::new(window, cx).placeholder("Genre"));
+        let profile_new_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Profile name..."));
+        let profile_rename_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Rename profile..."));
         let cmd_opra = core.cmd_tx.clone();
         let opra_sub = cx.subscribe(&opra_search_input, move |this, state, event: &InputEvent, cx| {
             match event {
@@ -720,6 +730,37 @@ impl ShellView {
                 }
             }
         });
+        let cmd_prof_new = core.cmd_tx.clone();
+        let profile_new_sub = cx.subscribe_in(
+            &profile_new_input,
+            window,
+            move |_, state, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    let name = state.read(cx).value().trim().to_string();
+                    if !name.is_empty() {
+                        let _ = cmd_prof_new.send(CoreCommand::CreateProfile(name));
+                        state.update(cx, |s, cx| s.set_value(String::new(), window, cx));
+                    }
+                }
+            },
+        );
+        let cmd_prof_ren = core.cmd_tx.clone();
+        let profile_rename_sub = cx.subscribe_in(
+            &profile_rename_input,
+            window,
+            move |this, state, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    if let Some(id) = this.profile_rename_id {
+                        let name = state.read(cx).value().trim().to_string();
+                        if !name.is_empty() {
+                            let _ = cmd_prof_ren.send(CoreCommand::RenameProfile { id, name });
+                            this.profile_rename_id = None;
+                            cx.notify();
+                        }
+                    }
+                }
+            },
+        );
 
         let view_app = cx.entity().downgrade();
         let appearance_sub = window.observe_window_appearance(move |window, cx| {
@@ -1028,6 +1069,18 @@ impl ShellView {
                                     );
                             }
                             CoreEvent::UserStateUpdated(us) => {
+                                if view
+                                    .profile_rename_id
+                                    .is_some_and(|id| !us.profiles.iter().any(|p| p.id == id))
+                                {
+                                    view.profile_rename_id = None;
+                                }
+                                if view
+                                    .profile_delete_confirm_id
+                                    .is_some_and(|id| !us.profiles.iter().any(|p| p.id == id))
+                                {
+                                    view.profile_delete_confirm_id = None;
+                                }
                                 view.history_arc = Arc::from(us.history.as_slice());
                                 view.user_state = us;
                             }
@@ -1192,6 +1245,10 @@ impl ShellView {
             last_backup: None,
             cleanup_report: None,
             cleanup_confirm_pending: false,
+            profile_new_input,
+            profile_rename_input,
+            profile_rename_id: None,
+            profile_delete_confirm_id: None,
             album_id_candidates: Vec::new(),
             editing_track_id: None,
             tag_title_input,
@@ -1223,6 +1280,8 @@ impl ShellView {
             _opra_sub: opra_sub,
             _radio_sub: radio_sub,
             _tag_sub: tag_sub,
+            _profile_new_sub: profile_new_sub,
+            _profile_rename_sub: profile_rename_sub,
             _search_debounce: None,
             _opra_debounce: None,
         }
@@ -1297,6 +1356,8 @@ impl ShellView {
         }
         if next != Route::Settings {
             self.cleanup_confirm_pending = false;
+            self.profile_rename_id = None;
+            self.profile_delete_confirm_id = None;
         }
         self.back_stack.push(self.route);
         self.forward_stack.clear();
@@ -1319,6 +1380,8 @@ impl ShellView {
             }
             if prev != Route::Settings {
                 self.cleanup_confirm_pending = false;
+                self.profile_rename_id = None;
+                self.profile_delete_confirm_id = None;
             }
             self.forward_stack.push(self.route);
             self.route = prev;
@@ -1341,6 +1404,8 @@ impl ShellView {
             }
             if next != Route::Settings {
                 self.cleanup_confirm_pending = false;
+                self.profile_rename_id = None;
+                self.profile_delete_confirm_id = None;
             }
             self.back_stack.push(self.route);
             self.route = next;
@@ -1367,6 +1432,10 @@ impl ShellView {
             } else if self.route == Route::DisplayMode {
                 self.go_back(cx);
             } else if self.editing_track_id.take().is_some() {
+                cx.notify();
+            } else if self.profile_rename_id.take().is_some()
+                || self.profile_delete_confirm_id.take().is_some()
+            {
                 cx.notify();
             } else if self.cleanup_confirm_pending {
                 self.cleanup_confirm_pending = false;
@@ -2278,8 +2347,13 @@ impl ShellView {
                 let v_rebind = view.clone();
                 let v_reset_kb = view.clone();
                 let v_sw = view.clone();
-                let v_cp = view;
-                let profile_count = self.user_state.profiles.len();
+                let v_cp = view.clone();
+                let v_ren_start = view.clone();
+                let v_ren_ok = view.clone();
+                let v_ren_cancel = view.clone();
+                let v_del_req = view.clone();
+                let v_del_ok = view.clone();
+                let v_del_cancel = view;
                 render_settings(
                     &self.library.roots,
                     self.scanning,
@@ -2300,6 +2374,10 @@ impl ShellView {
                     &self.shortcuts,
                     self.rebinding_action,
                     &self.user_state,
+                    &self.profile_new_input,
+                    &self.profile_rename_input,
+                    self.profile_rename_id,
+                    self.profile_delete_confirm_id,
                     layout,
                     palette,
                     move |_, cx| {
@@ -2404,11 +2482,83 @@ impl ShellView {
                         });
                     },
                     move |id, _, cx| {
-                        let _ = v_sw.update(cx, |this, _| this.send_cmd(CoreCommand::SwitchProfile(id)));
+                        let _ = v_sw.update(cx, |this, cx| {
+                            this.profile_rename_id = None;
+                            this.profile_delete_confirm_id = None;
+                            this.send_cmd(CoreCommand::SwitchProfile(id));
+                            cx.notify();
+                        });
+                    },
+                    move |window, cx| {
+                        let _ = v_cp.update(cx, |this, cx| {
+                            let typed = this
+                                .profile_new_input
+                                .read(cx)
+                                .value()
+                                .trim()
+                                .to_string();
+                            let name = if typed.is_empty() {
+                                next_default_profile_name(&this.user_state.profiles)
+                            } else {
+                                this.profile_new_input
+                                    .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+                                typed
+                            };
+                            this.send_cmd(CoreCommand::CreateProfile(name));
+                        });
+                    },
+                    move |id, current_name, window, cx| {
+                        let _ = v_ren_start.update(cx, |this, cx| {
+                            this.profile_rename_id = Some(id);
+                            this.profile_delete_confirm_id = None;
+                            this.profile_rename_input.update(cx, |s, cx| {
+                                s.set_value(current_name, window, cx);
+                                s.focus(window, cx);
+                            });
+                            cx.notify();
+                        });
                     },
                     move |_, cx| {
-                        let _ = v_cp.update(cx, |this, _| {
-                            this.send_cmd(CoreCommand::CreateProfile(format!("Profile {}", profile_count + 1)));
+                        let _ = v_ren_ok.update(cx, |this, cx| {
+                            if let Some(id) = this.profile_rename_id {
+                                let name = this
+                                    .profile_rename_input
+                                    .read(cx)
+                                    .value()
+                                    .trim()
+                                    .to_string();
+                                if !name.is_empty() {
+                                    this.send_cmd(CoreCommand::RenameProfile { id, name });
+                                    this.profile_rename_id = None;
+                                    cx.notify();
+                                }
+                            }
+                        });
+                    },
+                    move |_, cx| {
+                        let _ = v_ren_cancel.update(cx, |this, cx| {
+                            this.profile_rename_id = None;
+                            cx.notify();
+                        });
+                    },
+                    move |id, _, cx| {
+                        let _ = v_del_req.update(cx, |this, cx| {
+                            this.profile_delete_confirm_id = Some(id);
+                            this.profile_rename_id = None;
+                            cx.notify();
+                        });
+                    },
+                    move |id, _, cx| {
+                        let _ = v_del_ok.update(cx, |this, cx| {
+                            this.profile_delete_confirm_id = None;
+                            this.send_cmd(CoreCommand::DeleteProfile(id));
+                            cx.notify();
+                        });
+                    },
+                    move |_, cx| {
+                        let _ = v_del_cancel.update(cx, |this, cx| {
+                            this.profile_delete_confirm_id = None;
+                            cx.notify();
                         });
                     },
                 )

@@ -1,14 +1,18 @@
 use crate::{icons::icon, layout::LayoutMetrics, theme::Palette};
 use gpui_kit::{
     assets::IconName,
-    component::{scroll::ScrollableElement as _, tooltip::Tooltip},
+    component::{
+        input::{Input, InputState},
+        scroll::ScrollableElement as _,
+        tooltip::Tooltip,
+    },
     prelude::FluentBuilder,
     *,
 };
 use retrono_core::{
-    BackupInfo, LibraryCleanupReport, MetadataSettings, NetworkSettings, PlayAction, ServerStatus,
-    ShortcutAction, ShortcutBinding, StorageRoot, UserStateSnapshot, VolumeLevelingConfig,
-    VolumeLevelingMode,
+    BackupInfo, LibraryCleanupReport, MetadataSettings, NetworkSettings, PlayAction, Profile,
+    ServerStatus, ShortcutAction, ShortcutBinding, StorageRoot, UserStateSnapshot,
+    VolumeLevelingConfig, VolumeLevelingMode,
 };
 
 const CROSSFADE_PRESETS: &[f32] = &[0.0, 2.0, 5.0, 8.0];
@@ -24,6 +28,20 @@ const PLAY_ACTIONS: &[PlayAction] = &[
     PlayAction::AddToQueue,
     PlayAction::Shuffle,
 ];
+
+pub fn next_default_profile_name(profiles: &[Profile]) -> String {
+    let mut n = profiles.len().max(1) + 1;
+    loop {
+        let candidate = format!("Profile {n}");
+        if !profiles
+            .iter()
+            .any(|p| p.name.trim().eq_ignore_ascii_case(&candidate))
+        {
+            return candidate;
+        }
+        n += 1;
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 pub fn render_settings(
@@ -46,6 +64,10 @@ pub fn render_settings(
     shortcuts: &[ShortcutBinding],
     rebinding_action: Option<ShortcutAction>,
     user_state: &UserStateSnapshot,
+    profile_new_input: &Entity<InputState>,
+    profile_rename_input: &Entity<InputState>,
+    profile_rename_id: Option<i64>,
+    profile_delete_confirm_id: Option<i64>,
     layout: LayoutMetrics,
     palette: Palette,
     on_add_folder: impl Fn(&mut Window, &mut App) + 'static,
@@ -68,6 +90,12 @@ pub fn render_settings(
     on_reset_shortcuts: impl Fn(&mut Window, &mut App) + 'static,
     on_switch_profile: impl Fn(i64, &mut Window, &mut App) + Clone + 'static,
     on_create_profile: impl Fn(&mut Window, &mut App) + 'static,
+    on_start_rename_profile: impl Fn(i64, String, &mut Window, &mut App) + Clone + 'static,
+    on_confirm_rename_profile: impl Fn(&mut Window, &mut App) + Clone + 'static,
+    on_cancel_rename_profile: impl Fn(&mut Window, &mut App) + Clone + 'static,
+    on_request_delete_profile: impl Fn(i64, &mut Window, &mut App) + Clone + 'static,
+    on_confirm_delete_profile: impl Fn(i64, &mut Window, &mut App) + Clone + 'static,
+    on_cancel_delete_profile: impl Fn(&mut Window, &mut App) + Clone + 'static,
 ) -> impl IntoElement {
     let mut root_list = div().flex().flex_col().gap_2();
     if roots.is_empty() {
@@ -177,39 +205,253 @@ pub fn render_settings(
         ));
     }
 
-    let mut prof_row = div().flex().flex_wrap().items_center().gap_2();
+    let can_delete_profile = user_state.profiles.len() > 1;
+    let mut prof_pills = div().flex().flex_wrap().items_center().gap_2();
     for (i, p) in user_state.profiles.iter().enumerate() {
         let active = p.id == user_state.active_profile_id;
         let id = p.id;
-        let cb = on_switch_profile.clone();
-        prof_row = prof_row.child(chip_btn(
-            ("prof-btn", i).into(),
-            p.name.clone(),
-            active,
-            palette,
-            move |w, cx| cb(id, w, cx),
-        ));
+        let name = p.name.clone();
+        if profile_rename_id == Some(id) {
+            let cb_ok = on_confirm_rename_profile.clone();
+            let cb_cancel = on_cancel_rename_profile.clone();
+            prof_pills = prof_pills.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded_md()
+                    .bg(palette.bg_surface)
+                    .border_1()
+                    .border_color(palette.focus_ring)
+                    .child(
+                        div()
+                            .w(px(160.0))
+                            .child(Input::new(profile_rename_input).appearance(false)),
+                    )
+                    .child(
+                        div()
+                            .id(("prof-ren-ok", i))
+                            .flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .justify_center()
+                            .size(px(22.0))
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(palette.bg_hover))
+                            .tooltip(|w, cx| Tooltip::new("Save name").build(w, cx))
+                            .on_click(move |_, w, cx| cb_ok(w, cx))
+                            .child(icon(IconName::Check, 13.0, palette.accent_text)),
+                    )
+                    .child(
+                        div()
+                            .id(("prof-ren-cancel", i))
+                            .flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .justify_center()
+                            .size(px(22.0))
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(palette.bg_hover))
+                            .tooltip(|w, cx| Tooltip::new("Cancel").build(w, cx))
+                            .on_click(move |_, w, cx| cb_cancel(w, cx))
+                            .child(icon(IconName::X, 13.0, palette.text_secondary)),
+                    ),
+            );
+        } else if profile_delete_confirm_id == Some(id) {
+            let cb_confirm = on_confirm_delete_profile.clone();
+            let cb_cancel = on_cancel_delete_profile.clone();
+            prof_pills = prof_pills.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1p5()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(palette.bg_surface)
+                    .border_1()
+                    .border_color(palette.error_bg)
+                    .text_xs()
+                    .child(
+                        div()
+                            .text_color(palette.text_primary)
+                            .child(format!("Delete '{}'?", name)),
+                    )
+                    .child(
+                        div()
+                            .id(("prof-del-ok", i))
+                            .px_2()
+                            .py_0p5()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .bg(palette.error_bg)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xFFFFFF))
+                            .on_click(move |_, w, cx| cb_confirm(id, w, cx))
+                            .child("Delete"),
+                    )
+                    .child(chip_btn(
+                        ("prof-del-cancel", i).into(),
+                        "Cancel",
+                        false,
+                        palette,
+                        move |w, cx| cb_cancel(w, cx),
+                    )),
+            );
+        } else {
+            let cb_sw = on_switch_profile.clone();
+            let cb_ren = on_start_rename_profile.clone();
+            let cb_del = on_request_delete_profile.clone();
+            let ren_name = name.clone();
+            let fg_icon = if active {
+                rgb(0xFFFFFF)
+            } else {
+                palette.text_secondary
+            };
+            prof_pills = prof_pills.child(
+                div()
+                    .id(("prof-btn", i))
+                    .flex()
+                    .items_center()
+                    .max_w(px(280.0))
+                    .overflow_hidden()
+                    .gap_1()
+                    .pl_2p5()
+                    .pr_1()
+                    .py_0p5()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .text_xs()
+                    .when(active, |el| {
+                        el.bg(palette.accent_primary)
+                            .border_1()
+                            .border_color(palette.focus_ring)
+                            .text_color(rgb(0xFFFFFF))
+                    })
+                    .when(!active, |el| {
+                        el.bg(palette.bg_sidebar)
+                            .border_1()
+                            .border_color(palette.border_subtle)
+                            .text_color(palette.text_secondary)
+                            .hover(|s| s.bg(palette.bg_hover))
+                    })
+                    .on_click(move |_, w, cx| cb_sw(id, w, cx))
+                    .child(div().min_w_0().truncate().pr_1().child(name))
+                    .child(
+                        div()
+                            .id(("prof-ren", i))
+                            .flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .justify_center()
+                            .size(px(20.0))
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .hover(|s| {
+                                s.bg(if active {
+                                    rgba(0xFFFFFF33)
+                                } else {
+                                    rgba(0x00000022)
+                                })
+                            })
+                            .tooltip(|w, cx| Tooltip::new("Rename profile").build(w, cx))
+                            .on_click(move |_, w, cx| {
+                                cx.stop_propagation();
+                                cb_ren(id, ren_name.clone(), w, cx);
+                            })
+                            .child(icon(IconName::PenTool, 11.0, fg_icon)),
+                    )
+                    .child(
+                        div()
+                            .id(("prof-del", i))
+                            .flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .justify_center()
+                            .size(px(20.0))
+                            .rounded_sm()
+                            .when(can_delete_profile, |el| {
+                                el.cursor_pointer()
+                                    .hover(|s| {
+                                        s.bg(if active {
+                                            rgba(0xFFFFFF33)
+                                        } else {
+                                            rgba(0x00000022)
+                                        })
+                                    })
+                                    .tooltip(|w, cx| Tooltip::new("Delete profile").build(w, cx))
+                                    .on_click(move |_, w, cx| {
+                                        cx.stop_propagation();
+                                        cb_del(id, w, cx);
+                                    })
+                            })
+                            .when(!can_delete_profile, |el| {
+                                el.opacity(0.35)
+                                    .cursor_default()
+                                    .tooltip(|w, cx| {
+                                        Tooltip::new("Cannot delete the last profile").build(w, cx)
+                                    })
+                            })
+                            .child(icon(IconName::X, 11.0, fg_icon)),
+                    ),
+            );
+        }
     }
-    prof_row = prof_row.child(
-        div()
-            .id("prof-new")
-            .flex()
-            .items_center()
-            .gap_1()
-            .px_2p5()
-            .py_1()
-            .rounded_md()
-            .cursor_pointer()
-            .bg(palette.bg_surface)
-            .border_1()
-            .border_color(palette.border_subtle)
-            .text_xs()
-            .text_color(palette.accent_text)
-            .hover(|s| s.bg(palette.bg_hover))
-            .on_click(move |_, w, cx| on_create_profile(w, cx))
-            .child(icon(IconName::Plus, 13.0, palette.accent_text))
-            .child("New Profile"),
-    );
+
+    let prof_row = div()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(
+            div()
+                .text_xs()
+                .text_color(palette.text_secondary)
+                .child("Each profile stores its own playlists, smart playlists, history, Listen Later, playback & DSP settings, keyboard shortcuts, and theme."),
+        )
+        .child(prof_pills)
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .w(px(200.0))
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .bg(palette.bg_surface)
+                        .border_1()
+                        .border_color(palette.border_subtle)
+                        .child(Input::new(profile_new_input).appearance(false)),
+                )
+                .child(
+                    div()
+                        .id("prof-new")
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .px_2p5()
+                        .py_1()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .bg(palette.bg_surface)
+                        .border_1()
+                        .border_color(palette.border_subtle)
+                        .text_xs()
+                        .text_color(palette.accent_text)
+                        .hover(|s| s.bg(palette.bg_hover))
+                        .on_click(move |_, w, cx| on_create_profile(w, cx))
+                        .child(icon(IconName::Plus, 13.0, palette.accent_text))
+                        .child("New Profile"),
+                ),
+        );
 
     let pad = layout.hero_pad();
     let content = div()
@@ -824,4 +1066,31 @@ fn chip_btn_ext(
         })
         .when(!enabled, |el| el.opacity(0.4))
         .child(label.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::next_default_profile_name;
+    use retrono_core::Profile;
+
+    fn prof(id: i64, name: &str) -> Profile {
+        Profile {
+            id,
+            name: name.to_string(),
+            created_at: 0,
+        }
+    }
+
+    #[test]
+    fn next_default_profile_name_skips_existing_names() {
+        assert_eq!(next_default_profile_name(&[prof(1, "Default")]), "Profile 2");
+        assert_eq!(
+            next_default_profile_name(&[prof(1, "Default"), prof(2, "Profile 2")]),
+            "Profile 3"
+        );
+        assert_eq!(
+            next_default_profile_name(&[prof(1, "Default"), prof(2, "profile 3")]),
+            "Profile 4"
+        );
+    }
 }

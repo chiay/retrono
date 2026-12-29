@@ -316,64 +316,13 @@ impl CoreRuntime {
         let mut library = LibraryManager::new(db, data_dir.join("artwork"));
         let meta_resolver = TrackMetaResolver::new(library.db().clone(), library.artwork());
 
-        let active_profile_id = library
-            .db()
-            .get_pref("active_profile_id")
-            .ok()
-            .flatten()
-            .and_then(|s| s.parse::<i64>().ok())
-            .unwrap_or(1);
-        let play_actions: PlayActionPrefs = library
-            .db()
-            .get_pref("play_actions_json")
-            .ok()
-            .flatten()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
-        let play_actions = Arc::new(Mutex::new(play_actions));
-        let target_lufs = library
-            .db()
-            .get_pref("volume_leveling_target_lufs")
-            .ok()
-            .flatten()
-            .and_then(|s| s.parse::<f32>().ok())
-            .filter(|v| v.is_finite())
-            .map(|v| v.clamp(-30.0, -5.0))
-            .unwrap_or(-14.0);
-        let volume_leveling = library
-            .db()
-            .get_pref("volume_leveling_mode")
-            .ok()
-            .flatten()
-            .map(|s| match s.as_str() {
-                "track" => VolumeLevelingMode::Track,
-                "album" => VolumeLevelingMode::Album,
-                "auto" => VolumeLevelingMode::Auto,
-                _ => VolumeLevelingMode::Off,
-            })
-            .map(|mode| VolumeLevelingConfig {
-                mode,
-                target_lufs,
-            })
-            .unwrap_or(VolumeLevelingConfig {
-                target_lufs,
-                ..Default::default()
-            });
+        let active_profile_id = resolve_valid_profile_id(library.db());
+        let prof_prefs = load_profile_prefs(library.db(), active_profile_id);
+        let play_actions = Arc::new(Mutex::new(prof_prefs.play_actions));
+        let volume_leveling = prof_prefs.volume_leveling;
         let volume_leveling_shared = Arc::new(Mutex::new(volume_leveling.clone()));
-        let crossfade_secs = library
-            .db()
-            .get_pref("crossfade_secs")
-            .ok()
-            .flatten()
-            .and_then(|s| s.parse::<f32>().ok())
-            .unwrap_or(0.0);
-        let dsp_config: DspConfig = library
-            .db()
-            .get_pref("dsp_config_json")
-            .ok()
-            .flatten()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
+        let crossfade_secs = prof_prefs.crossfade_secs;
+        let dsp_config = prof_prefs.dsp_config;
         let dsp_presets: Vec<DspPreset> = library
             .db()
             .get_pref("dsp_presets_json")
@@ -400,12 +349,7 @@ impl CoreRuntime {
             .flatten()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
-        let local_radio_enabled = library
-            .db()
-            .get_pref("local_radio_enabled")
-            .ok()
-            .flatten()
-            .is_some_and(|s| s == "1" || s == "true");
+        let local_radio_enabled = prof_prefs.local_radio_enabled;
         if library.db().list_radio_stations().unwrap_or_default().is_empty() {
             for st in builtin_radio_stations() {
                 let _ = library.db().upsert_radio_station(st);
@@ -462,13 +406,7 @@ impl CoreRuntime {
             audio.set_output_config(cfg);
         }
 
-        let ui_prefs: UiPrefs = library
-            .db()
-            .get_pref("ui_prefs_json")
-            .ok()
-            .flatten()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
+        let ui_prefs = prof_prefs.ui_prefs;
         let shared = CoreSharedState {
             playback: Arc::new(Mutex::new(PlaybackState::default())),
             queue: Arc::new(Mutex::new(QueueSnapshot::default())),
@@ -487,14 +425,7 @@ impl CoreRuntime {
             is_group_master: false,
             sync_drift_us: None,
         };
-        let shortcuts: Vec<ShortcutBinding> = library
-            .db()
-            .get_pref("keybindings_json")
-            .ok()
-            .flatten()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .filter(|v: &Vec<ShortcutBinding>| !v.is_empty())
-            .unwrap_or_else(default_shortcuts);
+        let shortcuts = prof_prefs.shortcuts;
         let server_status = ServerStatus {
             mode: mode_label,
             data_dir: data_dir.to_string_lossy().to_string(),
@@ -952,8 +883,31 @@ impl CoreRuntime {
 
     fn persist_dsp(&self) {
         if let Ok(json) = serde_json::to_string(&self.dsp_config) {
-            let _ = self.library.db().set_pref("dsp_config_json".into(), json);
+            let _ = self
+                .library
+                .db()
+                .set_profile_pref(self.active_profile_id, "dsp_config_json".into(), json);
         }
+    }
+
+    fn apply_profile_prefs(&mut self, prefs: LoadedProfilePrefs) {
+        *self.play_actions.lock().unwrap() = prefs.play_actions;
+        self.volume_leveling = prefs.volume_leveling.clone();
+        *self.volume_leveling_shared.lock().unwrap() = prefs.volume_leveling;
+        self.audio.set_crossfade_secs(prefs.crossfade_secs);
+        self.apply_current_leveling();
+        self.dsp_config = prefs.dsp_config.clone();
+        self.dsp_dirty_at = None;
+        self.audio.set_dsp_config(prefs.dsp_config);
+        self.local_radio_enabled = prefs.local_radio_enabled;
+        self.shortcuts = prefs.shortcuts.clone();
+
+        self.emit_user_state();
+        self.emit_graph_state();
+        self.emit_queue();
+        self.emit_dsp();
+        self.emit(CoreEvent::ShortcutsUpdated(self.shortcuts.clone()));
+        self.emit(CoreEvent::UiPrefsUpdated(prefs.ui_prefs));
     }
 
     fn persist_presets(&self) {
@@ -1389,10 +1343,11 @@ impl CoreRuntime {
             }
             CoreCommand::SetCrossfadeSecs(secs) => {
                 self.audio.set_crossfade_secs(secs);
-                let _ = self
-                    .library
-                    .db()
-                    .set_pref("crossfade_secs".into(), format!("{secs:.2}"));
+                let _ = self.library.db().set_profile_pref(
+                    self.active_profile_id,
+                    "crossfade_secs".into(),
+                    format!("{secs:.2}"),
+                );
                 self.emit_queue();
             }
             CoreCommand::SetVolumeLeveling(cfg) => {
@@ -1404,11 +1359,13 @@ impl CoreRuntime {
                 };
                 self.volume_leveling = cfg.clone();
                 *self.volume_leveling_shared.lock().unwrap() = cfg.clone();
-                let _ = self
-                    .library
-                    .db()
-                    .set_pref("volume_leveling_mode".into(), mode_str.into());
-                let _ = self.library.db().set_pref(
+                let _ = self.library.db().set_profile_pref(
+                    self.active_profile_id,
+                    "volume_leveling_mode".into(),
+                    mode_str.into(),
+                );
+                let _ = self.library.db().set_profile_pref(
+                    self.active_profile_id,
                     "volume_leveling_target_lufs".into(),
                     format!("{:.2}", cfg.target_lufs),
                 );
@@ -1427,26 +1384,75 @@ impl CoreRuntime {
                     }
                 }
             }
-            CoreCommand::CreateProfile(name) => match self.library.db().create_profile(name) {
-                Ok(prof) => {
-                    self.active_profile_id = prof.id;
+            CoreCommand::CreateProfile(name) => {
+                self.flush_dsp_if_dirty();
+                match self.library.db().create_profile(name) {
+                    Ok(prof) => {
+                        self.active_profile_id = prof.id;
+                        let _ = self
+                            .library
+                            .db()
+                            .set_pref("active_profile_id".into(), prof.id.to_string());
+                        let prefs = load_profile_prefs(self.library.db(), prof.id);
+                        self.apply_profile_prefs(prefs);
+                    }
+                    Err(e) => {
+                        let _ = self.evt_tx.send(CoreEvent::Error(e.to_string()));
+                    }
+                }
+            }
+            CoreCommand::SwitchProfile(id) => {
+                let exists = self
+                    .library
+                    .db()
+                    .list_profiles()
+                    .map(|list| list.iter().any(|p| p.id == id))
+                    .unwrap_or(false);
+                if !exists {
+                    let _ = self
+                        .evt_tx
+                        .send(CoreEvent::Error("profile not found".into()));
+                } else {
+                    if id != self.active_profile_id {
+                        self.flush_dsp_if_dirty();
+                    }
+                    self.active_profile_id = id;
                     let _ = self
                         .library
                         .db()
-                        .set_pref("active_profile_id".into(), prof.id.to_string());
-                    self.emit_user_state();
+                        .set_pref("active_profile_id".into(), id.to_string());
+                    let prefs = load_profile_prefs(self.library.db(), id);
+                    self.apply_profile_prefs(prefs);
                 }
-                Err(e) => {
-                    let _ = self.evt_tx.send(CoreEvent::Error(e.to_string()));
+            }
+            CoreCommand::RenameProfile { id, name } => {
+                match self.library.db().rename_profile(id, name) {
+                    Ok(_) => self.emit_user_state(),
+                    Err(e) => {
+                        let _ = self.evt_tx.send(CoreEvent::Error(e.to_string()));
+                    }
                 }
-            },
-            CoreCommand::SwitchProfile(id) => {
-                self.active_profile_id = id;
-                let _ = self
-                    .library
-                    .db()
-                    .set_pref("active_profile_id".into(), id.to_string());
-                self.emit_user_state();
+            }
+            CoreCommand::DeleteProfile(id) => {
+                let deleting_active = id == self.active_profile_id;
+                if deleting_active {
+                    self.dsp_dirty_at = None;
+                }
+                match self.library.db().delete_profile(id) {
+                    Ok(()) => {
+                        if deleting_active {
+                            let fallback_id = resolve_valid_profile_id(self.library.db());
+                            self.active_profile_id = fallback_id;
+                            let prefs = load_profile_prefs(self.library.db(), fallback_id);
+                            self.apply_profile_prefs(prefs);
+                        } else {
+                            self.emit_user_state();
+                        }
+                    }
+                    Err(e) => {
+                        let _ = self.evt_tx.send(CoreEvent::Error(e.to_string()));
+                    }
+                }
             }
             CoreCommand::AddListenLater {
                 entity_type,
@@ -1472,7 +1478,11 @@ impl CoreRuntime {
             }
             CoreCommand::SetPlayActions(prefs) => {
                 if let Ok(json) = serde_json::to_string(&prefs) {
-                    let _ = self.library.db().set_pref("play_actions_json".into(), json);
+                    let _ = self.library.db().set_profile_pref(
+                        self.active_profile_id,
+                        "play_actions_json".into(),
+                        json,
+                    );
                 }
                 *self.play_actions.lock().unwrap() = prefs;
                 self.emit_user_state();
@@ -1873,7 +1883,8 @@ impl CoreRuntime {
             }
             CoreCommand::ToggleLocalRadio => {
                 self.local_radio_enabled = !self.local_radio_enabled;
-                let _ = self.library.db().set_pref(
+                let _ = self.library.db().set_profile_pref(
+                    self.active_profile_id,
                     "local_radio_enabled".into(),
                     if self.local_radio_enabled { "1" } else { "0" }.into(),
                 );
@@ -2000,8 +2011,6 @@ impl CoreRuntime {
                 let tx = self.evt_tx.clone();
                 let evt_bcast = self.shared.evt_bcast.clone();
                 let shared_ui_prefs = self.shared.ui_prefs.clone();
-                let profile_id = self.active_profile_id;
-                let local_radio = self.local_radio_enabled;
                 let meta_settings = self.metadata_settings.clone();
                 let play_actions_shared = self.play_actions.clone();
                 tokio::task::spawn_blocking(move || match db.restore_from(src.clone()) {
@@ -2010,26 +2019,36 @@ impl CoreRuntime {
                         if let Ok(snap) = db.snapshot() {
                             let _ = tx.send(CoreEvent::LibraryUpdated(snap));
                         }
-                        let restored_play_actions: PlayActionPrefs = db
-                            .get_pref("play_actions_json")
+                        let restored_profile_id = resolve_valid_profile_id(&db);
+                        let restored_prefs = load_profile_prefs(&db, restored_profile_id);
+                        let restored_presets: Vec<DspPreset> = db
+                            .get_pref("dsp_presets_json")
                             .ok()
                             .flatten()
                             .and_then(|s| serde_json::from_str(&s).ok())
                             .unwrap_or_default();
-                        *play_actions_shared.lock().unwrap() = restored_play_actions;
-                        let us = build_user_state_from_db(&db, profile_id, restored_play_actions);
+                        *play_actions_shared.lock().unwrap() = restored_prefs.play_actions;
+                        let us = build_user_state_from_db(
+                            &db,
+                            restored_profile_id,
+                            restored_prefs.play_actions,
+                        );
                         let _ = tx.send(CoreEvent::UserStateUpdated(us));
-                        let gs = build_graph_state_from_db(&db, profile_id, local_radio, meta_settings);
+                        let gs = build_graph_state_from_db(
+                            &db,
+                            restored_profile_id,
+                            restored_prefs.local_radio_enabled,
+                            meta_settings,
+                        );
                         let _ = tx.send(CoreEvent::GraphStateUpdated(gs));
-                        let restored_ui_prefs: UiPrefs = db
-                            .get_pref("ui_prefs_json")
-                            .ok()
-                            .flatten()
-                            .and_then(|s| serde_json::from_str(&s).ok())
-                            .unwrap_or_default();
-                        *shared_ui_prefs.lock().unwrap() = restored_ui_prefs;
-                        let _ = evt_bcast.send(CoreEvent::UiPrefsUpdated(restored_ui_prefs));
-                        let _ = tx.send(CoreEvent::UiPrefsUpdated(restored_ui_prefs));
+                        let _ = tx.send(CoreEvent::DspConfigUpdated {
+                            config: restored_prefs.dsp_config,
+                            presets: restored_presets,
+                        });
+                        let _ = tx.send(CoreEvent::ShortcutsUpdated(restored_prefs.shortcuts));
+                        *shared_ui_prefs.lock().unwrap() = restored_prefs.ui_prefs;
+                        let _ = evt_bcast.send(CoreEvent::UiPrefsUpdated(restored_prefs.ui_prefs));
+                        let _ = tx.send(CoreEvent::UiPrefsUpdated(restored_prefs.ui_prefs));
                     }
                     Err(e) => {
                         let _ = tx.send(CoreEvent::Error(format!("restore failed: {e}")));
@@ -2137,7 +2156,11 @@ impl CoreRuntime {
             },
             CoreCommand::SetShortcuts(bindings) => {
                 if let Ok(json) = serde_json::to_string(&bindings) {
-                    let _ = self.library.db().set_pref("keybindings_json".into(), json);
+                    let _ = self.library.db().set_profile_pref(
+                        self.active_profile_id,
+                        "keybindings_json".into(),
+                        json,
+                    );
                 }
                 self.shortcuts = bindings.clone();
                 self.emit(CoreEvent::ShortcutsUpdated(bindings));
@@ -2145,14 +2168,22 @@ impl CoreRuntime {
             CoreCommand::ResetShortcuts => {
                 let defs = default_shortcuts();
                 if let Ok(json) = serde_json::to_string(&defs) {
-                    let _ = self.library.db().set_pref("keybindings_json".into(), json);
+                    let _ = self.library.db().set_profile_pref(
+                        self.active_profile_id,
+                        "keybindings_json".into(),
+                        json,
+                    );
                 }
                 self.shortcuts = defs.clone();
                 self.emit(CoreEvent::ShortcutsUpdated(defs));
             }
             CoreCommand::SetUiPrefs(prefs) => {
                 if let Ok(json) = serde_json::to_string(&prefs) {
-                    let _ = self.library.db().set_pref("ui_prefs_json".into(), json);
+                    let _ = self.library.db().set_profile_pref(
+                        self.active_profile_id,
+                        "ui_prefs_json".into(),
+                        json,
+                    );
                 }
                 self.emit(CoreEvent::UiPrefsUpdated(prefs));
             }
@@ -2170,6 +2201,104 @@ fn playback_key(state: &PlaybackState) -> (Option<PathBuf>, bool, usize, u32, bo
         state.active_device.clone(),
         state.signal_path.stages.len(),
     )
+}
+
+struct LoadedProfilePrefs {
+    play_actions: PlayActionPrefs,
+    volume_leveling: VolumeLevelingConfig,
+    crossfade_secs: f32,
+    dsp_config: DspConfig,
+    local_radio_enabled: bool,
+    ui_prefs: UiPrefs,
+    shortcuts: Vec<ShortcutBinding>,
+}
+
+fn resolve_valid_profile_id(db: &SqliteStore) -> i64 {
+    let saved = db
+        .get_pref("active_profile_id")
+        .ok()
+        .flatten()
+        .and_then(|s| s.parse::<i64>().ok());
+    let profiles = db.list_profiles().unwrap_or_default();
+    if let Some(id) = saved {
+        if profiles.iter().any(|p| p.id == id) {
+            return id;
+        }
+    }
+    let fallback = profiles.first().map(|p| p.id).unwrap_or(1);
+    let _ = db.set_pref("active_profile_id".into(), fallback.to_string());
+    fallback
+}
+
+fn load_profile_prefs(db: &SqliteStore, profile_id: i64) -> LoadedProfilePrefs {
+    let play_actions: PlayActionPrefs = db
+        .get_profile_pref(profile_id, "play_actions_json")
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let target_lufs = db
+        .get_profile_pref(profile_id, "volume_leveling_target_lufs")
+        .ok()
+        .flatten()
+        .and_then(|s| s.parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(-30.0, -5.0))
+        .unwrap_or(-14.0);
+    let volume_leveling = db
+        .get_profile_pref(profile_id, "volume_leveling_mode")
+        .ok()
+        .flatten()
+        .map(|s| match s.as_str() {
+            "track" => VolumeLevelingMode::Track,
+            "album" => VolumeLevelingMode::Album,
+            "auto" => VolumeLevelingMode::Auto,
+            _ => VolumeLevelingMode::Off,
+        })
+        .map(|mode| VolumeLevelingConfig { mode, target_lufs })
+        .unwrap_or(VolumeLevelingConfig {
+            target_lufs,
+            ..Default::default()
+        });
+    let crossfade_secs = db
+        .get_profile_pref(profile_id, "crossfade_secs")
+        .ok()
+        .flatten()
+        .and_then(|s| s.parse::<f32>().ok())
+        .unwrap_or(0.0);
+    let dsp_config: DspConfig = db
+        .get_profile_pref(profile_id, "dsp_config_json")
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let local_radio_enabled = db
+        .get_profile_pref(profile_id, "local_radio_enabled")
+        .ok()
+        .flatten()
+        .is_some_and(|s| s == "1" || s == "true");
+    let ui_prefs: UiPrefs = db
+        .get_profile_pref(profile_id, "ui_prefs_json")
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let shortcuts: Vec<ShortcutBinding> = db
+        .get_profile_pref(profile_id, "keybindings_json")
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .filter(|v: &Vec<ShortcutBinding>| !v.is_empty())
+        .unwrap_or_else(default_shortcuts);
+    LoadedProfilePrefs {
+        play_actions,
+        volume_leveling,
+        crossfade_secs,
+        dsp_config,
+        local_radio_enabled,
+        ui_prefs,
+        shortcuts,
+    }
 }
 
 fn build_user_state_from_db(
@@ -3776,6 +3905,255 @@ mod tests {
                 }
             }
             assert!(saw_shuffle, "PlayShuffled should enable shuffle on QueueSnapshot");
+            handle.shutdown_and_flush();
+        }
+
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn profile_prefs_isolation_rename_delete_and_smart_playlist_refresh() {
+        use retrono_core::{FocusQuery, PlayAction, ThemeMode};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let data_dir = std::env::temp_dir().join(format!("retrono_profile_prefs_{nanos}"));
+
+        {
+            let handle = start_embedded_in(data_dir.clone());
+            // Customize Default profile (id 1).
+            let default_ui = UiPrefs {
+                theme_mode: ThemeMode::Light,
+                sidebar_collapsed: Some(true),
+            };
+            let default_pa = PlayActionPrefs {
+                album: PlayAction::AddToQueue,
+                track: PlayAction::PlayNext,
+                artist: PlayAction::Shuffle,
+            };
+            let mut default_dsp = DspConfig::default();
+            default_dsp.enabled = true;
+            default_dsp.headroom.gain_db = -4.5;
+            handle
+                .cmd_tx
+                .send(CoreCommand::SetUiPrefs(default_ui))
+                .unwrap();
+            handle
+                .cmd_tx
+                .send(CoreCommand::SetPlayActions(default_pa))
+                .unwrap();
+            handle
+                .cmd_tx
+                .send(CoreCommand::SetCrossfadeSecs(5.0))
+                .unwrap();
+            handle
+                .cmd_tx
+                .send(CoreCommand::SetDspConfig(default_dsp.clone()))
+                .unwrap();
+            handle
+                .cmd_tx
+                .send(CoreCommand::ToggleLocalRadio)
+                .unwrap();
+            handle
+                .cmd_tx
+                .send(CoreCommand::SaveSmartPlaylist {
+                    name: "Default Smart".into(),
+                    focus: FocusQuery::default(),
+                })
+                .unwrap();
+
+            // Create "Studio" profile: should flush dirty DSP to Default and emit fresh defaults.
+            handle
+                .cmd_tx
+                .send(CoreCommand::CreateProfile("Studio".into()))
+                .unwrap();
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut studio_id = None;
+            let mut studio_graph_fresh = false;
+            let mut studio_ui_fresh = false;
+            let mut studio_q_fresh = false;
+            let mut studio_dsp_fresh = false;
+            let mut studio_kb_seen = false;
+            while Instant::now() < deadline {
+                match handle.evt_rx.recv_timeout(Duration::from_millis(100)) {
+                    Ok(CoreEvent::UserStateUpdated(us)) => {
+                        if let Some(p) = us.profiles.iter().find(|p| p.name == "Studio") {
+                            if us.active_profile_id == p.id {
+                                studio_id = Some(p.id);
+                            }
+                        }
+                    }
+                    Ok(CoreEvent::GraphStateUpdated(gs)) if studio_id.is_some() => {
+                        if gs.smart_playlists.is_empty() && !gs.local_radio_enabled {
+                            studio_graph_fresh = true;
+                        }
+                    }
+                    Ok(CoreEvent::UiPrefsUpdated(ui)) if studio_id.is_some() => {
+                        if ui == UiPrefs::default() {
+                            studio_ui_fresh = true;
+                        }
+                    }
+                    Ok(CoreEvent::QueueUpdated(q)) if studio_id.is_some() => {
+                        if q.crossfade_secs.abs() < 0.01 {
+                            studio_q_fresh = true;
+                        }
+                    }
+                    Ok(CoreEvent::DspConfigUpdated { config, .. }) if studio_id.is_some() => {
+                        if !config.enabled {
+                            studio_dsp_fresh = true;
+                        }
+                    }
+                    Ok(CoreEvent::ShortcutsUpdated(_)) if studio_id.is_some() => {
+                        studio_kb_seen = true;
+                    }
+                    _ => {}
+                }
+                if studio_id.is_some()
+                    && studio_graph_fresh
+                    && studio_ui_fresh
+                    && studio_q_fresh
+                    && studio_dsp_fresh
+                    && studio_kb_seen
+                {
+                    break;
+                }
+            }
+            let studio_id = studio_id.expect("Studio profile should be created and active");
+            assert!(studio_graph_fresh, "GraphStateUpdated should clear Smart Playlists & Auto-Radio");
+            assert!(studio_ui_fresh, "UiPrefsUpdated should reset to defaults on new profile");
+            assert!(studio_q_fresh, "QueueUpdated should reset crossfade on new profile");
+            assert!(studio_dsp_fresh, "DspConfigUpdated should reset DSP on new profile");
+            assert!(studio_kb_seen, "ShortcutsUpdated should be emitted on new profile");
+
+            // Give Studio distinct settings and a Smart Playlist.
+            handle
+                .cmd_tx
+                .send(CoreCommand::SetCrossfadeSecs(8.0))
+                .unwrap();
+            handle
+                .cmd_tx
+                .send(CoreCommand::SaveSmartPlaylist {
+                    name: "Studio Smart".into(),
+                    focus: FocusQuery::default(),
+                })
+                .unwrap();
+
+            // Switch back to Default (id 1): Default's prefs and Smart Playlist return intact.
+            handle.cmd_tx.send(CoreCommand::SwitchProfile(1)).unwrap();
+            let d2 = Instant::now() + Duration::from_secs(5);
+            let mut back_user = false;
+            let mut back_graph = false;
+            let mut back_ui = false;
+            let mut back_q = false;
+            let mut back_dsp = false;
+            while Instant::now() < d2 {
+                match handle.evt_rx.recv_timeout(Duration::from_millis(100)) {
+                    Ok(CoreEvent::UserStateUpdated(us)) if us.active_profile_id == 1 => {
+                        if us.play_actions == default_pa {
+                            back_user = true;
+                        }
+                    }
+                    Ok(CoreEvent::GraphStateUpdated(gs))
+                        if gs.local_radio_enabled
+                            && gs.smart_playlists.iter().any(|s| s.name == "Default Smart")
+                            && !gs.smart_playlists.iter().any(|s| s.name == "Studio Smart") =>
+                    {
+                        back_graph = true;
+                    }
+                    Ok(CoreEvent::UiPrefsUpdated(ui)) if ui == default_ui => {
+                        back_ui = true;
+                    }
+                    Ok(CoreEvent::QueueUpdated(q)) if (q.crossfade_secs - 5.0).abs() < 0.01 => {
+                        back_q = true;
+                    }
+                    Ok(CoreEvent::DspConfigUpdated { config, .. })
+                        if config.enabled && (config.headroom.gain_db - (-4.5)).abs() < 0.01 =>
+                    {
+                        back_dsp = true;
+                    }
+                    _ => {}
+                }
+                if back_user && back_graph && back_ui && back_q && back_dsp {
+                    break;
+                }
+            }
+            assert!(back_user && back_graph && back_ui && back_q && back_dsp);
+
+            // Rename Studio -> Headphones, switch to it, then delete it (should fall back to 1).
+            handle
+                .cmd_tx
+                .send(CoreCommand::RenameProfile {
+                    id: studio_id,
+                    name: "Headphones".into(),
+                })
+                .unwrap();
+            let d3 = Instant::now() + Duration::from_secs(5);
+            let mut saw_rename = false;
+            while Instant::now() < d3 {
+                if let Ok(CoreEvent::UserStateUpdated(us)) =
+                    handle.evt_rx.recv_timeout(Duration::from_millis(100))
+                {
+                    if us.profiles.iter().any(|p| p.id == studio_id && p.name == "Headphones") {
+                        saw_rename = true;
+                        break;
+                    }
+                }
+            }
+            assert!(saw_rename, "RenameProfile should update profile name");
+
+            handle
+                .cmd_tx
+                .send(CoreCommand::SwitchProfile(studio_id))
+                .unwrap();
+            handle
+                .cmd_tx
+                .send(CoreCommand::DeleteProfile(studio_id))
+                .unwrap();
+            let d4 = Instant::now() + Duration::from_secs(5);
+            let mut fell_back = false;
+            while Instant::now() < d4 {
+                if let Ok(CoreEvent::UserStateUpdated(us)) =
+                    handle.evt_rx.recv_timeout(Duration::from_millis(100))
+                {
+                    if us.profiles.len() == 1 && us.active_profile_id == 1 {
+                        fell_back = true;
+                        break;
+                    }
+                }
+            }
+            assert!(fell_back, "deleting active profile should fall back to profile 1");
+
+            // Attempt deleting the last remaining profile -> error.
+            handle.cmd_tx.send(CoreCommand::DeleteProfile(1)).unwrap();
+            let d5 = Instant::now() + Duration::from_secs(5);
+            let mut saw_last_err = false;
+            while Instant::now() < d5 {
+                if let Ok(CoreEvent::Error(e)) =
+                    handle.evt_rx.recv_timeout(Duration::from_millis(100))
+                {
+                    if e.contains("last remaining profile") {
+                        saw_last_err = true;
+                        break;
+                    }
+                }
+            }
+            assert!(saw_last_err, "deleting last profile should emit an error");
+            handle.shutdown_and_flush();
+        }
+
+        // Restart: active profile (1) and its UiPrefs persist on Frame 0.
+        {
+            let handle = start_embedded_in(data_dir.clone());
+            assert_eq!(
+                handle.initial_ui_prefs,
+                UiPrefs {
+                    theme_mode: ThemeMode::Light,
+                    sidebar_collapsed: Some(true),
+                }
+            );
             handle.shutdown_and_flush();
         }
 

@@ -1147,6 +1147,36 @@ pub fn get_pref(conn: &Connection, key: &str) -> CoreResult<Option<String>> {
     .map_err(db_err)
 }
 
+pub fn list_profiles(conn: &Connection) -> CoreResult<Vec<Profile>> {
+    let mut stmt = conn
+        .prepare("SELECT id, name, created_at FROM profiles ORDER BY id ASC")
+        .map_err(db_err)?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(Profile {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                created_at: r.get(2)?,
+            })
+        })
+        .map_err(db_err)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(db_err)
+}
+
+pub fn get_profile_pref(
+    conn: &Connection,
+    profile_id: i64,
+    key: &str,
+) -> CoreResult<Option<String>> {
+    conn.query_row(
+        "SELECT value FROM profile_prefs WHERE profile_id = ?1 AND key = ?2",
+        params![profile_id, key],
+        |r| r.get(0),
+    )
+    .optional()
+    .map_err(db_err)
+}
+
 pub fn user_state_snapshot(
     conn: &Connection,
     active_profile_id: i64,

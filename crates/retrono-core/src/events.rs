@@ -79,6 +79,11 @@ pub enum CoreCommand {
     AnalyzeTrack(PathBuf),
     CreateProfile(String),
     SwitchProfile(i64),
+    RenameProfile {
+        id: i64,
+        name: String,
+    },
+    DeleteProfile(i64),
     AddListenLater {
         entity_type: String,
         entity_id: i64,

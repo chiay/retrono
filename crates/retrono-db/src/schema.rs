@@ -62,7 +62,62 @@ pub fn migrate(conn: &Connection) -> CoreResult<()> {
     if version < 8 {
         migrate_v8(conn)?;
     }
+    if version < 9 {
+        migrate_v9(conn)?;
+    }
     Ok(())
+}
+
+fn migrate_v9(conn: &Connection) -> CoreResult<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS profile_prefs (
+            profile_id INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+            key TEXT NOT NULL,
+            value TEXT NOT NULL,
+            PRIMARY KEY (profile_id, key)
+        );",
+    )
+    .map_err(db_err)?;
+
+    let active_id: Option<i64> = conn
+        .query_row(
+            "SELECT p.id
+             FROM kv_prefs k
+             JOIN profiles p ON p.id = CAST(k.value AS INTEGER)
+             WHERE k.key = 'active_profile_id'
+             LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .ok()
+        .or_else(|| {
+            conn.query_row("SELECT MIN(id) FROM profiles", [], |r| r.get::<_, Option<i64>>(0))
+                .ok()
+                .flatten()
+        });
+
+    if let Some(pid) = active_id {
+        conn.execute(
+            "INSERT OR IGNORE INTO profile_prefs (profile_id, key, value)
+             SELECT ?1, key, value
+             FROM kv_prefs
+             WHERE key IN (
+                 'play_actions_json',
+                 'volume_leveling_mode',
+                 'volume_leveling_target_lufs',
+                 'crossfade_secs',
+                 'dsp_config_json',
+                 'local_radio_enabled',
+                 'ui_prefs_json',
+                 'keybindings_json'
+             )",
+            [pid],
+        )
+        .map_err(db_err)?;
+    }
+
+    conn.execute_batch("PRAGMA user_version = 9;")
+        .map_err(db_err)
 }
 
 fn migrate_v8(conn: &Connection) -> CoreResult<()> {
