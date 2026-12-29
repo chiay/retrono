@@ -811,6 +811,8 @@ impl ShellView {
                                 processing_speed,
                                 clipping,
                             } => {
+                                let prev_spd = view.playback.signal_path.processing_speed;
+                                let prev_clip = view.playback.signal_path.clipping;
                                 view.playback.position_secs = position_secs;
                                 view.playback.signal_path.processing_speed = processing_speed;
                                 view.playback.signal_path.clipping = clipping;
@@ -837,7 +839,8 @@ impl ShellView {
                                         cx.notify();
                                     });
                                 }
-                                notify_shell = false;
+                                notify_shell = view.popover == ActivePopover::SignalPath
+                                    && (prev_spd != processing_speed || prev_clip != clipping);
                             }
                             CoreEvent::StatsUpdated(stats) => {
                                 view.library.stats = stats;
@@ -1372,7 +1375,15 @@ impl ShellView {
             self.focus_handle.focus(window, cx);
             return;
         }
-        if let Some(act) = self.rebinding_action.take() {
+        if let Some(act) = self.rebinding_action {
+            let key_lower = ks.key.to_ascii_lowercase();
+            if matches!(
+                key_lower.as_str(),
+                "shift" | "control" | "alt" | "super" | "meta"
+            ) {
+                return;
+            }
+            self.rebinding_action = None;
             let next_binding = KeyBinding::new(
                 &ks.key,
                 ks.modifiers.control,
@@ -1380,8 +1391,31 @@ impl ShellView {
                 ks.modifiers.shift,
                 ks.modifiers.platform,
             );
+            if let Some(conflict) = self.shortcuts.iter().find(|s| {
+                s.action != act
+                    && s.binding.key.eq_ignore_ascii_case(&next_binding.key)
+                    && s.binding.ctrl == next_binding.ctrl
+                    && s.binding.alt == next_binding.alt
+                    && s.binding.shift == next_binding.shift
+                    && s.binding.meta == next_binding.meta
+            }) {
+                self.last_error = Some(format!(
+                    "Shortcut '{}' is already assigned to {}",
+                    next_binding.display_label(),
+                    conflict.action.label()
+                ));
+                cx.notify();
+                return;
+            }
             if let Some(slot) = self.shortcuts.iter_mut().find(|s| s.action == act) {
                 slot.binding = next_binding;
+            }
+            if self
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.starts_with("Shortcut '"))
+            {
+                self.last_error = None;
             }
             self.send_cmd(CoreCommand::SetShortcuts(self.shortcuts.clone()));
             cx.notify();
@@ -1414,17 +1448,25 @@ impl ShellView {
                 inp.update(cx, |s, cx| s.focus(window, cx));
             }
             ShortcutAction::FilterView => {
-                self.focus_open = !self.focus_open;
-                cx.notify();
+                if matches!(self.route, Route::Albums | Route::Tracks) {
+                    self.focus_open = !self.focus_open;
+                    cx.notify();
+                } else {
+                    self.focus_open = true;
+                    self.navigate(Route::Albums, cx);
+                }
             }
             ShortcutAction::ToggleQueue => self.toggle_popover(ActivePopover::Queue, cx),
             ShortcutAction::ToggleNowPlaying => {
-                let target = if self.route == Route::NowPlaying {
-                    Route::Home
+                if self.route == Route::NowPlaying {
+                    if !self.back_stack.is_empty() {
+                        self.go_back(cx);
+                    } else {
+                        self.navigate(Route::Home, cx);
+                    }
                 } else {
-                    Route::NowPlaying
-                };
-                self.navigate(target, cx);
+                    self.navigate(Route::NowPlaying, cx);
+                }
             }
             ShortcutAction::NavBack => self.go_back(cx),
             ShortcutAction::NavForward => self.go_forward(cx),
@@ -2944,6 +2986,9 @@ impl Render for ShellView {
                             .overflow_hidden()
                             .pr_3()
                             .gap_3()
+                            .when(cfg!(target_os = "windows") && !window.is_maximized(), |el| {
+                                el.pt(px(3.0))
+                            })
                             .child(
                                 div()
                                     .flex()

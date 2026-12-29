@@ -402,6 +402,47 @@ impl AudioEngine {
         ));
     }
 
+    pub fn play(&mut self) -> PlaybackState {
+        if self.pipeline.as_ref().is_some_and(|p| p.is_finished()) {
+            self.pipeline = None;
+        }
+        if let Some(pipeline) = &self.pipeline {
+            let snap = pipeline.snapshot();
+            if snap.playing {
+                return snap;
+            }
+            if pipeline.send(EngineCtrl::Resume) {
+                return pipeline.snapshot();
+            }
+            self.pipeline = None;
+        }
+        if let Some(path) = self
+            .current_path
+            .clone()
+            .filter(|p| !p.to_str().is_some_and(|s| s.starts_with("radio://")))
+        {
+            self.start_track(path);
+        }
+        self.state()
+    }
+
+    pub fn pause(&mut self) -> PlaybackState {
+        if self.pipeline.as_ref().is_some_and(|p| p.is_finished()) {
+            self.pipeline = None;
+        }
+        if let Some(pipeline) = &self.pipeline {
+            let snap = pipeline.snapshot();
+            if !snap.playing {
+                return snap;
+            }
+            if pipeline.send(EngineCtrl::Pause) {
+                return pipeline.snapshot();
+            }
+            self.pipeline = None;
+        }
+        self.state()
+    }
+
     pub fn toggle_play_pause(&mut self) -> PlaybackState {
         if self.pipeline.as_ref().is_some_and(|p| p.is_finished()) {
             self.pipeline = None;
@@ -959,5 +1000,43 @@ mod tests {
 
         engine.stop();
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn explicit_play_and_pause_are_idempotent() {
+        let path = temp_wav_path("play_pause_idemp");
+        write_test_wav(&path, 44_100 * 7, 1000);
+
+        let stats = Arc::new(MockStats::default());
+        let stats_fac = stats.clone();
+        let factory: BackendFactory = Arc::new(move || {
+            Box::new(SlowMockBackend {
+                stats: stats_fac.clone(),
+                write_delay: Duration::from_millis(5),
+                max_frames_per_write: 1024,
+            })
+        });
+        let on_update: Arc<dyn Fn(PlaybackState) + Send + Sync> = Arc::new(|_| {});
+        let mut engine = AudioEngine::with_backend_factory(factory, on_update);
+
+        engine.open_files(vec![path.clone()]);
+        assert!(wait_until(Duration::from_secs(2), || {
+            stats.frames_written.load(Ordering::Acquire) >= 1024
+        }));
+
+        // Calling play() while already playing must keep playing.
+        assert!(engine.play().playing);
+        assert!(engine.play().playing);
+
+        // Calling pause() twice must stay paused, never toggling back to play.
+        assert!(!engine.pause().playing);
+        assert!(!engine.pause().playing);
+
+        // Calling play() twice from paused must resume and stay playing.
+        assert!(engine.play().playing);
+        assert!(engine.play().playing);
+
+        engine.stop();
+        let _ = std::fs::remove_file(path);
     }
 }

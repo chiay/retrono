@@ -1477,6 +1477,18 @@ impl CoreRuntime {
                 *self.play_actions.lock().unwrap() = prefs;
                 self.emit_user_state();
             }
+            CoreCommand::Play => {
+                let mut state = self.audio.play();
+                self.meta_resolver.enrich(&mut state);
+                self.last_full_playback_key = Some(playback_key(&state));
+                self.emit(CoreEvent::PlaybackUpdated(state));
+            }
+            CoreCommand::Pause => {
+                let mut state = self.audio.pause();
+                self.meta_resolver.enrich(&mut state);
+                self.last_full_playback_key = Some(playback_key(&state));
+                self.emit(CoreEvent::PlaybackUpdated(state));
+            }
             CoreCommand::TogglePlayPause => {
                 let mut state = self.audio.toggle_play_pause();
                 self.meta_resolver.enrich(&mut state);

@@ -42,9 +42,9 @@ impl OsMediaControls {
                 let attach_ok = mc
                     .attach(move |event: MediaControlEvent| {
                         let cmd = match event {
-                            MediaControlEvent::Play | MediaControlEvent::Pause | MediaControlEvent::Toggle => {
-                                Some(CoreCommand::TogglePlayPause)
-                            }
+                            MediaControlEvent::Play => Some(CoreCommand::Play),
+                            MediaControlEvent::Pause => Some(CoreCommand::Pause),
+                            MediaControlEvent::Toggle => Some(CoreCommand::TogglePlayPause),
                             MediaControlEvent::Next => Some(CoreCommand::NextTrack),
                             MediaControlEvent::Previous => Some(CoreCommand::PrevTrack),
                             MediaControlEvent::Stop => Some(CoreCommand::Stop),

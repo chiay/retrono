@@ -32,6 +32,8 @@ pub enum CoreCommand {
         paths: Arc<[PathBuf]>,
         start_index: Option<usize>,
     },
+    Play,
+    Pause,
     TogglePlayPause,
     Stop,
     Seek(f64),
