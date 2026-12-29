@@ -11,7 +11,7 @@ use gpui_kit::{
     prelude::FluentBuilder,
     *,
 };
-use retrono_core::{AlbumDetail, AlbumIdentificationCandidate, TagSummary, TrackTagEdit};
+use retrono_core::{AlbumDetail, AlbumIdentificationCandidate, PlayAction, TagSummary, TrackTagEdit};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -32,6 +32,9 @@ pub fn render_album_detail(
     tag_editor: TagEditorInputs<'_>,
     layout: LayoutMetrics,
     palette: Palette,
+    default_play_action: PlayAction,
+    on_default_play: impl Fn(Arc<[PathBuf]>, &mut Window, &mut App) + 'static,
+    on_play_now: impl Fn(Arc<[PathBuf]>, &mut Window, &mut App) + 'static,
     on_play: impl Fn(Arc<[PathBuf]>, usize, &mut Window, &mut App) + Clone + 'static,
     on_play_next: impl Fn(Vec<PathBuf>, &mut Window, &mut App) + 'static,
     on_add_queue: impl Fn(Vec<PathBuf>, &mut Window, &mut App) + 'static,
@@ -54,11 +57,17 @@ pub fn render_album_detail(
 
     let all_paths_vec: Vec<PathBuf> = detail.tracks.iter().map(|t| t.path.clone()).collect();
     let all_paths: Arc<[PathBuf]> = Arc::from(all_paths_vec.as_slice());
-    let play_all_paths = all_paths.clone();
+    let play_default_paths = all_paths.clone();
+    let play_now_paths = all_paths.clone();
     let next_paths = all_paths_vec.clone();
     let add_q_paths = all_paths_vec;
     let ll_album_id = album.id;
-    let cb_play_all = on_play.clone();
+    let primary_icon = match default_play_action {
+        PlayAction::PlayNow => IconName::Play,
+        PlayAction::PlayNext => IconName::ListPlus,
+        PlayAction::AddToQueue => IconName::Plus,
+        PlayAction::Shuffle => IconName::Shuffle,
+    };
 
     let mut versions_bar = div().flex().flex_wrap().items_center().gap_2();
     if detail.versions.len() > 1 {
@@ -423,61 +432,91 @@ pub fn render_album_detail(
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(rgb(0xFFFFFF))
                                         .on_click(move |_, w, cx| {
-                                            if !play_all_paths.is_empty() {
-                                                cb_play_all(play_all_paths.clone(), 0, w, cx);
+                                            if !play_default_paths.is_empty() {
+                                                on_default_play(play_default_paths.clone(), w, cx);
                                             }
                                         })
-                                        .child(icon(IconName::Play, 14.0, rgb(0xFFFFFF)))
-                                        .child("Play Now"),
+                                        .child(icon(primary_icon, 14.0, rgb(0xFFFFFF)))
+                                        .child(default_play_action.label()),
                                 )
-                                .child(
-                                    div()
-                                        .id("ad-play-next")
-                                        .flex()
-                                        .items_center()
-                                        .gap_1p5()
-                                        .px_3()
-                                        .py_2()
-                                        .rounded_full()
-                                        .cursor_pointer()
-                                        .bg(palette.bg_surface)
-                                        .border_1()
-                                        .border_color(palette.border_subtle)
-                                        .text_xs()
-                                        .text_color(palette.text_primary)
-                                        .hover(|s| s.bg(palette.bg_hover))
-                                        .on_click(move |_, w, cx| {
-                                            if !next_paths.is_empty() {
-                                                on_play_next(next_paths.clone(), w, cx);
-                                            }
-                                        })
-                                        .child(icon(IconName::ListPlus, 14.0, palette.text_primary))
-                                        .child("Play Next"),
-                                )
-                                .child(
-                                    div()
-                                        .id("ad-add-queue")
-                                        .flex()
-                                        .items_center()
-                                        .gap_1p5()
-                                        .px_3()
-                                        .py_2()
-                                        .rounded_full()
-                                        .cursor_pointer()
-                                        .bg(palette.bg_surface)
-                                        .border_1()
-                                        .border_color(palette.border_subtle)
-                                        .text_xs()
-                                        .text_color(palette.text_primary)
-                                        .hover(|s| s.bg(palette.bg_hover))
-                                        .on_click(move |_, w, cx| {
-                                            if !add_q_paths.is_empty() {
-                                                on_add_queue(add_q_paths.clone(), w, cx);
-                                            }
-                                        })
-                                        .child(icon(IconName::Plus, 14.0, palette.text_primary))
-                                        .child("Add to Queue"),
-                                )
+                                .when(default_play_action != PlayAction::PlayNow, |el| {
+                                    el.child(
+                                        div()
+                                            .id("ad-play-now")
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .px_3()
+                                            .py_2()
+                                            .rounded_full()
+                                            .cursor_pointer()
+                                            .bg(palette.bg_surface)
+                                            .border_1()
+                                            .border_color(palette.border_subtle)
+                                            .text_xs()
+                                            .text_color(palette.text_primary)
+                                            .hover(|s| s.bg(palette.bg_hover))
+                                            .on_click(move |_, w, cx| {
+                                                if !play_now_paths.is_empty() {
+                                                    on_play_now(play_now_paths.clone(), w, cx);
+                                                }
+                                            })
+                                            .child(icon(IconName::Play, 14.0, palette.text_primary))
+                                            .child("Play Now"),
+                                    )
+                                })
+                                .when(default_play_action != PlayAction::PlayNext, |el| {
+                                    el.child(
+                                        div()
+                                            .id("ad-play-next")
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .px_3()
+                                            .py_2()
+                                            .rounded_full()
+                                            .cursor_pointer()
+                                            .bg(palette.bg_surface)
+                                            .border_1()
+                                            .border_color(palette.border_subtle)
+                                            .text_xs()
+                                            .text_color(palette.text_primary)
+                                            .hover(|s| s.bg(palette.bg_hover))
+                                            .on_click(move |_, w, cx| {
+                                                if !next_paths.is_empty() {
+                                                    on_play_next(next_paths.clone(), w, cx);
+                                                }
+                                            })
+                                            .child(icon(IconName::ListPlus, 14.0, palette.text_primary))
+                                            .child("Play Next"),
+                                    )
+                                })
+                                .when(default_play_action != PlayAction::AddToQueue, |el| {
+                                    el.child(
+                                        div()
+                                            .id("ad-add-queue")
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .px_3()
+                                            .py_2()
+                                            .rounded_full()
+                                            .cursor_pointer()
+                                            .bg(palette.bg_surface)
+                                            .border_1()
+                                            .border_color(palette.border_subtle)
+                                            .text_xs()
+                                            .text_color(palette.text_primary)
+                                            .hover(|s| s.bg(palette.bg_hover))
+                                            .on_click(move |_, w, cx| {
+                                                if !add_q_paths.is_empty() {
+                                                    on_add_queue(add_q_paths.clone(), w, cx);
+                                                }
+                                            })
+                                            .child(icon(IconName::Plus, 14.0, palette.text_primary))
+                                            .child("Add to Queue"),
+                                    )
+                                })
                                 .child(
                                     div()
                                         .id("ad-listen-later")

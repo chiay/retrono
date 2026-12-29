@@ -144,6 +144,42 @@ impl AudioEngine {
         self.start_track(first.clone());
     }
 
+    pub fn open_shuffled(&mut self, paths: &[PathBuf], start_index: Option<usize>) {
+        if paths.is_empty() {
+            return;
+        }
+        let (first, mut deque, mut orig) = if let Some(idx) = start_index.filter(|&i| i < paths.len()) {
+            let first = paths[idx].clone();
+            let rest: VecDeque<PathBuf> = paths[..idx]
+                .iter()
+                .chain(paths[idx + 1..].iter())
+                .cloned()
+                .collect();
+            let orig = rest.clone();
+            (first, rest, orig)
+        } else {
+            let deque: VecDeque<PathBuf> = paths.iter().cloned().collect();
+            let orig = deque.clone();
+            (PathBuf::new(), deque, orig)
+        };
+        shuffle_deque(&mut deque);
+        let start_track = if start_index.is_some_and(|i| i < paths.len()) {
+            first
+        } else {
+            let Some(picked) = deque.pop_front() else {
+                return;
+            };
+            if let Some(pos) = orig.iter().position(|p| p == &picked) {
+                orig.remove(pos);
+            }
+            picked
+        };
+        self.shuffle = true;
+        self.queue = deque;
+        self.unshuffled_queue = Some(orig);
+        self.start_track(start_track);
+    }
+
     pub fn queue_next(&mut self, path: PathBuf) {
         self.queue.push_back(path.clone());
         if let Some(pipeline) = &self.pipeline {
@@ -874,5 +910,54 @@ mod tests {
 
         engine.stop();
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn open_shuffled_populates_queue_and_enables_shuffle() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("retrono_open_shuf_{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths: Vec<PathBuf> = (0..4)
+            .map(|i| {
+                let p = dir.join(format!("t{i}.wav"));
+                write_test_wav(&p, 4410, 100);
+                p
+            })
+            .collect();
+
+        let stats = Arc::new(MockStats::default());
+        let stats_fac = stats.clone();
+        let factory: BackendFactory = Arc::new(move || {
+            Box::new(SlowMockBackend {
+                stats: stats_fac.clone(),
+                write_delay: Duration::ZERO,
+                max_frames_per_write: 4096,
+            })
+        });
+        let on_update: Arc<dyn Fn(PlaybackState) + Send + Sync> = Arc::new(|_| {});
+        let mut engine = AudioEngine::with_backend_factory(factory, on_update);
+
+        engine.open_shuffled(&paths, None);
+        assert!(engine.shuffle);
+        let (_, cur, up) = engine.queue_paths();
+        let mut all_seen: Vec<PathBuf> = cur.into_iter().chain(up).collect();
+        all_seen.sort();
+        let mut expected = paths.clone();
+        expected.sort();
+        assert_eq!(all_seen, expected);
+
+        engine.open_shuffled(&paths, Some(1));
+        assert!(engine.shuffle);
+        let (_, cur2, up2) = engine.queue_paths();
+        assert_eq!(cur2.as_ref(), Some(&paths[1]));
+        let mut all_seen2: Vec<PathBuf> = cur2.into_iter().chain(up2).collect();
+        all_seen2.sort();
+        assert_eq!(all_seen2, expected);
+
+        engine.stop();
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

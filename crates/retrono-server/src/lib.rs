@@ -274,7 +274,7 @@ struct CoreRuntime {
     library: LibraryManager,
     meta_resolver: TrackMetaResolver,
     active_profile_id: i64,
-    play_actions: PlayActionPrefs,
+    play_actions: Arc<Mutex<PlayActionPrefs>>,
     volume_leveling: VolumeLevelingConfig,
     volume_leveling_shared: Arc<Mutex<VolumeLevelingConfig>>,
     dsp_config: DspConfig,
@@ -323,7 +323,14 @@ impl CoreRuntime {
             .flatten()
             .and_then(|s| s.parse::<i64>().ok())
             .unwrap_or(1);
-        let play_actions = PlayActionPrefs::default();
+        let play_actions: PlayActionPrefs = library
+            .db()
+            .get_pref("play_actions_json")
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        let play_actions = Arc::new(Mutex::new(play_actions));
         let target_lufs = library
             .db()
             .get_pref("volume_leveling_target_lufs")
@@ -917,10 +924,11 @@ impl CoreRuntime {
     }
 
     fn emit_user_state(&self) {
+        let play_actions = *self.play_actions.lock().unwrap();
         if let Ok(us) = self
             .library
             .db()
-            .user_state_snapshot(self.active_profile_id, self.play_actions)
+            .user_state_snapshot(self.active_profile_id, play_actions)
         {
             let _ = self.evt_tx.send(CoreEvent::UserStateUpdated(us));
         }
@@ -1302,6 +1310,13 @@ impl CoreRuntime {
                     self.emit_queue();
                 }
             }
+            CoreCommand::PlayShuffled { paths, start_index } => {
+                if !paths.is_empty() {
+                    self.cancel_radio();
+                    self.audio.open_shuffled(&paths, start_index);
+                    self.emit_queue();
+                }
+            }
             CoreCommand::QueuePlayNext(paths) => {
                 self.audio.play_next(paths);
                 self.emit_queue();
@@ -1456,7 +1471,10 @@ impl CoreRuntime {
                 self.emit_user_state();
             }
             CoreCommand::SetPlayActions(prefs) => {
-                self.play_actions = prefs;
+                if let Ok(json) = serde_json::to_string(&prefs) {
+                    let _ = self.library.db().set_pref("play_actions_json".into(), json);
+                }
+                *self.play_actions.lock().unwrap() = prefs;
                 self.emit_user_state();
             }
             CoreCommand::TogglePlayPause => {
@@ -1973,14 +1991,21 @@ impl CoreRuntime {
                 let profile_id = self.active_profile_id;
                 let local_radio = self.local_radio_enabled;
                 let meta_settings = self.metadata_settings.clone();
-                let play_actions = self.play_actions.clone();
+                let play_actions_shared = self.play_actions.clone();
                 tokio::task::spawn_blocking(move || match db.restore_from(src.clone()) {
                     Ok(()) => {
                         let _ = tx.send(CoreEvent::RestoreCompleted(src));
                         if let Ok(snap) = db.snapshot() {
                             let _ = tx.send(CoreEvent::LibraryUpdated(snap));
                         }
-                        let us = build_user_state_from_db(&db, profile_id, play_actions);
+                        let restored_play_actions: PlayActionPrefs = db
+                            .get_pref("play_actions_json")
+                            .ok()
+                            .flatten()
+                            .and_then(|s| serde_json::from_str(&s).ok())
+                            .unwrap_or_default();
+                        *play_actions_shared.lock().unwrap() = restored_play_actions;
+                        let us = build_user_state_from_db(&db, profile_id, restored_play_actions);
                         let _ = tx.send(CoreEvent::UserStateUpdated(us));
                         let gs = build_graph_state_from_db(&db, profile_id, local_radio, meta_settings);
                         let _ = tx.send(CoreEvent::GraphStateUpdated(gs));
@@ -2644,7 +2669,7 @@ fn start_with_config(cfg: ServerConfig) -> CoreResult<HeadlessServer> {
                     let profile_id = core.active_profile_id;
                     let local_radio = core.local_radio_enabled;
                     let meta_settings = core.metadata_settings.clone();
-                    let play_actions = core.play_actions.clone();
+                    let play_actions = *core.play_actions.lock().unwrap();
                     let cmd_dev = cmd_tx_c.clone();
                     tokio::task::spawn_blocking(move || {
                         let _ = cmd_dev.send(CoreCommand::RefreshDevices);
@@ -3666,6 +3691,79 @@ mod tests {
                 handle.initial_ui_prefs, expected_dark,
                 "toggled ui prefs should persist across second restart"
             );
+            handle.shutdown_and_flush();
+        }
+
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn play_actions_persist_across_restart_and_play_shuffled_works() {
+        use retrono_core::PlayAction;
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let data_dir = std::env::temp_dir().join(format!("retrono_play_actions_{nanos}"));
+        let expected = PlayActionPrefs {
+            album: PlayAction::Shuffle,
+            track: PlayAction::Shuffle,
+            artist: PlayAction::Shuffle,
+        };
+
+        {
+            let handle = start_embedded_in(data_dir.clone());
+            handle
+                .cmd_tx
+                .send(CoreCommand::SetPlayActions(expected))
+                .unwrap();
+            handle.shutdown_and_flush();
+        }
+
+        {
+            let handle = start_embedded_in(data_dir.clone());
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut restored = None;
+            while Instant::now() < deadline {
+                if let Ok(CoreEvent::UserStateUpdated(us)) =
+                    handle.evt_rx.recv_timeout(Duration::from_millis(100))
+                {
+                    restored = Some(us.play_actions);
+                    break;
+                }
+            }
+            assert_eq!(
+                restored,
+                Some(expected),
+                "play actions should persist across restart"
+            );
+
+            let dummy_paths: Arc<[PathBuf]> = Arc::from([
+                data_dir.join("a.wav"),
+                data_dir.join("b.wav"),
+                data_dir.join("c.wav"),
+            ]);
+            handle
+                .cmd_tx
+                .send(CoreCommand::PlayShuffled {
+                    paths: dummy_paths,
+                    start_index: None,
+                })
+                .unwrap();
+            let q_deadline = Instant::now() + Duration::from_secs(5);
+            let mut saw_shuffle = false;
+            while Instant::now() < q_deadline {
+                if let Ok(CoreEvent::QueueUpdated(q)) =
+                    handle.evt_rx.recv_timeout(Duration::from_millis(100))
+                {
+                    if q.shuffle {
+                        saw_shuffle = true;
+                        break;
+                    }
+                }
+            }
+            assert!(saw_shuffle, "PlayShuffled should enable shuffle on QueueSnapshot");
             handle.shutdown_and_flush();
         }
 

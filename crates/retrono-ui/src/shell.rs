@@ -49,7 +49,7 @@ use retrono_core::{
     ComposerSummary, CoreCommand, CoreEvent, DeviceInfo, DspConfig, DspPreset, DspStageKind,
     FocusFacet, FocusLogic, FocusQuery, FocusResult, FolderEntry, GenreSummary,
     GraphStateSnapshot, HistoryEntry, KeyBinding, LibraryCleanupReport, LibrarySnapshot,
-    NetworkSettings, NowPlayingEnrichment, OpraProfile, PlayActionPrefs, PlaybackState,
+    NetworkSettings, NowPlayingEnrichment, OpraProfile, PlayAction, PlayActionPrefs, PlaybackState,
     QueueSnapshot, RadioStation, Route, SearchResults, ServerStatus, ShortcutAction,
     ShortcutBinding, ThemeMode, TrackRow, TrackTagEdit, UiPrefs, UserStateSnapshot,
     VolumeLevelingConfig, WorkDetail, WorkSummary, ZonesSnapshot, default_shortcuts,
@@ -1481,6 +1481,41 @@ impl ShellView {
         let _ = self.core.cmd_tx.send(cmd);
     }
 
+    fn play_album_with_default_action(&self, paths: Arc<[PathBuf]>) {
+        match self.user_state.play_actions.album {
+            PlayAction::PlayNow => self.send_cmd(CoreCommand::PlayTracks {
+                paths,
+                start_index: 0,
+            }),
+            PlayAction::PlayNext => self.send_cmd(CoreCommand::QueuePlayNext(paths.to_vec())),
+            PlayAction::AddToQueue => self.send_cmd(CoreCommand::QueueAddEnd(paths.to_vec())),
+            PlayAction::Shuffle => self.send_cmd(CoreCommand::PlayShuffled {
+                paths,
+                start_index: None,
+            }),
+        }
+    }
+
+    fn play_track_with_default_action(&self, paths: Arc<[PathBuf]>, start_index: usize) {
+        match self.user_state.play_actions.track {
+            PlayAction::PlayNow => self.send_cmd(CoreCommand::PlayTracks { paths, start_index }),
+            PlayAction::PlayNext => {
+                if let Some(p) = paths.get(start_index) {
+                    self.send_cmd(CoreCommand::QueuePlayNext(vec![p.clone()]));
+                }
+            }
+            PlayAction::AddToQueue => {
+                if let Some(p) = paths.get(start_index) {
+                    self.send_cmd(CoreCommand::QueueAddEnd(vec![p.clone()]));
+                }
+            }
+            PlayAction::Shuffle => self.send_cmd(CoreCommand::PlayShuffled {
+                paths,
+                start_index: Some(start_index),
+            }),
+        }
+    }
+
     fn render_focus_header(&self, layout: LayoutMetrics, palette: Palette, view: WeakEntity<Self>) -> AnyElement {
         let decades = self
             .focus_result
@@ -1645,10 +1680,7 @@ impl ShellView {
                         palette,
                         move |paths, idx, _, cx| {
                             let _ = v_play.update(cx, |this, _| {
-                                this.send_cmd(CoreCommand::PlayTracks {
-                                    paths,
-                                    start_index: idx,
-                                });
+                                this.play_track_with_default_action(paths, idx);
                             });
                         },
                     ))
@@ -1708,10 +1740,7 @@ impl ShellView {
                     },
                     move |paths, idx, _, cx| {
                         let _ = v_play.update(cx, |this, _| {
-                            this.send_cmd(CoreCommand::PlayTracks {
-                                paths,
-                                start_index: idx,
-                            });
+                            this.play_track_with_default_action(paths, idx);
                         });
                     },
                 )
@@ -1753,10 +1782,7 @@ impl ShellView {
                     },
                     move |paths, idx, _, cx| {
                         let _ = v_play.update(cx, |this, _| {
-                            this.send_cmd(CoreCommand::PlayTracks {
-                                paths,
-                                start_index: idx,
-                            });
+                            this.play_track_with_default_action(paths, idx);
                         });
                     },
                 )
@@ -1829,7 +1855,9 @@ impl ShellView {
                         let _ = v_dir.update(cx, |this, _| this.send_cmd(CoreCommand::LoadFolder(dir)));
                     },
                     move |path, _, cx| {
-                        let _ = v_file.update(cx, |this, _| this.send_cmd(CoreCommand::OpenFiles(vec![path])));
+                        let _ = v_file.update(cx, |this, _| {
+                            this.play_track_with_default_action(Arc::from([path]), 0);
+                        });
                     },
                 )
                 .into_any_element()
@@ -1882,10 +1910,7 @@ impl ShellView {
                     palette,
                     move |paths, idx, _, cx| {
                         let _ = v_play.update(cx, |this, _| {
-                            this.send_cmd(CoreCommand::PlayTracks {
-                                paths,
-                                start_index: idx,
-                            });
+                            this.play_track_with_default_action(paths, idx);
                         });
                     },
                     move |_, cx| {
@@ -1899,6 +1924,8 @@ impl ShellView {
                 let Some(detail) = self.album_detail.as_ref() else {
                     return empty_state("Loading Album...", "", palette).into_any_element();
                 };
+                let v_play_def = view.clone();
+                let v_play_now = view.clone();
                 let v_play = view.clone();
                 let v_next = view.clone();
                 let v_add = view.clone();
@@ -1926,12 +1953,23 @@ impl ShellView {
                     },
                     layout,
                     palette,
-                    move |paths, idx, _, cx| {
-                        let _ = v_play.update(cx, |this, _| {
+                    self.user_state.play_actions.album,
+                    move |paths, _, cx| {
+                        let _ = v_play_def.update(cx, |this, _| {
+                            this.play_album_with_default_action(paths);
+                        });
+                    },
+                    move |paths, _, cx| {
+                        let _ = v_play_now.update(cx, |this, _| {
                             this.send_cmd(CoreCommand::PlayTracks {
                                 paths,
-                                start_index: idx,
+                                start_index: 0,
                             });
+                        });
+                    },
+                    move |paths, idx, _, cx| {
+                        let _ = v_play.update(cx, |this, _| {
+                            this.play_track_with_default_action(paths, idx);
                         });
                     },
                     move |paths, _, cx| {
@@ -2069,10 +2107,7 @@ impl ShellView {
                     },
                     move |paths, idx, _, cx| {
                         let _ = v_play.update(cx, |this, _| {
-                            this.send_cmd(CoreCommand::PlayTracks {
-                                paths,
-                                start_index: idx,
-                            });
+                            this.play_track_with_default_action(paths, idx);
                         });
                     },
                 )
@@ -2095,10 +2130,7 @@ impl ShellView {
                     },
                     move |paths, idx, _, cx| {
                         let _ = v_play.update(cx, |this, _| {
-                            this.send_cmd(CoreCommand::PlayTracks {
-                                paths,
-                                start_index: idx,
-                            });
+                            this.play_track_with_default_action(paths, idx);
                         });
                     },
                 )
@@ -2172,7 +2204,8 @@ impl ShellView {
                         let _ = v_pa.update(cx, |this, _| {
                             this.send_cmd(CoreCommand::SetPlayActions(PlayActionPrefs {
                                 album: act,
-                                ..this.user_state.play_actions
+                                track: act,
+                                artist: act,
                             }));
                         });
                     },

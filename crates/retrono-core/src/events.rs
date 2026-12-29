@@ -28,6 +28,10 @@ pub enum CoreCommand {
         paths: Arc<[PathBuf]>,
         start_index: usize,
     },
+    PlayShuffled {
+        paths: Arc<[PathBuf]>,
+        start_index: Option<usize>,
+    },
     TogglePlayPause,
     Stop,
     Seek(f64),
