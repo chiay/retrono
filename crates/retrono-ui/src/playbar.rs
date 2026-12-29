@@ -455,6 +455,12 @@ fn transport_btn(
         .child(icon(name, icon_size, color))
 }
 
+fn volume_ratio_from_x(pos_x: f32, bounds: Bounds<Pixels>) -> f32 {
+    let pad = 7.0f32;
+    let usable = (f32::from(bounds.size.width) - pad * 2.0).max(1.0);
+    ((pos_x - f32::from(bounds.origin.x) - pad) / usable).clamp(0.0, 1.0)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn render_volume_popover(
     playback: &PlaybackState,
@@ -479,8 +485,7 @@ pub fn render_volume_popover(
 
     let bounds_cell = Rc::new(Cell::new(Bounds::<Pixels>::default()));
     let b_pre = bounds_cell.clone();
-    let b_down = bounds_cell.clone();
-    let b_move = bounds_cell;
+    let b_down = bounds_cell;
 
     let accent = palette.accent_primary;
     let track_bg = palette.border_popover;
@@ -491,8 +496,8 @@ pub fn render_volume_popover(
     let cb_step_dn = on_set_volume.clone();
     let cb_step_up = on_set_volume;
     let cb_drag_down = on_drag_change.clone();
-    let cb_drag_up = on_drag_change.clone();
-    let cb_drag_out = on_drag_change;
+    let cb_drag_move_end = on_drag_change.clone();
+    let cb_drag_up = on_drag_change;
     let cb_hdr_mute = on_toggle_mute.clone();
     let cur_vol = playback.volume.clamp(0.0, 1.0);
 
@@ -501,6 +506,28 @@ pub fn render_volume_popover(
             b_pre.set(bounds);
         },
         move |bounds, _, window, _| {
+            if dragging {
+                let cb_move_win = cb_move.clone();
+                let cb_drag_end_win = cb_drag_move_end.clone();
+                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Capture {
+                        return;
+                    }
+                    if ev.pressed_button != Some(MouseButton::Left) {
+                        cb_drag_end_win(false, window, cx);
+                    } else {
+                        let r = volume_ratio_from_x(f32::from(ev.position.x), bounds);
+                        cb_move_win(r, window, cx);
+                    }
+                });
+                let cb_drag_up_win = cb_drag_up.clone();
+                window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture && ev.button == MouseButton::Left {
+                        cb_drag_up_win(false, window, cx);
+                    }
+                });
+            }
+
             let w = f32::from(bounds.size.width);
             let h = f32::from(bounds.size.height);
             if w <= 8.0 || h <= 4.0 {
@@ -548,25 +575,8 @@ pub fn render_volume_popover(
         .w(px(240.0))
         .occlude()
         .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
-        .on_mouse_move(move |ev, w, cx| {
-            if !dragging || ev.pressed_button != Some(MouseButton::Left) {
-                return;
-            }
-            let b = b_move.get();
-            let pad = 7.0f32;
-            let usable = (f32::from(b.size.width) - pad * 2.0).max(1.0);
-            let r = ((f32::from(ev.position.x) - f32::from(b.origin.x) - pad) / usable)
-                .clamp(0.0, 1.0);
-            cb_move(r, w, cx);
-        })
-        .on_mouse_up(MouseButton::Left, move |_, w, cx| {
-            cx.stop_propagation();
-            cb_drag_up(false, w, cx);
-        })
+        .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-        .on_mouse_up_out(MouseButton::Left, move |_, w, cx| {
-            cb_drag_out(false, w, cx);
-        })
         .on_scroll(move |ev, w, cx| {
             cx.stop_propagation();
             let dy = f32::from(ev.delta.pixel_delta(px(16.0)).y);
@@ -658,11 +668,7 @@ pub fn render_volume_popover(
                 .cursor_pointer()
                 .on_mouse_down(MouseButton::Left, move |ev, w, cx| {
                     cx.stop_propagation();
-                    let b = b_down.get();
-                    let pad = 7.0f32;
-                    let usable = (f32::from(b.size.width) - pad * 2.0).max(1.0);
-                    let r = ((f32::from(ev.position.x) - f32::from(b.origin.x) - pad) / usable)
-                        .clamp(0.0, 1.0);
+                    let r = volume_ratio_from_x(f32::from(ev.position.x), b_down.get());
                     cb_drag_down(true, w, cx);
                     cb_down(r, w, cx);
                 })
@@ -737,8 +743,8 @@ pub fn render_volume_popover(
 
 #[cfg(test)]
 mod tests {
-    use super::{volume_icon_name, volume_tooltip_text};
-    use gpui_kit::assets::IconName;
+    use super::{volume_icon_name, volume_ratio_from_x, volume_tooltip_text};
+    use gpui_kit::{Bounds, assets::IconName, point, px, size};
 
     #[test]
     fn volume_icon_unifies_muted_and_zero() {
@@ -759,5 +765,15 @@ mod tests {
             volume_tooltip_text(false, 0.0),
             "Volume 0% (Right-click to Mute)"
         );
+    }
+
+    #[test]
+    fn volume_ratio_clamps_outside_slider_bounds() {
+        let bounds = Bounds::new(point(px(100.0), px(20.0)), size(px(214.0), px(24.0)));
+        assert_eq!(volume_ratio_from_x(50.0, bounds), 0.0);
+        assert_eq!(volume_ratio_from_x(107.0, bounds), 0.0);
+        assert!((volume_ratio_from_x(207.0, bounds) - 0.5).abs() < 1e-4);
+        assert_eq!(volume_ratio_from_x(307.0, bounds), 1.0);
+        assert_eq!(volume_ratio_from_x(500.0, bounds), 1.0);
     }
 }

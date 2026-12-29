@@ -46,6 +46,17 @@ fn ratio_to_db(ratio: f32) -> f64 {
     ((0.5 - ratio.clamp(0.0, 1.0) as f64) * GAIN_SPAN_DB).clamp(-18.0, 18.0)
 }
 
+fn eq_coords_from_point(pos: Point<Pixels>, bounds: Bounds<Pixels>) -> Option<(f64, f64)> {
+    let w = f32::from(bounds.size.width);
+    let h = f32::from(bounds.size.height);
+    if w <= 1.0 || h <= 1.0 {
+        return None;
+    }
+    let rx = ((f32::from(pos.x) - f32::from(bounds.origin.x)) / w).clamp(0.0, 1.0);
+    let ry = ((f32::from(pos.y) - f32::from(bounds.origin.y)) / h).clamp(0.0, 1.0);
+    Some((ratio_to_freq(rx), ratio_to_db(ry)))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn render_eq_canvas(
     bands: &[PeQBand],
@@ -63,8 +74,10 @@ pub fn render_eq_canvas(
     let bands_q = bands_rc.clone();
     let bounds_cell = Rc::new(Cell::new(Bounds::<Pixels>::default()));
     let bounds_pre = bounds_cell.clone();
-    let bounds_down = bounds_cell.clone();
-    let bounds_move = bounds_cell;
+    let bounds_down = bounds_cell;
+    let on_drag_move_end = on_drag_state.clone();
+    let on_drag_up_win = on_drag_state.clone();
+    let on_move_win = on_move_band.clone();
 
     let accent = palette.accent_primary;
     let fill_col = rgba(
@@ -87,6 +100,27 @@ pub fn render_eq_canvas(
             bounds_pre.set(bounds);
         },
         move |bounds, _, window, _| {
+            if let Some(idx) = dragging_band {
+                let on_move_cb = on_move_win.clone();
+                let on_end_cb = on_drag_move_end.clone();
+                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Capture {
+                        return;
+                    }
+                    if ev.pressed_button != Some(MouseButton::Left) {
+                        on_end_cb(None, window, cx);
+                    } else if let Some((freq, db)) = eq_coords_from_point(ev.position, bounds) {
+                        on_move_cb(idx, freq, db, window, cx);
+                    }
+                });
+                let on_up_cb = on_drag_up_win.clone();
+                window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture && ev.button == MouseButton::Left {
+                        on_up_cb(None, window, cx);
+                    }
+                });
+            }
+
             let w = f32::from(bounds.size.width);
             let h = f32::from(bounds.size.height);
             if w <= 4.0 || h <= 4.0 {
@@ -188,10 +222,8 @@ pub fn render_eq_canvas(
     )
     .size_full();
 
-    let on_drag_up = on_drag_state.clone();
-    let on_drag_up_out = on_drag_state.clone();
-    let on_drag_down = on_drag_state.clone();
-    let on_move_down = on_move_band.clone();
+    let on_drag_down = on_drag_state;
+    let on_move_down = on_move_band;
     div()
         .id("dsp-eq-canvas")
         .relative()
@@ -224,32 +256,12 @@ pub fn render_eq_canvas(
             if let Some((idx, _)) = best {
                 on_select(idx, window, cx);
                 on_drag_down(Some(idx), window, cx);
-            } else {
-                let rx = (mx / w).clamp(0.0, 1.0);
-                let ry = (my / h).clamp(0.0, 1.0);
+            } else if let Some((freq, db)) = eq_coords_from_point(ev.position, b) {
                 if selected_band < bands_hit.len() {
-                    on_move_down(selected_band, ratio_to_freq(rx), ratio_to_db(ry), window, cx);
+                    on_move_down(selected_band, freq, db, window, cx);
                     on_drag_down(Some(selected_band), window, cx);
                 }
             }
-        })
-        .on_mouse_move(move |ev, window, cx| {
-            if let Some(idx) = dragging_band {
-                let b = bounds_move.get();
-                let w = f32::from(b.size.width);
-                let h = f32::from(b.size.height);
-                if w > 1.0 && h > 1.0 {
-                    let rx = ((f32::from(ev.position.x) - f32::from(b.origin.x)) / w).clamp(0.0, 1.0);
-                    let ry = ((f32::from(ev.position.y) - f32::from(b.origin.y)) / h).clamp(0.0, 1.0);
-                    on_move_band(idx, ratio_to_freq(rx), ratio_to_db(ry), window, cx);
-                }
-            }
-        })
-        .on_mouse_up(MouseButton::Left, move |_, window, cx| {
-            on_drag_up(None, window, cx);
-        })
-        .on_mouse_up_out(MouseButton::Left, move |_, window, cx| {
-            on_drag_up_out(None, window, cx);
         })
         .on_scroll(move |ev, window, cx| {
             if let Some(band) = bands_q.get(selected_band) {
@@ -301,4 +313,30 @@ pub fn render_eq_canvas(
                 .text_color(palette.text_secondary)
                 .child("-18 dB"),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::eq_coords_from_point;
+    use gpui_kit::{Bounds, point, px, size};
+
+    #[test]
+    fn eq_coords_clamp_outside_canvas_bounds() {
+        let bounds = Bounds::new(point(px(50.0), px(100.0)), size(px(400.0), px(200.0)));
+
+        let (f_min, db_max) = eq_coords_from_point(point(px(0.0), px(10.0)), bounds).unwrap();
+        assert!((f_min - 20.0).abs() < 1e-6);
+        assert!((db_max - 18.0).abs() < 1e-6);
+
+        let (f_max, db_min) = eq_coords_from_point(point(px(900.0), px(500.0)), bounds).unwrap();
+        assert!((f_max - 20_000.0).abs() < 1e-4);
+        assert!((db_min - (-18.0)).abs() < 1e-6);
+
+        let (f_mid, db_mid) = eq_coords_from_point(point(px(250.0), px(200.0)), bounds).unwrap();
+        assert!((f_mid - (20.0_f64 * 20_000.0).sqrt()).abs() < 0.1);
+        assert!(db_mid.abs() < 1e-6);
+
+        let zero = Bounds::new(point(px(0.0), px(0.0)), size(px(0.0), px(0.0)));
+        assert!(eq_coords_from_point(point(px(10.0), px(10.0)), zero).is_none());
+    }
 }
