@@ -537,6 +537,7 @@ pub struct ShellView {
     rebinding_action: Option<ShortcutAction>,
     last_backup: Option<BackupInfo>,
     cleanup_report: Option<LibraryCleanupReport>,
+    cleanup_confirm_pending: bool,
     album_id_candidates: Vec<AlbumIdentificationCandidate>,
     editing_track_id: Option<i64>,
     tag_title_input: Entity<InputState>,
@@ -1187,6 +1188,7 @@ impl ShellView {
             rebinding_action: None,
             last_backup: None,
             cleanup_report: None,
+            cleanup_confirm_pending: false,
             album_id_candidates: Vec::new(),
             editing_track_id: None,
             tag_title_input,
@@ -1290,6 +1292,9 @@ impl ShellView {
         if next == Route::DisplayMode && self.popover != ActivePopover::None {
             self.toggle_popover(ActivePopover::None, cx);
         }
+        if next != Route::Settings {
+            self.cleanup_confirm_pending = false;
+        }
         self.back_stack.push(self.route);
         self.forward_stack.clear();
         self.route = next;
@@ -1309,6 +1314,9 @@ impl ShellView {
             if prev == Route::DisplayMode && self.popover != ActivePopover::None {
                 self.toggle_popover(ActivePopover::None, cx);
             }
+            if prev != Route::Settings {
+                self.cleanup_confirm_pending = false;
+            }
             self.forward_stack.push(self.route);
             self.route = prev;
             self.now_playing_entity.update(cx, |np, cx| {
@@ -1327,6 +1335,9 @@ impl ShellView {
         if let Some(next) = self.forward_stack.pop() {
             if next == Route::DisplayMode && self.popover != ActivePopover::None {
                 self.toggle_popover(ActivePopover::None, cx);
+            }
+            if next != Route::Settings {
+                self.cleanup_confirm_pending = false;
             }
             self.back_stack.push(self.route);
             self.route = next;
@@ -1353,6 +1364,9 @@ impl ShellView {
             } else if self.route == Route::DisplayMode {
                 self.go_back(cx);
             } else if self.editing_track_id.take().is_some() {
+                cx.notify();
+            } else if self.cleanup_confirm_pending {
+                self.cleanup_confirm_pending = false;
                 cx.notify();
             }
             self.focus_handle.focus(window, cx);
@@ -2216,6 +2230,8 @@ impl ShellView {
                 let v_bkp = view.clone();
                 let v_rst = view.clone();
                 let v_cln_p = view.clone();
+                let v_cln_req = view.clone();
+                let v_cln_cancel = view.clone();
                 let v_cln_r = view.clone();
                 let v_rebind = view.clone();
                 let v_reset_kb = view.clone();
@@ -2238,6 +2254,7 @@ impl ShellView {
                     self.zones.discovered_endpoints.len(),
                     self.last_backup.as_ref(),
                     self.cleanup_report.as_ref(),
+                    self.cleanup_confirm_pending,
                     &self.shortcuts,
                     self.rebinding_action,
                     &self.user_state,
@@ -2308,8 +2325,22 @@ impl ShellView {
                         });
                     },
                     move |_, cx| {
-                        let _ = v_cln_r.update(cx, |this, _| {
+                        let _ = v_cln_req.update(cx, |this, cx| {
+                            this.cleanup_confirm_pending = true;
+                            cx.notify();
+                        });
+                    },
+                    move |_, cx| {
+                        let _ = v_cln_cancel.update(cx, |this, cx| {
+                            this.cleanup_confirm_pending = false;
+                            cx.notify();
+                        });
+                    },
+                    move |_, cx| {
+                        let _ = v_cln_r.update(cx, |this, cx| {
+                            this.cleanup_confirm_pending = false;
                             this.send_cmd(CoreCommand::ExecuteLibraryCleanup);
+                            cx.notify();
                         });
                     },
                     move |act, window, cx| {

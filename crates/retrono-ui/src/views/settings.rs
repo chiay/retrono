@@ -1,6 +1,9 @@
 use crate::{icons::icon, layout::LayoutMetrics, theme::Palette};
 use gpui_kit::{
-    assets::IconName, component::scroll::ScrollableElement as _, prelude::FluentBuilder, *,
+    assets::IconName,
+    component::{scroll::ScrollableElement as _, tooltip::Tooltip},
+    prelude::FluentBuilder,
+    *,
 };
 use retrono_core::{
     BackupInfo, LibraryCleanupReport, MetadataSettings, NetworkSettings, PlayAction, ServerStatus,
@@ -39,6 +42,7 @@ pub fn render_settings(
     discovered_endpoints: usize,
     last_backup: Option<&BackupInfo>,
     cleanup_report: Option<&LibraryCleanupReport>,
+    cleanup_confirm_pending: bool,
     shortcuts: &[ShortcutBinding],
     rebinding_action: Option<ShortcutAction>,
     user_state: &UserStateSnapshot,
@@ -57,6 +61,8 @@ pub fn render_settings(
     on_backup: impl Fn(&mut Window, &mut App) + 'static,
     on_restore_latest: impl Fn(&mut Window, &mut App) + 'static,
     on_preview_cleanup: impl Fn(&mut Window, &mut App) + 'static,
+    on_request_cleanup: impl Fn(&mut Window, &mut App) + 'static,
+    on_cancel_cleanup: impl Fn(&mut Window, &mut App) + 'static,
     on_execute_cleanup: impl Fn(&mut Window, &mut App) + 'static,
     on_start_rebind: impl Fn(ShortcutAction, &mut Window, &mut App) + Clone + 'static,
     on_reset_shortcuts: impl Fn(&mut Window, &mut App) + 'static,
@@ -368,10 +374,18 @@ pub fn render_settings(
                         _ => next.acoustid = !next.acoustid,
                     }
                     let cb = on_set_metadata.clone();
-                    row = row.child(chip_btn(
+                    let chip_enabled = idx == 0 || !metadata_settings.offline_mode;
+                    let tip = if !chip_enabled {
+                        Some("Disabled while Offline Mode is enabled")
+                    } else {
+                        None
+                    };
+                    row = row.child(chip_btn_ext(
                         ("meta-t", idx).into(),
                         label,
                         enabled,
+                        chip_enabled,
+                        tip,
                         palette,
                         move |w, cx| cb(next.clone(), w, cx),
                     ));
@@ -502,7 +516,43 @@ pub fn render_settings(
                             el.child(chip_btn("db-rst".into(), "Restore Latest Backup", false, palette, on_restore_latest))
                         })
                         .child(chip_btn("db-cln-prev".into(), "Scan Missing & Orphans", false, palette, on_preview_cleanup))
-                        .child(chip_btn("db-cln-run".into(), "Run Library Cleanup", false, palette, on_execute_cleanup)),
+                        .when(!cleanup_confirm_pending, |el| {
+                            el.child(chip_btn(
+                                "db-cln-run".into(),
+                                "Run Library Cleanup",
+                                false,
+                                palette,
+                                on_request_cleanup,
+                            ))
+                        })
+                        .when(cleanup_confirm_pending, |el| {
+                            el.child(
+                                div()
+                                    .id("db-cln-confirm")
+                                    .max_w(px(220.0))
+                                    .overflow_hidden()
+                                    .truncate()
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .bg(palette.error_bg)
+                                    .border_1()
+                                    .border_color(palette.error_bg)
+                                    .text_color(rgb(0xFFFFFF))
+                                    .on_click(move |_, w, cx| on_execute_cleanup(w, cx))
+                                    .child("Confirm Cleanup"),
+                            )
+                            .child(chip_btn(
+                                "db-cln-cancel".into(),
+                                "Cancel",
+                                false,
+                                palette,
+                                on_cancel_cleanup,
+                            ))
+                        }),
                 )
                 .when_some(last_backup, |el, info| {
                     el.child(
@@ -731,6 +781,18 @@ fn chip_btn(
     palette: Palette,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
+    chip_btn_ext(id, label, active, true, None, palette, on_click)
+}
+
+fn chip_btn_ext(
+    id: ElementId,
+    label: impl Into<SharedString>,
+    active: bool,
+    enabled: bool,
+    tooltip: Option<&'static str>,
+    palette: Palette,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+) -> impl IntoElement {
     div()
         .id(id)
         .max_w(px(220.0))
@@ -739,8 +801,10 @@ fn chip_btn(
         .px_2p5()
         .py_1()
         .rounded_md()
-        .cursor_pointer()
         .text_xs()
+        .when_some(tooltip, |el, tip| {
+            el.tooltip(move |w, cx| Tooltip::new(tip).build(w, cx))
+        })
         .when(active, |el| {
             el.bg(palette.accent_primary)
                 .border_1()
@@ -752,8 +816,12 @@ fn chip_btn(
                 .border_1()
                 .border_color(palette.border_subtle)
                 .text_color(palette.text_secondary)
-                .hover(|s| s.bg(palette.bg_hover))
         })
-        .on_click(move |_, w, cx| on_click(w, cx))
+        .when(enabled, |el| {
+            el.cursor_pointer()
+                .when(!active, |el| el.hover(|s| s.bg(palette.bg_hover)))
+                .on_click(move |_, w, cx| on_click(w, cx))
+        })
+        .when(!enabled, |el| el.opacity(0.4))
         .child(label.into())
 }

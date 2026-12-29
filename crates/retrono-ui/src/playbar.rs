@@ -198,22 +198,46 @@ pub fn render_playbar(
                 .min_w(px(180.0))
                 .max_w(px(620.0))
                 .gap_1()
-                .child(
+                .child({
+                    let has_track = playback.current_track.is_some();
                     div()
                         .flex()
                         .items_center()
                         .gap_3()
-                        .child(transport_btn("pb-prev", IconName::SkipBack, false, "Previous Track", palette, on_prev))
+                        .child(transport_btn(
+                            "pb-prev",
+                            IconName::SkipBack,
+                            false,
+                            has_track,
+                            if has_track { "Previous Track" } else { "No track loaded" },
+                            palette,
+                            on_prev,
+                        ))
                         .child(transport_btn(
                             "pb-play",
                             play_icon,
                             true,
-                            if playback.playing { "Pause (Space)" } else { "Play (Space)" },
+                            has_track,
+                            if !has_track {
+                                "No track loaded"
+                            } else if playback.playing {
+                                "Pause (Space)"
+                            } else {
+                                "Play (Space)"
+                            },
                             palette,
                             on_toggle_play,
                         ))
-                        .child(transport_btn("pb-next", IconName::SkipForward, false, "Next Track", palette, on_next)),
-                )
+                        .child(transport_btn(
+                            "pb-next",
+                            IconName::SkipForward,
+                            false,
+                            has_track,
+                            if has_track { "Next Track" } else { "No track loaded" },
+                            palette,
+                            on_next,
+                        ))
+                })
                 .child(
                     div()
                         .flex()
@@ -433,6 +457,7 @@ fn transport_btn(
     id: &'static str,
     name: IconName,
     primary: bool,
+    enabled: bool,
     tooltip: &'static str,
     palette: Palette,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
@@ -450,16 +475,19 @@ fn transport_btn(
         .justify_center()
         .size(px(btn_size))
         .rounded_full()
-        .cursor_pointer()
         .tooltip(move |w, cx| Tooltip::new(tooltip).build(w, cx))
         .when(primary, |el| el.bg(palette.accent_primary))
         .when(!primary, |el| {
             el.bg(palette.bg_surface)
                 .border_1()
                 .border_color(palette.border_subtle)
-                .hover(|s| s.bg(palette.bg_hover))
         })
-        .on_click(move |_, window, cx| on_click(window, cx))
+        .when(enabled, |el| {
+            el.cursor_pointer()
+                .when(!primary, |el| el.hover(|s| s.bg(palette.bg_hover)))
+                .on_click(move |_, window, cx| on_click(window, cx))
+        })
+        .when(!enabled, |el| el.opacity(0.4))
         .child(icon(name, icon_size, color))
 }
 

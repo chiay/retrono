@@ -1,6 +1,9 @@
 use crate::{icons::icon, theme::Palette, views::artwork_box, views::fmt_duration};
 use gpui_kit::{
-    assets::IconName, component::scroll::ScrollableElement as _, prelude::FluentBuilder, *,
+    assets::IconName,
+    component::{scroll::ScrollableElement as _, tooltip::Tooltip},
+    prelude::FluentBuilder,
+    *,
 };
 use retrono_core::{QueueEntry, QueueSnapshot, RepeatMode};
 use std::sync::Arc;
@@ -197,6 +200,7 @@ pub fn render_queue_panel(
                                     el.child(small_icon_btn(
                                         ("q-up-mv", idx).into(),
                                         IconName::ArrowUp,
+                                        "Move Up",
                                         palette,
                                         move |w, cx| cb_up(idx, idx - 1, w, cx),
                                     ))
@@ -205,6 +209,7 @@ pub fn render_queue_panel(
                                     el.child(small_icon_btn(
                                         ("q-dn-mv", idx).into(),
                                         IconName::ArrowDown,
+                                        "Move Down",
                                         palette,
                                         move |w, cx| cb_down(idx, idx + 1, w, cx),
                                     ))
@@ -212,6 +217,7 @@ pub fn render_queue_panel(
                                 .child(small_icon_btn(
                                     ("q-rm", idx).into(),
                                     IconName::X,
+                                    "Remove from Queue",
                                     palette,
                                     move |w, cx| cb_rm(idx, w, cx),
                                 )),
@@ -275,6 +281,7 @@ pub fn render_queue_panel(
                         .rounded_sm()
                         .cursor_pointer()
                         .hover(|s| s.bg(palette.bg_hover))
+                        .tooltip(|w, cx| Tooltip::new("Close Queue").build(w, cx))
                         .on_click(move |_, w, cx| on_close(w, cx))
                         .child(icon(IconName::X, 14.0, palette.text_secondary)),
                 ),
@@ -295,12 +302,14 @@ pub fn render_queue_panel(
                         .flex()
                         .items_center()
                         .gap_1()
-                        .child(ctrl_chip("qp-shuf", IconName::Shuffle, None, queue.shuffle, palette, on_shuffle))
+                        .child(ctrl_chip("qp-shuf", IconName::Shuffle, None, queue.shuffle, true, "Toggle Shuffle", palette, on_shuffle))
                         .child(ctrl_chip(
                             "qp-rep",
                             repeat_icon,
                             Some(queue.repeat.label()),
                             queue.repeat != RepeatMode::Off,
+                            true,
+                            "Cycle Repeat Mode",
                             palette,
                             on_repeat,
                         ))
@@ -309,6 +318,8 @@ pub fn render_queue_panel(
                             IconName::Radio,
                             Some("Radio"),
                             local_radio_enabled,
+                            true,
+                            "Toggle Local Radio",
                             palette,
                             on_toggle_local_radio,
                         ))
@@ -323,6 +334,7 @@ pub fn render_queue_panel(
                                 .rounded_sm()
                                 .cursor_pointer()
                                 .text_xs()
+                                .tooltip(|w, cx| Tooltip::new("Cycle Sleep Timer").build(w, cx))
                                 .when(queue.sleep_timer_remaining_secs.is_some(), |el| {
                                     el.bg(palette.accent_primary).text_color(rgb(0xFFFFFF))
                                 })
@@ -349,8 +361,26 @@ pub fn render_queue_panel(
                         .flex()
                         .items_center()
                         .gap_1()
-                        .child(ctrl_chip("qp-save", IconName::Save, None, false, palette, on_save_playlist))
-                        .child(ctrl_chip("qp-clear", IconName::X, Some("Clear"), false, palette, on_clear)),
+                        .child(ctrl_chip(
+                            "qp-save",
+                            IconName::Save,
+                            None,
+                            false,
+                            queue.current.is_some() || !queue.upcoming.is_empty(),
+                            "Save Queue as Playlist",
+                            palette,
+                            on_save_playlist,
+                        ))
+                        .child(ctrl_chip(
+                            "qp-clear",
+                            IconName::X,
+                            Some("Clear"),
+                            false,
+                            !queue.upcoming.is_empty(),
+                            "Clear Upcoming Queue",
+                            palette,
+                            on_clear,
+                        )),
                 ),
         )
         .child(body)
@@ -402,11 +432,14 @@ fn static_row(entry: &QueueEntry, muted: bool, palette: Palette) -> impl IntoEle
         )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn ctrl_chip(
     id: &'static str,
     ico: IconName,
     label: Option<&'static str>,
     active: bool,
+    enabled: bool,
+    tooltip: &'static str,
     palette: Palette,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
@@ -423,15 +456,18 @@ fn ctrl_chip(
         .px_2()
         .h(px(26.0))
         .rounded_sm()
-        .cursor_pointer()
         .text_xs()
+        .tooltip(move |w, cx| Tooltip::new(tooltip).build(w, cx))
         .when(active, |el| el.bg(palette.accent_primary).text_color(fg))
         .when(!active, |el| {
-            el.bg(palette.bg_sidebar)
-                .text_color(fg)
-                .hover(|s| s.bg(palette.bg_hover))
+            el.bg(palette.bg_sidebar).text_color(fg)
         })
-        .on_click(move |_, w, cx| on_click(w, cx))
+        .when(enabled, |el| {
+            el.cursor_pointer()
+                .when(!active, |el| el.hover(|s| s.bg(palette.bg_hover)))
+                .on_click(move |_, w, cx| on_click(w, cx))
+        })
+        .when(!enabled, |el| el.opacity(0.4))
         .child(icon(ico, 13.0, fg))
         .when_some(label, |el, text| el.child(text))
 }
@@ -439,6 +475,7 @@ fn ctrl_chip(
 fn small_icon_btn(
     id: ElementId,
     ico: IconName,
+    tooltip: &'static str,
     palette: Palette,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
@@ -451,6 +488,7 @@ fn small_icon_btn(
         .rounded_sm()
         .cursor_pointer()
         .hover(|s| s.bg(palette.bg_sidebar))
+        .tooltip(move |w, cx| Tooltip::new(tooltip).build(w, cx))
         .on_click(move |_, w, cx| {
             cx.stop_propagation();
             on_click(w, cx);
