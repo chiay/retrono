@@ -1,7 +1,10 @@
 use super::{artwork_box, fmt_duration};
 use crate::{icons::icon, layout::LayoutMetrics, theme::Palette, waveform::render_waveform_seekbar};
 use gpui_kit::{
-    assets::IconName, component::scroll::ScrollableElement as _, prelude::FluentBuilder, *,
+    assets::IconName,
+    component::{scroll::ScrollableElement as _, tooltip::Tooltip},
+    prelude::FluentBuilder,
+    *,
 };
 use retrono_core::{NowPlayingEnrichment, PlaybackState};
 use std::sync::Arc;
@@ -518,6 +521,9 @@ pub fn render_display_mode(
     layout: LayoutMetrics,
     palette: Palette,
     on_exit: impl Fn(&mut Window, &mut App) + 'static,
+    on_prev: impl Fn(&mut Window, &mut App) + 'static,
+    on_toggle_play: impl Fn(&mut Window, &mut App) + 'static,
+    on_next: impl Fn(&mut Window, &mut App) + 'static,
     on_seek: impl Fn(f64, &mut Window, &mut App) + Clone + 'static,
     on_scrub: impl Fn(Option<f32>, &mut Window, &mut App) + Clone + 'static,
     on_hover: impl Fn(Option<f32>, &mut Window, &mut App) + Clone + 'static,
@@ -529,13 +535,23 @@ pub fn render_display_mode(
     let stack = layout.viewport_w < 860.0;
     let dm_pad = if stack { 24.0 } else { 40.0 };
     let dm_art_size = if stack {
-        (layout.viewport_h - 320.0)
+        (layout.viewport_h - 360.0)
             .min(layout.viewport_w * 0.38)
-            .clamp(130.0, 240.0)
+            .clamp(120.0, 240.0)
     } else {
-        (layout.viewport_h - 240.0)
+        (layout.viewport_h - 300.0)
             .min(layout.viewport_w * 0.36)
-            .clamp(160.0, 340.0)
+            .clamp(150.0, 320.0)
+    };
+    let play_icon = if playback.playing {
+        IconName::Pause
+    } else {
+        IconName::Play
+    };
+    let play_tip = if playback.playing {
+        "Pause (Space)"
+    } else {
+        "Play (Space)"
     };
     let (title, artist, album, art, badge, wf) = match playback.current_track.as_ref() {
         Some(t) => (
@@ -567,7 +583,9 @@ pub fn render_display_mode(
         .size_full()
         .overflow_hidden()
         .bg(palette.bg_base)
-        .p(px(dm_pad))
+        .px(px(dm_pad))
+        .pb(px(dm_pad))
+        .pt_4()
         .gap_4()
         .justify_between()
         .child(
@@ -654,29 +672,102 @@ pub fn render_display_mode(
         .child(
             div()
                 .flex()
+                .flex_col()
                 .flex_shrink_0()
                 .items_center()
                 .w_full()
-                .gap_4()
-                .text_sm()
-                .text_color(palette.text_secondary)
-                .child(fmt_duration(display_pos))
-                .child(render_waveform_seekbar(
-                    "dm-waveform",
-                    wf,
-                    playback.position_secs,
-                    playback.duration_secs,
-                    56.0,
-                    -26.0,
-                    palette,
-                    hover_ratio,
-                    scrub_ratio,
-                    on_seek,
-                    on_scrub,
-                    on_hover,
-                ))
-                .child(fmt_duration(playback.duration_secs)),
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(dm_transport_btn(
+                            "dm-prev",
+                            IconName::SkipBack,
+                            false,
+                            "Previous Track",
+                            palette,
+                            on_prev,
+                        ))
+                        .child(dm_transport_btn(
+                            "dm-play",
+                            play_icon,
+                            true,
+                            play_tip,
+                            palette,
+                            on_toggle_play,
+                        ))
+                        .child(dm_transport_btn(
+                            "dm-next",
+                            IconName::SkipForward,
+                            false,
+                            "Next Track",
+                            palette,
+                            on_next,
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .w_full()
+                        .gap_4()
+                        .text_sm()
+                        .text_color(palette.text_secondary)
+                        .child(fmt_duration(display_pos))
+                        .child(render_waveform_seekbar(
+                            "dm-waveform",
+                            wf,
+                            playback.position_secs,
+                            playback.duration_secs,
+                            56.0,
+                            -26.0,
+                            palette,
+                            hover_ratio,
+                            scrub_ratio,
+                            on_seek,
+                            on_scrub,
+                            on_hover,
+                        ))
+                        .child(fmt_duration(playback.duration_secs)),
+                ),
         )
+}
+
+fn dm_transport_btn(
+    id: &'static str,
+    name: IconName,
+    primary: bool,
+    tooltip: &'static str,
+    palette: Palette,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let (btn_size, icon_size, color) = if primary {
+        (40.0, 18.0, rgb(0xFFFFFF))
+    } else {
+        (32.0, 16.0, palette.text_primary)
+    };
+
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(btn_size))
+        .rounded_full()
+        .cursor_pointer()
+        .tooltip(move |w, cx| Tooltip::new(tooltip).build(w, cx))
+        .when(primary, |el| el.bg(palette.accent_primary))
+        .when(!primary, |el| {
+            el.bg(palette.bg_surface)
+                .border_1()
+                .border_color(palette.border_subtle)
+                .hover(|s| s.bg(palette.bg_hover))
+        })
+        .on_click(move |_, window, cx| on_click(window, cx))
+        .child(icon(name, icon_size, color))
 }
 
 fn metric_pill(label: &'static str, value: String, palette: Palette) -> impl IntoElement {

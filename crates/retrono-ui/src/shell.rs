@@ -298,6 +298,7 @@ struct NowPlayingEntity {
     hover_ratio: Option<f32>,
     scrub_ratio: Option<f32>,
     display_mode: bool,
+    sidebar_override: Option<bool>,
     theme_mode: ThemeMode,
 }
 
@@ -306,10 +307,16 @@ impl Render for NowPlayingEntity {
         let palette = Palette::for_mode(self.theme_mode, window.appearance());
         let vw = f32::from(window.viewport_size().width);
         let vh = f32::from(window.viewport_size().height);
-        let sidebar_override = if self.display_mode { Some(false) } else { None };
-        let layout = LayoutMetrics::from_dims(vw, vh, sidebar_override);
+        let layout = if self.display_mode {
+            LayoutMetrics::fullscreen(vw, vh)
+        } else {
+            LayoutMetrics::from_dims(vw, vh, self.sidebar_override)
+        };
 
         let cmd_seek = self.cmd_tx.clone();
+        let cmd_prev = self.cmd_tx.clone();
+        let cmd_play = self.cmd_tx.clone();
+        let cmd_next = self.cmd_tx.clone();
         let self_scrub = cx.entity().downgrade();
         let self_hov = cx.entity().downgrade();
         let sh_nav = self.shell.clone();
@@ -323,6 +330,15 @@ impl Render for NowPlayingEntity {
                 palette,
                 move |_, cx| {
                     let _ = sh_nav.update(cx, |this, cx| this.go_back(cx));
+                },
+                move |_, _| {
+                    let _ = cmd_prev.send(CoreCommand::PrevTrack);
+                },
+                move |_, _| {
+                    let _ = cmd_play.send(CoreCommand::TogglePlayPause);
+                },
+                move |_, _| {
+                    let _ = cmd_next.send(CoreCommand::NextTrack);
                 },
                 move |secs, _, _| {
                     let _ = cmd_seek.send(CoreCommand::Seek(secs));
@@ -617,6 +633,7 @@ impl ShellView {
             hover_ratio: None,
             scrub_ratio: None,
             display_mode: false,
+            sidebar_override,
             theme_mode,
         });
         let volume_entity = cx.new(|_| VolumePopoverEntity {
@@ -1090,6 +1107,10 @@ impl ShellView {
                                 }
                                 if view.sidebar_override != prefs.sidebar_collapsed {
                                     view.sidebar_override = prefs.sidebar_collapsed;
+                                    view.now_playing_entity.update(cx, |np, cx| {
+                                        np.sidebar_override = prefs.sidebar_collapsed;
+                                        cx.notify();
+                                    });
                                     changed = true;
                                 }
                                 notify_shell = changed;
@@ -1457,6 +1478,11 @@ impl ShellView {
         )
         .sidebar_collapsed;
         self.sidebar_override = Some(!current);
+        let override_val = self.sidebar_override;
+        self.now_playing_entity.update(cx, |np, cx| {
+            np.sidebar_override = override_val;
+            cx.notify();
+        });
         self.persist_ui_prefs();
         cx.notify();
     }
@@ -2433,12 +2459,24 @@ impl Render for ShellView {
         if self.route == Route::DisplayMode {
             let v_keys = view;
             return div()
+                .flex()
+                .flex_col()
                 .size_full()
+                .bg(palette.bg_base)
                 .track_focus(&self.focus_handle)
                 .on_key_down(move |ev: &KeyDownEvent, window, cx| {
                     let _ = v_keys.update(cx, |this, cx| this.handle_key_down(ev, window, cx));
                 })
-                .child(self.now_playing_entity.clone())
+                .child(TitleBar::new().bg(palette.bg_base))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .child(self.now_playing_entity.clone()),
+                )
                 .into_any_element();
         }
 

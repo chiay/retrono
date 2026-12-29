@@ -53,6 +53,15 @@ impl LayoutMetrics {
         )
     }
 
+    pub fn fullscreen(viewport_w: f32, viewport_h: f32) -> Self {
+        Self {
+            viewport_w,
+            viewport_h,
+            sidebar_collapsed: true,
+            content_w: viewport_w.max(320.0),
+        }
+    }
+
     pub fn size_class(self) -> SizeClass {
         if self.content_w < 720.0 {
             SizeClass::Compact
@@ -201,5 +210,13 @@ mod tests {
 
         let large = LayoutMetrics::from_dims(1440.0, 900.0, None);
         assert_eq!(large.popover_size(380.0, 520.0), (380.0, 520.0));
+    }
+
+    #[test]
+    fn fullscreen_layout_uses_full_viewport_width() {
+        let fs = LayoutMetrics::fullscreen(1280.0, 720.0);
+        assert_eq!(fs.content_w, 1280.0);
+        assert!(fs.sidebar_collapsed);
+        assert_eq!(LayoutMetrics::fullscreen(200.0, 400.0).content_w, 320.0);
     }
 }
