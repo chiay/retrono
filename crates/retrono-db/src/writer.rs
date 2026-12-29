@@ -147,6 +147,7 @@ pub enum WriteOp {
         label: Option<String>,
         ack: flume::Sender<CoreResult<()>>,
     },
+    Flush(flume::Sender<CoreResult<()>>),
 }
 
 #[derive(Default)]
@@ -261,6 +262,12 @@ pub fn apply_op(conn: &mut Connection, op: WriteOp) {
         }
         WriteOp::SetPref { key, value, ack } => {
             let _ = ack.send(set_pref(conn, &key, &value));
+        }
+        WriteOp::Flush(ack) => {
+            let res = conn
+                .execute_batch("PRAGMA wal_checkpoint(PASSIVE);")
+                .map_err(db_err);
+            let _ = ack.send(res);
         }
         WriteOp::CreateTag(name, ack) => {
             let _ = ack.send(graph::create_tag(conn, &name));

@@ -434,7 +434,6 @@ pub struct ShellView {
     forward_stack: Vec<Route>,
     sidebar_override: Option<bool>,
     theme_mode: ThemeMode,
-    applied_kit_theme: Option<ThemeMode>,
     playback: PlaybackState,
     devices: Vec<DeviceInfo>,
     zones: ZonesSnapshot,
@@ -520,6 +519,7 @@ pub struct ShellView {
     opra_scroll: UniformListScrollHandle,
     media_controls: OsMediaControls,
     _event_task: Task<()>,
+    _appearance_sub: Subscription,
     _search_sub: Subscription,
     _opra_sub: Subscription,
     _radio_sub: Subscription,
@@ -530,7 +530,8 @@ pub struct ShellView {
 
 impl ShellView {
     pub fn new(core: CoreHandle, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let theme_mode = ThemeMode::Dark;
+        let theme_mode = core.initial_ui_prefs.theme_mode;
+        let sidebar_override = core.initial_ui_prefs.sidebar_collapsed;
         apply_kit_theme(theme_mode, window, cx);
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
@@ -675,13 +676,27 @@ impl ShellView {
             }
         });
 
+        let view_app = cx.entity().downgrade();
+        let appearance_sub = window.observe_window_appearance(move |window, cx| {
+            let _ = view_app.update(cx, |this, cx| {
+                if this.theme_mode == ThemeMode::System {
+                    apply_kit_theme(this.theme_mode, window, cx);
+                    this.apply_theme_to_entities(this.theme_mode, cx);
+                    cx.notify();
+                }
+            });
+        });
+
         let evt_rx = core.evt_rx.clone();
-        let event_task = cx.spawn(async move |this, cx| {
+        let view_evt = cx.entity().downgrade();
+        let event_task = window.spawn(cx, async move |cx| {
             while let Ok(event) = evt_rx.recv_async().await {
-                let alive = this
-                    .update(cx, |view, cx| {
-                        let mut notify_shell = true;
-                        match event {
+                let alive = cx
+                    .update(|window, cx| {
+                        view_evt
+                            .update(cx, |view, cx| {
+                                let mut notify_shell = true;
+                                match event {
                             CoreEvent::PlaybackUpdated(state) => {
                                 view.media_controls.sync(&state);
                                 let spd = state.signal_path.processing_speed;
@@ -1017,6 +1032,7 @@ impl ShellView {
                             CoreEvent::UiPrefsUpdated(prefs) => {
                                 let mut changed = false;
                                 if view.theme_mode != prefs.theme_mode {
+                                    apply_kit_theme(prefs.theme_mode, window, cx);
                                     view.apply_theme_to_entities(prefs.theme_mode, cx);
                                     changed = true;
                                 }
@@ -1031,8 +1047,10 @@ impl ShellView {
                         if notify_shell {
                             cx.notify();
                         }
+                        })
+                        .is_ok()
                     })
-                    .is_ok();
+                    .unwrap_or(false);
                 if !alive {
                     break;
                 }
@@ -1044,9 +1062,8 @@ impl ShellView {
             route: Route::Home,
             back_stack: Vec::new(),
             forward_stack: Vec::new(),
-            sidebar_override: None,
+            sidebar_override,
             theme_mode,
-            applied_kit_theme: Some(theme_mode),
             playback: PlaybackState::default(),
             devices: Vec::new(),
             zones: ZonesSnapshot::default(),
@@ -1132,6 +1149,7 @@ impl ShellView {
             opra_scroll,
             media_controls,
             _event_task: event_task,
+            _appearance_sub: appearance_sub,
             _search_sub: search_sub,
             _opra_sub: opra_sub,
             _radio_sub: radio_sub,
@@ -1398,7 +1416,6 @@ impl ShellView {
             ThemeMode::Dark
         };
         apply_kit_theme(mode, window, cx);
-        self.applied_kit_theme = Some(mode);
         self.apply_theme_to_entities(mode, cx);
         self.persist_ui_prefs();
         cx.notify();
@@ -2323,10 +2340,6 @@ impl Render for ShellView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if window.focused(cx).is_none() {
             window.focus(&self.focus_handle, cx);
-        }
-        if self.applied_kit_theme != Some(self.theme_mode) {
-            apply_kit_theme(self.theme_mode, window, cx);
-            self.applied_kit_theme = Some(self.theme_mode);
         }
         let palette = Palette::for_mode(self.theme_mode, window.appearance());
         let layout = LayoutMetrics::from_viewport(window.viewport_size(), self.sidebar_override);

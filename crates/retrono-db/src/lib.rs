@@ -402,6 +402,14 @@ impl SqliteStore {
         rx.recv().map_err(|e| CoreError::Backend(e.to_string()))?
     }
 
+    pub fn flush(&self) -> CoreResult<()> {
+        let (tx, rx) = flume::bounded(1);
+        self.writer_tx
+            .send(WriteOp::Flush(tx))
+            .map_err(|e| CoreError::Backend(e.to_string()))?;
+        rx.recv().map_err(|e| CoreError::Backend(e.to_string()))?
+    }
+
     pub fn track_analysis_by_path(&self, path: &Path) -> CoreResult<Option<TrackAnalysis>> {
         self.with_reader(|c| queries::track_analysis_by_path(c, path))
     }

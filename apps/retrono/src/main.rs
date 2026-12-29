@@ -36,5 +36,7 @@ fn main() {
         retrono_server::start_embedded_with_options(resolved_dir, is_portable)
     };
 
+    let shutdown_handle = core.clone();
     retrono_ui::run(core);
+    shutdown_handle.shutdown_and_flush();
 }

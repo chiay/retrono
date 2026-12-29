@@ -206,12 +206,15 @@ pub struct HeadlessServer {
     pub slimproto_addr: Option<SocketAddr>,
     pub slimproto_http_addr: Option<SocketAddr>,
     pub ws_rpc_addr: Option<SocketAddr>,
-    shutdown_tx: flume::Sender<()>,
+    shutdown_tx: flume::Sender<flume::Sender<()>>,
 }
 
 impl HeadlessServer {
     pub fn shutdown(self) {
-        let _ = self.shutdown_tx.send(());
+        let (ack_tx, ack_rx) = flume::bounded(1);
+        if self.shutdown_tx.send(ack_tx).is_ok() {
+            let _ = ack_rx.recv_timeout(Duration::from_secs(2));
+        }
     }
 }
 
@@ -232,6 +235,7 @@ struct CoreSharedState {
     playback: Arc<Mutex<PlaybackState>>,
     queue: Arc<Mutex<QueueSnapshot>>,
     zones: Arc<Mutex<ZonesSnapshot>>,
+    ui_prefs: Arc<Mutex<UiPrefs>>,
     db: SqliteStore,
     evt_bcast: broadcast::Sender<CoreEvent>,
 }
@@ -240,6 +244,19 @@ struct CoreSharedState {
 pub struct CoreHandle {
     pub cmd_tx: flume::Sender<CoreCommand>,
     pub evt_rx: flume::Receiver<CoreEvent>,
+    pub initial_ui_prefs: UiPrefs,
+    shutdown_tx: Option<flume::Sender<flume::Sender<()>>>,
+}
+
+impl CoreHandle {
+    pub fn shutdown_and_flush(&self) {
+        if let Some(tx) = &self.shutdown_tx {
+            let (ack_tx, ack_rx) = flume::bounded(1);
+            if tx.send(ack_tx).is_ok() {
+                let _ = ack_rx.recv_timeout(Duration::from_secs(2));
+            }
+        }
+    }
 }
 
 struct CoreRuntime {
@@ -276,7 +293,6 @@ struct CoreRuntime {
     network_settings: NetworkSettings,
     server_status: ServerStatus,
     shortcuts: Vec<ShortcutBinding>,
-    ui_prefs: UiPrefs,
     enricher: Enricher,
     transport: Arc<Mutex<TransportManager>>,
     shared: CoreSharedState,
@@ -439,10 +455,18 @@ impl CoreRuntime {
             audio.set_output_config(cfg);
         }
 
+        let ui_prefs: UiPrefs = library
+            .db()
+            .get_pref("ui_prefs_json")
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
         let shared = CoreSharedState {
             playback: Arc::new(Mutex::new(PlaybackState::default())),
             queue: Arc::new(Mutex::new(QueueSnapshot::default())),
             zones: Arc::new(Mutex::new(ZonesSnapshot::default())),
+            ui_prefs: Arc::new(Mutex::new(ui_prefs)),
             db: library.db().clone(),
             evt_bcast,
         };
@@ -464,13 +488,6 @@ impl CoreRuntime {
             .and_then(|s| serde_json::from_str(&s).ok())
             .filter(|v: &Vec<ShortcutBinding>| !v.is_empty())
             .unwrap_or_else(default_shortcuts);
-        let ui_prefs: UiPrefs = library
-            .db()
-            .get_pref("ui_prefs_json")
-            .ok()
-            .flatten()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
         let server_status = ServerStatus {
             mode: mode_label,
             data_dir: data_dir.to_string_lossy().to_string(),
@@ -512,7 +529,6 @@ impl CoreRuntime {
             network_settings,
             server_status,
             shortcuts,
-            ui_prefs,
             enricher,
             transport: Arc::new(Mutex::new(TransportManager::new())),
             shared,
@@ -540,6 +556,9 @@ impl CoreRuntime {
             }
             CoreEvent::ZonesUpdated(z) => {
                 *self.shared.zones.lock().unwrap() = z.clone();
+            }
+            CoreEvent::UiPrefsUpdated(p) => {
+                *self.shared.ui_prefs.lock().unwrap() = *p;
             }
             _ => {}
         }
@@ -1949,6 +1968,8 @@ impl CoreRuntime {
             CoreCommand::RestoreDatabase(src) => {
                 let db = self.library.db().clone();
                 let tx = self.evt_tx.clone();
+                let evt_bcast = self.shared.evt_bcast.clone();
+                let shared_ui_prefs = self.shared.ui_prefs.clone();
                 let profile_id = self.active_profile_id;
                 let local_radio = self.local_radio_enabled;
                 let meta_settings = self.metadata_settings.clone();
@@ -1969,6 +1990,8 @@ impl CoreRuntime {
                             .flatten()
                             .and_then(|s| serde_json::from_str(&s).ok())
                             .unwrap_or_default();
+                        *shared_ui_prefs.lock().unwrap() = restored_ui_prefs;
+                        let _ = evt_bcast.send(CoreEvent::UiPrefsUpdated(restored_ui_prefs));
                         let _ = tx.send(CoreEvent::UiPrefsUpdated(restored_ui_prefs));
                     }
                     Err(e) => {
@@ -2004,13 +2027,6 @@ impl CoreRuntime {
                         }
                         let gs = build_graph_state_from_db(&db, profile_id, local_radio, meta_settings);
                         let _ = tx.send(CoreEvent::GraphStateUpdated(gs));
-                        let restored_ui_prefs: UiPrefs = db
-                            .get_pref("ui_prefs_json")
-                            .ok()
-                            .flatten()
-                            .and_then(|s| serde_json::from_str(&s).ok())
-                            .unwrap_or_default();
-                        let _ = tx.send(CoreEvent::UiPrefsUpdated(restored_ui_prefs));
                     }
                     Err(e) => {
                         let _ = tx.send(CoreEvent::Error(format!("cleanup failed: {e}")));
@@ -2101,7 +2117,6 @@ impl CoreRuntime {
                 if let Ok(json) = serde_json::to_string(&prefs) {
                     let _ = self.library.db().set_pref("ui_prefs_json".into(), json);
                 }
-                self.ui_prefs = prefs;
                 self.emit(CoreEvent::UiPrefsUpdated(prefs));
             }
         }
@@ -2407,7 +2422,12 @@ fn ensure_portable_subdirs(base: &Path) -> std::io::Result<()> {
 
 pub fn connect_remote(addr: &str) -> CoreResult<CoreHandle> {
     let (cmd_tx, evt_rx) = retrono_transport::connect_remote(addr)?;
-    Ok(CoreHandle { cmd_tx, evt_rx })
+    Ok(CoreHandle {
+        cmd_tx,
+        evt_rx,
+        initial_ui_prefs: UiPrefs::default(),
+        shutdown_tx: None,
+    })
 }
 
 pub fn start_embedded() -> CoreHandle {
@@ -2450,12 +2470,13 @@ pub fn start_headless(cfg: ServerConfig) -> CoreResult<HeadlessServer> {
 fn start_with_config(cfg: ServerConfig) -> CoreResult<HeadlessServer> {
     let (cmd_tx, cmd_rx) = flume::unbounded();
     let (evt_tx, evt_rx) = flume::unbounded();
-    let (shutdown_tx, shutdown_rx) = flume::bounded::<()>(1);
+    let (shutdown_tx, shutdown_rx) = flume::bounded::<flume::Sender<()>>(1);
     let (ready_tx, ready_rx) = flume::bounded::<(
         Option<SocketAddr>,
         Option<SocketAddr>,
         Option<SocketAddr>,
         Option<SocketAddr>,
+        UiPrefs,
     )>(1);
     let cmd_tx_c = cmd_tx.clone();
     let evt_tx_c = evt_tx.clone();
@@ -2533,6 +2554,7 @@ fn start_with_config(cfg: ServerConfig) -> CoreResult<HeadlessServer> {
                             CoreEvent::PlaybackUpdated(shared_init.playback.lock().unwrap().clone()),
                             CoreEvent::QueueUpdated(shared_init.queue.lock().unwrap().clone()),
                             CoreEvent::ZonesUpdated(shared_init.zones.lock().unwrap().clone()),
+                            CoreEvent::UiPrefsUpdated(*shared_init.ui_prefs.lock().unwrap()),
                         ];
                         if let Ok(snap) = shared_init.db.snapshot() {
                             out.push(CoreEvent::LibraryUpdated(snap));
@@ -2545,6 +2567,7 @@ fn start_with_config(cfg: ServerConfig) -> CoreResult<HeadlessServer> {
                             CoreEvent::PlaybackUpdated(shared_resync.playback.lock().unwrap().clone()),
                             CoreEvent::QueueUpdated(shared_resync.queue.lock().unwrap().clone()),
                             CoreEvent::ZonesUpdated(shared_resync.zones.lock().unwrap().clone()),
+                            CoreEvent::UiPrefsUpdated(*shared_resync.ui_prefs.lock().unwrap()),
                         ]
                     });
                     let bind_orat = SocketAddr::new(cfg.bind_ip, cfg.network.orat_port);
@@ -2600,11 +2623,18 @@ fn start_with_config(cfg: ServerConfig) -> CoreResult<HeadlessServer> {
                 core.emit_zones();
                 core.emit_network_status();
                 core.emit(CoreEvent::ShortcutsUpdated(core.shortcuts.clone()));
-                core.emit(CoreEvent::UiPrefsUpdated(core.ui_prefs));
+                let initial_ui_prefs = *core.shared.ui_prefs.lock().unwrap();
+                core.emit(CoreEvent::UiPrefsUpdated(initial_ui_prefs));
                 let mut init_state = core.audio.state();
                 core.meta_resolver.enrich(&mut init_state);
                 core.emit(CoreEvent::PlaybackUpdated(init_state));
-                let _ = ready_tx.send((orat_addr, slim_addr, slim_http_addr, ws_addr));
+                let _ = ready_tx.send((
+                    orat_addr,
+                    slim_addr,
+                    slim_http_addr,
+                    ws_addr,
+                    initial_ui_prefs,
+                ));
 
                 // Emit heavy startup snapshots asynchronously so core startup never blocks.
                 {
@@ -2633,20 +2663,21 @@ fn start_with_config(cfg: ServerConfig) -> CoreResult<HeadlessServer> {
                         }
                         let gs = build_graph_state_from_db(&db, profile_id, local_radio, meta_settings);
                         let _ = tx.send(CoreEvent::GraphStateUpdated(gs));
-                        let restored_ui_prefs: UiPrefs = db
-                            .get_pref("ui_prefs_json")
-                            .ok()
-                            .flatten()
-                            .and_then(|s| serde_json::from_str(&s).ok())
-                            .unwrap_or_default();
-                        let _ = tx.send(CoreEvent::UiPrefsUpdated(restored_ui_prefs));
                     });
                 }
 
                 let mut tick = tokio::time::interval(Duration::from_millis(250));
                 loop {
                     tokio::select! {
-                        Ok(()) = shutdown_rx.recv_async() => break,
+                        Ok(ack) = shutdown_rx.recv_async() => {
+                            while let Ok(cmd) = cmd_rx.try_recv() {
+                                core.handle(cmd);
+                            }
+                            core.flush_dsp_if_dirty();
+                            let _ = core.library.db().flush();
+                            let _ = ack.send(());
+                            break;
+                        }
                         cmd = cmd_rx.recv_async() => match cmd {
                             Ok(cmd) => core.handle(cmd),
                             Err(_) => break,
@@ -2708,6 +2739,7 @@ fn start_with_config(cfg: ServerConfig) -> CoreResult<HeadlessServer> {
                     }
                 }
                 core.flush_dsp_if_dirty();
+                let _ = core.library.db().flush();
                 if let Some(mut s) = ws_srv {
                     s.shutdown();
                 }
@@ -2719,12 +2751,17 @@ fn start_with_config(cfg: ServerConfig) -> CoreResult<HeadlessServer> {
         })
         .expect("failed to spawn core thread");
 
-    let (orat_addr, slimproto_addr, slimproto_http_addr, ws_rpc_addr) = ready_rx
+    let (orat_addr, slimproto_addr, slimproto_http_addr, ws_rpc_addr, initial_ui_prefs) = ready_rx
         .recv_timeout(Duration::from_secs(5))
-        .unwrap_or((None, None, None, None));
+        .unwrap_or((None, None, None, None, UiPrefs::default()));
 
     Ok(HeadlessServer {
-        core: CoreHandle { cmd_tx, evt_rx },
+        core: CoreHandle {
+            cmd_tx,
+            evt_rx,
+            initial_ui_prefs,
+            shutdown_tx: Some(shutdown_tx.clone()),
+        },
         orat_addr,
         slimproto_addr,
         slimproto_http_addr,
@@ -3442,20 +3479,50 @@ mod tests {
         let orat_addr = srv.orat_addr.expect("ORAT remote server should bind");
         let ws_addr = srv.ws_rpc_addr.expect("WS RPC server should bind");
 
+        let expected_ui_prefs = UiPrefs {
+            theme_mode: retrono_core::ThemeMode::Light,
+            sidebar_collapsed: Some(true),
+        };
+        srv.core
+            .cmd_tx
+            .send(CoreCommand::SetUiPrefs(expected_ui_prefs))
+            .unwrap();
+        let pref_deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_server_pref = false;
+        while Instant::now() < pref_deadline {
+            if let Ok(CoreEvent::UiPrefsUpdated(p)) =
+                srv.core.evt_rx.recv_timeout(Duration::from_millis(100))
+            {
+                if p == expected_ui_prefs {
+                    saw_server_pref = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_server_pref, "server should apply SetUiPrefs");
+
         // 1. Remote client round-trip via ORAT TCP control.
         let remote = connect_remote(&orat_addr.to_string()).unwrap();
         remote.cmd_tx.send(CoreCommand::SetVolume(0.42)).unwrap();
         let deadline = Instant::now() + Duration::from_secs(3);
         let mut saw_vol = false;
-        while Instant::now() < deadline {
-            if let Ok(CoreEvent::PlaybackUpdated(st)) = remote.evt_rx.recv_timeout(Duration::from_millis(100)) {
-                if (st.volume - 0.42).abs() < 0.01 {
+        let mut saw_remote_ui_prefs = false;
+        while Instant::now() < deadline && (!saw_vol || !saw_remote_ui_prefs) {
+            match remote.evt_rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(CoreEvent::PlaybackUpdated(st)) if (st.volume - 0.42).abs() < 0.01 => {
                     saw_vol = true;
-                    break;
                 }
+                Ok(CoreEvent::UiPrefsUpdated(p)) if p == expected_ui_prefs => {
+                    saw_remote_ui_prefs = true;
+                }
+                _ => {}
             }
         }
         assert!(saw_vol, "remote client should observe updated volume");
+        assert!(
+            saw_remote_ui_prefs,
+            "remote client should receive initial UiPrefsUpdated on connect"
+        );
 
         // 2. WebSocket JSON-RPC round-trip + subscribe notification.
         let url = format!("ws://{ws_addr}");
@@ -3544,32 +3611,32 @@ mod tests {
             .unwrap()
             .as_nanos();
         let data_dir = std::env::temp_dir().join(format!("retrono_ui_prefs_{nanos}"));
-        let expected = UiPrefs {
+        let expected_light = UiPrefs {
             theme_mode: retrono_core::ThemeMode::Light,
             sidebar_collapsed: Some(true),
         };
+        let expected_dark = UiPrefs {
+            theme_mode: retrono_core::ThemeMode::Dark,
+            sidebar_collapsed: Some(false),
+        };
 
+        // Queue SetUiPrefs and immediately flush/shutdown without waiting for the event.
         {
             let handle = start_embedded_in(data_dir.clone());
-            handle.cmd_tx.send(CoreCommand::SetUiPrefs(expected)).unwrap();
-            let deadline = Instant::now() + Duration::from_secs(5);
-            let mut saved = false;
-            while Instant::now() < deadline {
-                if let Ok(CoreEvent::UiPrefsUpdated(p)) =
-                    handle.evt_rx.recv_timeout(Duration::from_millis(100))
-                {
-                    if p == expected {
-                        saved = true;
-                        break;
-                    }
-                }
-            }
-            assert!(saved, "expected UiPrefsUpdated after SetUiPrefs");
-            drop(handle);
+            handle
+                .cmd_tx
+                .send(CoreCommand::SetUiPrefs(expected_light))
+                .unwrap();
+            handle.shutdown_and_flush();
         }
 
+        // Restart: initial_ui_prefs must be populated on Frame 0 and UiPrefsUpdated emitted.
         {
             let handle = start_embedded_in(data_dir.clone());
+            assert_eq!(
+                handle.initial_ui_prefs, expected_light,
+                "initial_ui_prefs should reflect persisted values immediately"
+            );
             let deadline = Instant::now() + Duration::from_secs(5);
             let mut restored = None;
             while Instant::now() < deadline {
@@ -3580,8 +3647,26 @@ mod tests {
                     break;
                 }
             }
-            assert_eq!(restored, Some(expected), "ui prefs should persist across restart");
-            drop(handle);
+            assert_eq!(
+                restored,
+                Some(expected_light),
+                "ui prefs should persist across restart"
+            );
+            handle
+                .cmd_tx
+                .send(CoreCommand::SetUiPrefs(expected_dark))
+                .unwrap();
+            handle.shutdown_and_flush();
+        }
+
+        // Toggle back and verify second restart restores updated prefs.
+        {
+            let handle = start_embedded_in(data_dir.clone());
+            assert_eq!(
+                handle.initial_ui_prefs, expected_dark,
+                "toggled ui prefs should persist across second restart"
+            );
+            handle.shutdown_and_flush();
         }
 
         let _ = std::fs::remove_dir_all(&data_dir);
