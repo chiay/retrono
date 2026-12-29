@@ -155,7 +155,7 @@ flowchart LR
     - **macOS:** Universal `.dmg` (Apple Silicon + Intel)
     - **Linux:** `.AppImage`, `.deb`, and Flatpak manifest
   - Accessibility pass (keyboard navigation, focus rings, contrast audit across Dark/Light themes) and final performance/memory audit.
-  - Post-`v0.1.0-alpha` through `v0.1.4-alpha` polish: Linux ARM64 (`aarch64`) headless packages (`.deb` / `.tar.gz` with systemd units), macOS Apple Silicon universal signed `.dmg`, Windows embedded executable icons, Apache-2.0 / MPL-2.0 / CC BY-SA 4.0 compliance + `cargo-deny` CI gate, styled format/`Hi-Res`/`MIX` badges & track bitrate display, and synced Audio Output Zone mode reporting (including WASAPI Exclusive fallback surfacing).
+  - Post-`v0.1.0-alpha` through `v0.1.5-alpha` polish: Linux ARM64 (`aarch64`) headless packages (`.deb` / `.tar.gz` with systemd units), macOS Apple Silicon universal signed `.dmg`, Windows embedded executable icons, Apache-2.0 / MPL-2.0 / CC BY-SA 4.0 compliance + `cargo-deny` CI gate, styled format/`Hi-Res`/`MIX` badges & track bitrate display, synced Audio Output Zone mode reporting (including WASAPI Exclusive fallback surfacing), artwork isolation + default cover, UI/play-action persistence, window-level slider/EQ/waveform drag scrubbing, Display Mode controls, Device Picker Network tab, single-scrollbar polish, tooltips & cleanup confirmation, OS media key idempotency, and per-profile preferences with profile rename/delete.
 - **Verification & Exit Criteria:**
   - Clean install and playback verified on Windows 11, macOS (Apple Silicon & Intel), and Linux (Wayland & X11).
   - Windows Portable mode verified to keep 100% of files inside its single folder with zero external writes.

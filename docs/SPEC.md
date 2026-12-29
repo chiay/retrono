@@ -1,6 +1,6 @@
 # Retrono — Product & UX Specification
 
-> **Status:** v0.1.4-alpha (M0–M7 Complete; M8 Planned)  
+> **Status:** v0.1.5-alpha (M0–M7 Complete; M8 Planned)  
 > **Target:** Open-Source, Audiophile-Grade Desktop Music Player & Media Library in Rust + GPUI  
 > **Platforms:** Windows, macOS, Linux  
 > **Cost & Auth Model:** 100% Free, Open-Source, Local-First (Zero Sign-In, Zero Subscription)
@@ -229,7 +229,7 @@ Runs automatically in the background (configurable thread count / throttling) an
 | **Extensions** | Local WebSocket/REST control API toggle, paired local apps/integrations, OS media key integration (SMTC / MediaPlayer / MPRIS2). |
 | **Setup & Network** | Mode selection (*Embedded Local Core* vs. *Connect to Remote `retrono-server`*), network discovery, SlimProto & WebSocket JSON-RPC controls, endpoint refresh, metadata provider toggles (MusicBrainz, Cover Art Archive, Wikipedia, LRCLIB, Radio Browser, OPRA). |
 | **Keyboard Shortcuts** | Searchable reference and remappable keybindings table. |
-| **About Retrono** | Version (`v0.1.4-alpha`), Apache-2.0 license, repository link, distribution mode (Portable vs. Installed), Trademark Notice (including Steinberg ASIO), Audio Hardware & Hearing Safety disclaimer, and Open-Source / MPL-2.0 / CC BY-SA 4.0 notices. |
+| **About Retrono** | Version (`v0.1.5-alpha`), Apache-2.0 license, repository link, distribution mode (Portable vs. Installed), Trademark Notice (including Steinberg ASIO), Audio Hardware & Hearing Safety disclaimer, and Open-Source / MPL-2.0 / CC BY-SA 4.0 notices. |
 
 ### 4.11 Default Keyboard Shortcuts
 | Action | Windows / Linux | macOS |

@@ -10,7 +10,7 @@ permissions:
   contents: write
 
 env:
-  VERSION: 0.1.4-alpha
+  VERSION: 0.1.5-alpha
 
 jobs:
   package-windows:

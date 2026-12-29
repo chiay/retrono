@@ -1,6 +1,6 @@
 # Retrono — Technical Architecture
 
-> **Status:** v0.1.4-alpha (M0–M7 Complete; M8 Planned)  
+> **Status:** v0.1.5-alpha (M0–M7 Complete; M8 Planned)  
 > **Stack:** Rust + GPUI (`gpui-kit` / `gpui-component`) + SQLite (`rusqlite` + WAL + FTS5 + `sqlite-vec`) + `symphonia` (opt-in `--features aac`, optional `--features ffmpeg`) + pure-Rust `ebur128` & `rustfft` (23D acoustic vectors) + ORAT & SlimProto  
 > **Platforms:** Windows (DirectX 11/12, WASAPI/ASIO), macOS (Metal, CoreAudio), Linux (Vulkan, ALSA/PipeWire)
 
