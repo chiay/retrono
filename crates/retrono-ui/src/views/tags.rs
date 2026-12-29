@@ -16,7 +16,6 @@ pub fn render_tags(
     selected_tag: Option<i64>,
     tagged_albums: &[AlbumSummary],
     tagged_tracks: Arc<[TrackRow]>,
-    tracks_scroll: &UniformListScrollHandle,
     new_tag_input: &Entity<InputState>,
     layout: LayoutMetrics,
     palette: Palette,
@@ -107,53 +106,47 @@ pub fn render_tags(
     );
 
     let has_tracks = !tagged_tracks.is_empty();
-    let track_count = tagged_tracks.len();
     let paths: Arc<[PathBuf]> = Arc::from(
         tagged_tracks.iter().map(|t| t.path.clone()).collect::<Vec<_>>(),
     );
-    let track_list_h = ((track_count as f32) * 34.0).clamp(68.0, 420.0);
-    let track_list = uniform_list("tg-tracks-list", track_count, move |range, _, _| {
-        range
-            .map(|i| {
-                let t = &tagged_tracks[i];
-                let cb = on_play.clone();
-                let q = paths.clone();
-                div()
-                    .id(("tg-tr", i))
-                    .flex()
-                    .flex_shrink_0()
-                    .items_center()
-                    .justify_between()
-                    .w_full()
-                    .min_w_0()
-                    .h(px(34.0))
-                    .gap_3()
-                    .px_3()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(palette.bg_hover))
-                    .on_click(move |_, w, cx| cb(q.clone(), i, w, cx))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_sm()
-                            .text_color(palette.text_primary)
-                            .child(t.title.clone()),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_xs()
-                            .text_color(palette.text_secondary)
-                            .child(fmt_duration(t.duration_secs)),
-                    )
-            })
-            .collect()
-    })
-    .size_full()
-    .track_scroll(tracks_scroll);
+    let mut track_list = div().flex().flex_col().flex_shrink_0().w_full();
+    for (i, t) in tagged_tracks.iter().enumerate() {
+        let cb = on_play.clone();
+        let q = paths.clone();
+        track_list = track_list.child(
+            div()
+                .id(("tg-tr", i))
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .justify_between()
+                .w_full()
+                .min_w_0()
+                .h(px(34.0))
+                .gap_3()
+                .px_3()
+                .rounded_sm()
+                .cursor_pointer()
+                .hover(|s| s.bg(palette.bg_hover))
+                .on_click(move |_, w, cx| cb(q.clone(), i, w, cx))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_sm()
+                        .text_color(palette.text_primary)
+                        .child(t.title.clone()),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(palette.text_secondary)
+                        .child(fmt_duration(t.duration_secs)),
+                ),
+        );
+    }
 
     div()
         .flex()
@@ -221,17 +214,7 @@ pub fn render_tags(
         .when(!tagged_albums.is_empty(), |el| {
             el.child(div().flex_shrink_0().child(albums_grid))
         })
-        .when(has_tracks, |el| {
-            el.child(
-                div()
-                    .relative()
-                    .flex_shrink_0()
-                    .w_full()
-                    .h(px(track_list_h))
-                    .child(track_list)
-                    .vertical_scrollbar(tracks_scroll),
-            )
-        })
+        .when(has_tracks, |el| el.child(track_list))
         .overflow_y_scrollbar()
         .id("view-tags")
 }

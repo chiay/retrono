@@ -7,7 +7,6 @@ use std::sync::Arc;
 
 pub fn render_search_results(
     results: &SearchResults,
-    tracks_scroll: &UniformListScrollHandle,
     layout: LayoutMetrics,
     palette: Palette,
     on_open_album: impl Fn(i64, &mut Window, &mut App) + Clone + 'static,
@@ -117,39 +116,33 @@ pub fn render_search_results(
     }
 
     if !results.tracks.is_empty() {
-        let tracks_arc: Arc<[retrono_core::TrackRow]> = Arc::from(results.tracks.as_slice());
         let paths: Arc<[PathBuf]> = Arc::from(
             results.tracks.iter().map(|t| t.path.clone()).collect::<Vec<_>>(),
         );
-        let t_count = tracks_arc.len();
-        let list_h = ((t_count as f32) * 36.0).clamp(36.0, 420.0);
-        let list = uniform_list("sr-tracks-list", t_count, move |range, _, _| {
-            range
-                .map(|idx| {
-                    let t = &tracks_arc[idx];
-                    let cb = on_play.clone();
-                    let q = paths.clone();
-                    div()
-                        .id(("sr-track", idx))
-                        .flex()
-                        .items_center()
-                        .w_full()
-                        .min_w_0()
-                        .h(px(36.0))
-                        .px_3()
-                        .gap_3()
-                        .rounded_sm()
-                        .cursor_pointer()
-                        .hover(|s| s.bg(palette.bg_hover))
-                        .on_click(move |_, w, cx| cb(q.clone(), idx, w, cx))
-                        .child(div().flex_1().min_w_0().truncate().text_sm().text_color(palette.text_primary).child(t.title.clone()))
-                        .child(div().w(px(artist_col_w)).flex_shrink_0().overflow_hidden().truncate().text_xs().text_color(palette.text_secondary).child(t.artist_name.clone()))
-                        .child(div().flex_shrink_0().text_xs().text_color(palette.text_secondary).child(fmt_duration(t.duration_secs)))
-                })
-                .collect()
-        })
-        .size_full()
-        .track_scroll(tracks_scroll);
+        let mut list = div().flex().flex_col().flex_shrink_0().w_full();
+        for (idx, t) in results.tracks.iter().enumerate() {
+            let cb = on_play.clone();
+            let q = paths.clone();
+            list = list.child(
+                div()
+                    .id(("sr-track", idx))
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .w_full()
+                    .min_w_0()
+                    .h(px(36.0))
+                    .px_3()
+                    .gap_3()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(palette.bg_hover))
+                    .on_click(move |_, w, cx| cb(q.clone(), idx, w, cx))
+                    .child(div().flex_1().min_w_0().truncate().text_sm().text_color(palette.text_primary).child(t.title.clone()))
+                    .child(div().w(px(artist_col_w)).flex_shrink_0().overflow_hidden().truncate().text_xs().text_color(palette.text_secondary).child(t.artist_name.clone()))
+                    .child(div().flex_shrink_0().text_xs().text_color(palette.text_secondary).child(fmt_duration(t.duration_secs))),
+            );
+        }
         content = content.child(
             div()
                 .flex()
@@ -157,14 +150,7 @@ pub fn render_search_results(
                 .flex_col()
                 .gap_2()
                 .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(palette.text_secondary).child("TRACKS"))
-                .child(
-                    div()
-                        .relative()
-                        .w_full()
-                        .h(px(list_h))
-                        .child(list)
-                        .vertical_scrollbar(tracks_scroll),
-                ),
+                .child(list),
         );
     }
 

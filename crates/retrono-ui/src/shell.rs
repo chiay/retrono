@@ -559,9 +559,6 @@ pub struct ShellView {
     folders_scroll: UniformListScrollHandle,
     playlists_scroll: UniformListScrollHandle,
     history_scroll: UniformListScrollHandle,
-    tags_tracks_scroll: UniformListScrollHandle,
-    search_tracks_scroll: UniformListScrollHandle,
-    radio_dir_scroll: UniformListScrollHandle,
     queue_upcoming_scroll: UniformListScrollHandle,
     opra_scroll: UniformListScrollHandle,
     media_controls: OsMediaControls,
@@ -591,9 +588,6 @@ impl ShellView {
         let folders_scroll = UniformListScrollHandle::new();
         let playlists_scroll = UniformListScrollHandle::new();
         let history_scroll = UniformListScrollHandle::new();
-        let tags_tracks_scroll = UniformListScrollHandle::new();
-        let search_tracks_scroll = UniformListScrollHandle::new();
-        let radio_dir_scroll = UniformListScrollHandle::new();
         let queue_upcoming_scroll = UniformListScrollHandle::new();
         let opra_scroll = UniformListScrollHandle::new();
 
@@ -1215,9 +1209,6 @@ impl ShellView {
             folders_scroll,
             playlists_scroll,
             history_scroll,
-            tags_tracks_scroll,
-            search_tracks_scroll,
-            radio_dir_scroll,
             queue_upcoming_scroll,
             opra_scroll,
             media_controls,
@@ -1835,7 +1826,6 @@ impl ShellView {
                     self.selected_tag_id,
                     &self.tagged_albums,
                     self.tagged_tracks_arc.clone(),
-                    &self.tags_tracks_scroll,
                     &self.new_tag_input,
                     layout,
                     palette,
@@ -1874,7 +1864,6 @@ impl ShellView {
                 render_live_radio(
                     &self.graph.radio_stations,
                     &self.radio_directory,
-                    &self.radio_dir_scroll,
                     &self.radio_search_input,
                     layout,
                     palette,
@@ -2197,7 +2186,6 @@ impl ShellView {
                 let v_play = view;
                 render_search_results(
                     &self.search_results,
-                    &self.search_tracks_scroll,
                     layout,
                     palette,
                     move |album_id, _, cx| {

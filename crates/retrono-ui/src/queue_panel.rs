@@ -62,7 +62,9 @@ pub fn render_queue_panel(
         .flex_col()
         .flex_1()
         .min_h_0()
-        .gap_1();
+        .w_full()
+        .gap_2()
+        .overflow_hidden();
 
     if !queue.history.is_empty() {
         body = body.child(
@@ -75,7 +77,7 @@ pub fn render_queue_panel(
                 .text_color(palette.text_secondary)
                 .child("PREVIOUSLY PLAYED"),
         );
-        for entry in queue.history.iter().rev().take(8).rev() {
+        for entry in queue.history.iter().rev().take(2).rev() {
             body = body.child(static_row(entry, true, palette));
         }
     }
@@ -123,7 +125,6 @@ pub fn render_queue_panel(
     } else {
         let upcoming_arc: Arc<[QueueEntry]> = Arc::from(queue.upcoming.as_slice());
         let count = upcoming_arc.len();
-        let list_h = ((count as f32) * 44.0).clamp(44.0, (max_height - 160.0).max(88.0));
         let up_list = uniform_list("q-upcoming-list", count, move |range, _, _| {
             range
                 .map(|idx| {
@@ -224,9 +225,9 @@ pub fn render_queue_panel(
         body = body.child(
             div()
                 .relative()
-                .flex_shrink_0()
+                .flex_1()
+                .min_h(px(100.0))
                 .w_full()
-                .h(px(list_h))
                 .child(up_list)
                 .vertical_scrollbar(upcoming_scroll),
         );
@@ -352,7 +353,7 @@ pub fn render_queue_panel(
                         .child(ctrl_chip("qp-clear", IconName::X, Some("Clear"), false, palette, on_clear)),
                 ),
         )
-        .child(body.overflow_y_scrollbar().id("qp-scroll"))
+        .child(body)
 }
 
 fn static_row(entry: &QueueEntry, muted: bool, palette: Palette) -> impl IntoElement {
