@@ -23,6 +23,7 @@ pub struct TransferSnapshot {
     pub playing: bool,
     pub history: Vec<PathBuf>,
     pub queue: VecDeque<PathBuf>,
+    pub repeat_cycle: Vec<PathBuf>,
     pub shuffle: bool,
     pub repeat: RepeatMode,
     pub crossfade_secs: f32,
@@ -33,6 +34,7 @@ pub struct AudioEngine {
     history: Vec<PathBuf>,
     current_path: Option<PathBuf>,
     queue: VecDeque<PathBuf>,
+    repeat_cycle: Vec<PathBuf>,
     unshuffled_queue: Option<VecDeque<PathBuf>>,
     shuffle: bool,
     repeat: RepeatMode,
@@ -68,6 +70,7 @@ impl AudioEngine {
             history: Vec::new(),
             current_path: None,
             queue: VecDeque::new(),
+            repeat_cycle: Vec::new(),
             unshuffled_queue: None,
             shuffle: false,
             repeat: RepeatMode::Off,
@@ -114,40 +117,47 @@ impl AudioEngine {
     }
 
     pub fn open_files(&mut self, paths: Vec<PathBuf>) {
-        let mut iter = paths.into_iter();
-        let Some(first) = iter.next() else {
+        if paths.is_empty() {
             return;
-        };
-        self.queue.clear();
-        self.queue.extend(iter);
-        self.unshuffled_queue = None;
-        if self.shuffle {
-            let orig = self.queue.clone();
-            shuffle_deque(&mut self.queue);
-            self.unshuffled_queue = Some(orig);
         }
-        self.start_track(first);
+        self.open_tracks_at(&paths, 0);
     }
 
     pub fn open_slice(&mut self, paths: &[PathBuf]) {
-        let Some((first, rest)) = paths.split_first() else {
+        if paths.is_empty() {
             return;
-        };
+        }
+        self.open_tracks_at(paths, 0);
+    }
+
+    pub fn open_tracks_at(&mut self, paths: &[PathBuf], start_index: usize) {
+        if start_index >= paths.len() {
+            return;
+        }
+        self.repeat_cycle = paths.to_vec();
+        let first = paths[start_index].clone();
         self.queue.clear();
-        self.queue.extend(rest.iter().cloned());
-        self.unshuffled_queue = None;
         if self.shuffle {
-            let orig = self.queue.clone();
+            let orig: VecDeque<PathBuf> = paths[..start_index]
+                .iter()
+                .chain(paths[start_index + 1..].iter())
+                .cloned()
+                .collect();
+            self.queue = orig.clone();
             shuffle_deque(&mut self.queue);
             self.unshuffled_queue = Some(orig);
+        } else {
+            self.queue.extend(paths[start_index + 1..].iter().cloned());
+            self.unshuffled_queue = None;
         }
-        self.start_track(first.clone());
+        self.start_track(first);
     }
 
     pub fn open_shuffled(&mut self, paths: &[PathBuf], start_index: Option<usize>) {
         if paths.is_empty() {
             return;
         }
+        self.repeat_cycle = paths.to_vec();
         let (first, mut deque, mut orig) = if let Some(idx) = start_index.filter(|&i| i < paths.len()) {
             let first = paths[idx].clone();
             let rest: VecDeque<PathBuf> = paths[..idx]
@@ -182,8 +192,10 @@ impl AudioEngine {
 
     pub fn queue_next(&mut self, path: PathBuf) {
         self.queue.push_back(path.clone());
+        self.repeat_cycle.push(path.clone());
         if let Some(pipeline) = &self.pipeline {
             pipeline.send(EngineCtrl::QueueNext(path));
+            pipeline.send(EngineCtrl::SetRepeatCycle(self.repeat_cycle.clone()));
         }
     }
 
@@ -196,10 +208,12 @@ impl AudioEngine {
             self.open_files(paths);
             return;
         }
+        self.repeat_cycle.extend(paths.iter().cloned());
         for p in paths.into_iter().rev() {
             self.queue.push_front(p);
         }
         self.sync_pipeline_queue();
+        self.sync_pipeline_repeat_cycle();
     }
 
     pub fn add_to_queue(&mut self, paths: Vec<PathBuf>) {
@@ -211,6 +225,19 @@ impl AudioEngine {
             self.open_files(paths);
             return;
         }
+        self.repeat_cycle.extend(paths.iter().cloned());
+        self.queue.extend(paths);
+        self.sync_pipeline_queue();
+        self.sync_pipeline_repeat_cycle();
+    }
+
+    /// Appends continuation tracks (e.g. Play Across Albums or Local Radio)
+    /// without growing `repeat_cycle`.
+    pub fn append_continuation(&mut self, paths: Vec<PathBuf>) {
+        if paths.is_empty() || self.current_path.is_none() {
+            return;
+        }
+        self.sync_from_pipeline();
         self.queue.extend(paths);
         self.sync_pipeline_queue();
     }
@@ -250,28 +277,47 @@ impl AudioEngine {
         self.sync_from_pipeline();
         self.queue.clear();
         self.unshuffled_queue = None;
+        self.repeat_cycle = self.current_path.iter().cloned().collect();
         self.sync_pipeline_queue();
+        self.sync_pipeline_repeat_cycle();
     }
 
-    pub fn toggle_shuffle(&mut self) -> bool {
+    pub fn set_shuffle(&mut self, enabled: bool) -> bool {
         self.sync_from_pipeline();
-        self.shuffle = !self.shuffle;
+        if self.shuffle == enabled {
+            if let Some(pipeline) = &self.pipeline {
+                pipeline.send(EngineCtrl::SetShuffle(self.shuffle));
+            }
+            return self.shuffle;
+        }
+        self.shuffle = enabled;
         if self.shuffle {
             self.unshuffled_queue = Some(self.queue.clone());
             shuffle_deque(&mut self.queue);
         } else if let Some(orig) = self.unshuffled_queue.take() {
             self.queue = orig;
         }
+        if let Some(pipeline) = &self.pipeline {
+            pipeline.send(EngineCtrl::SetShuffle(self.shuffle));
+        }
         self.sync_pipeline_queue();
         self.shuffle
     }
 
-    pub fn cycle_repeat(&mut self) -> RepeatMode {
-        self.repeat = self.repeat.next();
+    pub fn toggle_shuffle(&mut self) -> bool {
+        self.set_shuffle(!self.shuffle)
+    }
+
+    pub fn set_repeat(&mut self, mode: RepeatMode) -> RepeatMode {
+        self.repeat = mode;
         if let Some(pipeline) = &self.pipeline {
-            pipeline.send(EngineCtrl::SetRepeatOne(self.repeat == RepeatMode::One));
+            pipeline.send(EngineCtrl::SetRepeatMode(self.repeat));
         }
         self.repeat
+    }
+
+    pub fn cycle_repeat(&mut self) -> RepeatMode {
+        self.set_repeat(self.repeat.next())
     }
 
     pub fn shuffle(&self) -> bool {
@@ -342,6 +388,12 @@ impl AudioEngine {
         }
     }
 
+    fn sync_pipeline_repeat_cycle(&self) {
+        if let Some(pipeline) = &self.pipeline {
+            pipeline.send(EngineCtrl::SetRepeatCycle(self.repeat_cycle.clone()));
+        }
+    }
+
     fn start_track(&mut self, path: PathBuf) {
         if let Some(old) = self.pipeline.take() {
             old.stop();
@@ -359,7 +411,9 @@ impl AudioEngine {
             self.muted,
             self.crossfade_secs,
             self.leveling_gain_db,
-            self.repeat == RepeatMode::One,
+            self.repeat,
+            self.shuffle,
+            self.repeat_cycle.clone(),
             self.dsp_handle.clone(),
             self.on_update.clone(),
             self.leveling_resolver.clone(),
@@ -375,6 +429,7 @@ impl AudioEngine {
             old.stop();
         }
         self.queue.clear();
+        self.repeat_cycle.clear();
         self.unshuffled_queue = None;
         self.current_path = Some(display_path.clone());
         if !display_path.to_str().is_some_and(|s| s.starts_with("radio://")) {
@@ -391,7 +446,9 @@ impl AudioEngine {
             self.muted,
             0.0,
             0.0,
+            RepeatMode::Off,
             false,
+            Vec::new(),
             self.dsp_handle.clone(),
             self.on_update.clone(),
             None,
@@ -503,11 +560,27 @@ impl AudioEngine {
         self.sync_from_pipeline();
         if let Some(next) = self.queue.pop_front() {
             self.start_track(next);
-        } else if self.repeat == RepeatMode::All && !self.history.is_empty() {
-            let mut all = std::mem::take(&mut self.history);
-            let first = all.remove(0);
-            self.queue.extend(all);
-            self.start_track(first);
+        } else if self.repeat == RepeatMode::All {
+            let mut cycle = if !self.repeat_cycle.is_empty() {
+                self.repeat_cycle.clone()
+            } else if let Some(cur) = self.current_path.clone() {
+                vec![cur]
+            } else {
+                Vec::new()
+            };
+            if self.shuffle && cycle.len() > 1 {
+                shuffle_slice(&mut cycle);
+                if self.current_path.as_ref().is_some_and(|c| cycle.first() == Some(c)) {
+                    cycle.rotate_left(1);
+                }
+            }
+            if let Some((first, rest)) = cycle.split_first() {
+                let first = first.clone();
+                self.queue = rest.iter().cloned().collect();
+                self.start_track(first);
+            } else {
+                self.stop();
+            }
         } else {
             self.stop();
         }
@@ -599,6 +672,7 @@ impl AudioEngine {
             playing: st.playing,
             history: self.history.clone(),
             queue: self.queue.clone(),
+            repeat_cycle: self.repeat_cycle.clone(),
             shuffle: self.shuffle,
             repeat: self.repeat,
             crossfade_secs: self.crossfade_secs,
@@ -611,6 +685,7 @@ impl AudioEngine {
         }
         self.history = snap.history;
         self.queue = snap.queue;
+        self.repeat_cycle = snap.repeat_cycle;
         self.unshuffled_queue = None;
         self.shuffle = snap.shuffle;
         self.repeat = snap.repeat;
@@ -631,7 +706,9 @@ impl AudioEngine {
                 self.muted,
                 self.crossfade_secs,
                 self.leveling_gain_db,
-                self.repeat == RepeatMode::One,
+                self.repeat,
+                self.shuffle,
+                self.repeat_cycle.clone(),
                 self.dsp_handle.clone(),
                 self.on_update.clone(),
                 self.leveling_resolver.clone(),
@@ -663,6 +740,23 @@ impl AudioEngine {
                 ..Default::default()
             }
         }
+    }
+}
+
+pub(crate) fn shuffle_slice<T>(slice: &mut [T]) {
+    let n = slice.len();
+    if n < 2 {
+        return;
+    }
+    let mut seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64
+        | 1;
+    for i in (1..n).rev() {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let j = (seed >> 33) as usize % (i + 1);
+        slice.swap(i, j);
     }
 }
 
@@ -1038,5 +1132,140 @@ mod tests {
 
         engine.stop();
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn open_tracks_at_shuffle_and_repeat_all_loop_naturally() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("retrono_rep_all_{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths: Vec<PathBuf> = (0..3)
+            .map(|i| {
+                let p = dir.join(format!("t{i}.wav"));
+                write_test_wav(&p, 2205, 500);
+                p
+            })
+            .collect();
+
+        // Check open_tracks_at with start_index > 0 + shuffle=true and set_shuffle(false) restore
+        {
+            let stats = Arc::new(MockStats::default());
+            let stats_fac = stats.clone();
+            let factory: BackendFactory = Arc::new(move || {
+                Box::new(SlowMockBackend {
+                    stats: stats_fac.clone(),
+                    write_delay: Duration::ZERO,
+                    max_frames_per_write: 4096,
+                })
+            });
+            let mut engine = AudioEngine::with_backend_factory(factory, Arc::new(|_| {}));
+            assert!(engine.set_shuffle(true));
+            engine.open_tracks_at(&paths, 1);
+            let (_, cur, up) = engine.queue_paths();
+            assert_eq!(cur.as_ref(), Some(&paths[1]));
+            assert_eq!(up.len(), 2);
+            assert!(!engine.set_shuffle(false));
+            let (_, _, up_restored) = engine.queue_paths();
+            assert_eq!(up_restored, vec![paths[0].clone(), paths[2].clone()]);
+            engine.stop();
+        }
+
+        // Check natural EOF RepeatMode::All sequential loop across 3 short WAVs
+        {
+            let stats = Arc::new(MockStats::default());
+            let stats_fac = stats.clone();
+            let factory: BackendFactory = Arc::new(move || {
+                Box::new(SlowMockBackend {
+                    stats: stats_fac.clone(),
+                    write_delay: Duration::ZERO,
+                    max_frames_per_write: 4096,
+                })
+            });
+            let seen: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
+            let seen_cb = seen.clone();
+            let on_update: Arc<dyn Fn(PlaybackState) + Send + Sync> = Arc::new(move |st| {
+                if let Some(t) = st.current_track {
+                    let mut guard = seen_cb.lock().unwrap();
+                    if guard.last() != Some(&t.path) {
+                        guard.push(t.path);
+                    }
+                }
+            });
+            let mut engine = AudioEngine::with_backend_factory(factory, on_update);
+            engine.set_repeat(RepeatMode::All);
+            engine.open_files(paths.clone());
+
+            let ok = wait_until(Duration::from_secs(4), || seen.lock().unwrap().len() >= 4);
+            engine.stop();
+            let list = seen.lock().unwrap().clone();
+            assert!(ok, "expected RepeatMode::All to loop naturally, saw: {list:?}");
+            assert_eq!(&list[..4], &[paths[0].clone(), paths[1].clone(), paths[2].clone(), paths[0].clone()]);
+        }
+
+        // Check natural EOF RepeatMode::All with shuffle=true loops without immediate repeat
+        {
+            let stats = Arc::new(MockStats::default());
+            let stats_fac = stats.clone();
+            let factory: BackendFactory = Arc::new(move || {
+                Box::new(SlowMockBackend {
+                    stats: stats_fac.clone(),
+                    write_delay: Duration::ZERO,
+                    max_frames_per_write: 4096,
+                })
+            });
+            let seen: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
+            let seen_cb = seen.clone();
+            let on_update: Arc<dyn Fn(PlaybackState) + Send + Sync> = Arc::new(move |st| {
+                if let Some(t) = st.current_track {
+                    let mut guard = seen_cb.lock().unwrap();
+                    guard.push(t.path);
+                }
+            });
+            let mut engine = AudioEngine::with_backend_factory(factory, on_update);
+            engine.set_repeat(RepeatMode::All);
+            engine.open_shuffled(&paths, Some(0));
+
+            let ok = wait_until(Duration::from_secs(4), || {
+                let g = seen.lock().unwrap();
+                let mut dedup = Vec::new();
+                for p in g.iter() {
+                    if dedup.last() != Some(p) {
+                        dedup.push(p.clone());
+                    }
+                }
+                dedup.len() >= 4
+            });
+            engine.stop();
+            assert!(ok, "expected shuffled RepeatMode::All to loop naturally");
+        }
+
+        // Check natural EOF RepeatMode::One keeps playing track 0
+        {
+            let stats = Arc::new(MockStats::default());
+            let stats_fac = stats.clone();
+            let factory: BackendFactory = Arc::new(move || {
+                Box::new(SlowMockBackend {
+                    stats: stats_fac.clone(),
+                    write_delay: Duration::ZERO,
+                    max_frames_per_write: 4096,
+                })
+            });
+            let mut engine = AudioEngine::with_backend_factory(factory, Arc::new(|_| {}));
+            engine.set_repeat(RepeatMode::One);
+            engine.open_files(paths.clone());
+
+            let ok = wait_until(Duration::from_secs(3), || {
+                stats.frames_written.load(Ordering::Acquire) >= 2205 * 2
+            });
+            let (_, cur, _) = engine.queue_paths();
+            engine.stop();
+            assert!(ok, "expected RepeatMode::One to keep writing frames past track 0");
+            assert_eq!(cur.as_ref(), Some(&paths[0]));
+        }
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

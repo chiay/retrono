@@ -140,6 +140,7 @@ pub enum CoreCommand {
     },
     ToggleRadioFavorite(i64),
     ToggleLocalRadio,
+    TogglePlayAcrossAlbums,
     StartLocalRadioFromTrack(i64),
     PlayDailyMix(String),
     SetMetadataSettings(MetadataSettings),

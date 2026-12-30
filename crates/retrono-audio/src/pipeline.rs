@@ -3,7 +3,7 @@ use crate::decoder::open_decoder;
 use crate::signal_path::build_signal_path_full;
 use retrono_core::{
     AudioDecoder, AudioFormat, DecodedChunk, DsdStrategy, OutputBackend, OutputConfig,
-    PlaybackState, SampleEncoding, SignalPath, SignalStage, SrcMode, TrackMeta,
+    PlaybackState, RepeatMode, SampleEncoding, SignalPath, SignalStage, SrcMode, TrackMeta,
 };
 use retrono_dsp::{
     DspHandle, DspProcessor,
@@ -13,7 +13,7 @@ use rtrb::{Consumer, Producer, RingBuffer};
 use std::collections::VecDeque;
 use std::f64::consts::FRAC_PI_2;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -22,6 +22,22 @@ struct RingWake {
     mu: Mutex<()>,
     data_ready: Condvar,
     space_ready: Condvar,
+}
+
+fn repeat_mode_to_u8(mode: RepeatMode) -> u8 {
+    match mode {
+        RepeatMode::Off => 0,
+        RepeatMode::All => 1,
+        RepeatMode::One => 2,
+    }
+}
+
+fn repeat_mode_from_u8(val: u8) -> RepeatMode {
+    match val {
+        1 => RepeatMode::All,
+        2 => RepeatMode::One,
+        _ => RepeatMode::Off,
+    }
 }
 
 impl RingWake {
@@ -91,7 +107,9 @@ pub enum EngineCtrl {
     SetMuted(bool),
     QueueNext(PathBuf),
     ReplaceQueue(VecDeque<PathBuf>),
-    SetRepeatOne(bool),
+    SetRepeatMode(RepeatMode),
+    SetShuffle(bool),
+    SetRepeatCycle(Vec<PathBuf>),
     SetCrossfadeSecs(f32),
     SetLevelingGainDb(f32),
     RefreshDsp,
@@ -182,6 +200,9 @@ impl ActivePipeline {
         initial_seek_secs: f64,
         start_paused: bool,
     ) -> Self {
+        let mut repeat_cycle = Vec::with_capacity(1 + initial_queue.len());
+        repeat_cycle.push(initial_path.clone());
+        repeat_cycle.extend(initial_queue.iter().cloned());
         Self::spawn_full(
             initial_path,
             initial_queue,
@@ -192,7 +213,13 @@ impl ActivePipeline {
             initial_muted,
             initial_crossfade_secs,
             initial_leveling_db,
-            initial_repeat_one,
+            if initial_repeat_one {
+                RepeatMode::One
+            } else {
+                RepeatMode::Off
+            },
+            false,
+            repeat_cycle,
             dsp_handle,
             on_update,
             None,
@@ -214,7 +241,9 @@ impl ActivePipeline {
         initial_muted: bool,
         initial_crossfade_secs: f32,
         initial_leveling_db: f32,
-        initial_repeat_one: bool,
+        initial_repeat: RepeatMode,
+        initial_shuffle: bool,
+        initial_repeat_cycle: Vec<PathBuf>,
         dsp_handle: DspHandle,
         on_update: Arc<dyn Fn(PlaybackState) + Send + Sync>,
         leveling_resolver: Option<LevelingResolver>,
@@ -234,7 +263,8 @@ impl ActivePipeline {
         let muted = Arc::new(AtomicBool::new(initial_muted));
         let crossfade_bits = Arc::new(AtomicU32::new(initial_crossfade_secs.max(0.0).to_bits()));
         let leveling_bits = Arc::new(AtomicU32::new(initial_leveling_db.to_bits()));
-        let repeat_one = Arc::new(AtomicBool::new(initial_repeat_one));
+        let repeat_mode = Arc::new(AtomicU8::new(repeat_mode_to_u8(initial_repeat)));
+        let shuffle_flag = Arc::new(AtomicBool::new(initial_shuffle));
 
         let initial_state = PlaybackState {
             playing: !start_paused,
@@ -268,7 +298,8 @@ impl ActivePipeline {
         let muted_c = muted.clone();
         let xf_c = crossfade_bits.clone();
         let lvl_c = leveling_bits.clone();
-        let rep_c = repeat_one.clone();
+        let rep_c = repeat_mode.clone();
+        let shuf_c = shuffle_flag.clone();
         let dsp_c = dsp_handle.clone();
         let state_c = state.clone();
         let qstate_c = queue_state.clone();
@@ -279,6 +310,7 @@ impl ActivePipeline {
                 run_pipeline(
                     initial_path,
                     initial_queue,
+                    initial_repeat_cycle,
                     output_config,
                     backend,
                     ctrl_rx,
@@ -293,6 +325,7 @@ impl ActivePipeline {
                     xf_c,
                     lvl_c,
                     rep_c,
+                    shuf_c,
                     dsp_c,
                     state_c,
                     qstate_c,
@@ -903,6 +936,7 @@ fn run_output_consumer(
 fn run_pipeline(
     first_path: PathBuf,
     mut queue: VecDeque<PathBuf>,
+    mut repeat_cycle: Vec<PathBuf>,
     config: OutputConfig,
     backend: Box<dyn OutputBackend>,
     ctrl_rx: flume::Receiver<EngineCtrl>,
@@ -916,7 +950,8 @@ fn run_pipeline(
     muted: Arc<AtomicBool>,
     crossfade_bits: Arc<AtomicU32>,
     leveling_bits: Arc<AtomicU32>,
-    repeat_one: Arc<AtomicBool>,
+    repeat_mode: Arc<AtomicU8>,
+    shuffle_flag: Arc<AtomicBool>,
     dsp_handle: DspHandle,
     state: Arc<Mutex<PlaybackState>>,
     queue_state: Arc<Mutex<PipelineQueueState>>,
@@ -1326,11 +1361,17 @@ fn run_pipeline(
                         s.queue_len = queue.len();
                         on_update(s.clone());
                     }
-                    EngineCtrl::SetRepeatOne(rep) => {
-                        repeat_one.store(rep, Ordering::Relaxed);
-                        if rep {
+                    EngineCtrl::SetRepeatMode(mode) => {
+                        repeat_mode.store(repeat_mode_to_u8(mode), Ordering::Relaxed);
+                        if mode == RepeatMode::One {
                             fade_ctx = None;
                         }
+                    }
+                    EngineCtrl::SetShuffle(enabled) => {
+                        shuffle_flag.store(enabled, Ordering::Relaxed);
+                    }
+                    EngineCtrl::SetRepeatCycle(cycle) => {
+                        repeat_cycle = cycle;
                     }
                     EngineCtrl::SetCrossfadeSecs(secs) => {
                         let clamped = secs.max(0.0);
@@ -1711,7 +1752,8 @@ fn run_pipeline(
                             let xf_secs = f32::from_bits(crossfade_bits.load(Ordering::Relaxed));
                             if fade_ctx.is_none()
                                 && xf_secs > 0.01
-                                && !repeat_one.load(Ordering::Relaxed)
+                                && repeat_mode_from_u8(repeat_mode.load(Ordering::Relaxed))
+                                    != RepeatMode::One
                                 && !queue.is_empty()
                                 && duration_secs > (xf_secs as f64) * 1.5
                                 && total_est_frames > decoded_frames
@@ -1790,7 +1832,8 @@ fn run_pipeline(
                         if !is_dsd
                             && fade_ctx.is_none()
                             && xf_secs > 0.01
-                            && !repeat_one.load(Ordering::Relaxed)
+                            && repeat_mode_from_u8(repeat_mode.load(Ordering::Relaxed))
+                                != RepeatMode::One
                             && !queue.is_empty()
                             && duration_secs > (xf_secs as f64) * 1.5
                             && total_est_frames > decoded_frames
@@ -2031,11 +2074,32 @@ fn run_pipeline(
         if xf_handed_off {
             continue;
         }
-        if repeat_one.load(Ordering::Relaxed) {
+        if repeat_mode_from_u8(repeat_mode.load(Ordering::Relaxed)) == RepeatMode::One {
             continue;
         }
         if let Some(next) = queue.pop_front() {
             current_path = next;
+        } else if repeat_mode_from_u8(repeat_mode.load(Ordering::Relaxed)) == RepeatMode::All {
+            let mut cycle = if repeat_cycle.is_empty() {
+                vec![current_path.clone()]
+            } else {
+                repeat_cycle.clone()
+            };
+            if shuffle_flag.load(Ordering::Relaxed) && cycle.len() > 1 {
+                crate::shuffle_slice(&mut cycle);
+                if cycle.first() == Some(&current_path) {
+                    cycle.rotate_left(1);
+                }
+            }
+            let mut iter = cycle.into_iter();
+            if let Some(first) = iter.next() {
+                current_path = first;
+                queue.clear();
+                queue.extend(iter);
+                queue_state.lock().unwrap().queue = queue.clone();
+            } else {
+                break;
+            }
         } else {
             break;
         }

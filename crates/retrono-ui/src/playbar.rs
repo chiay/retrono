@@ -2,7 +2,7 @@ use crate::{icons::icon, theme::Palette, waveform::render_waveform_seekbar};
 use gpui_kit::{
     assets::IconName, component::tooltip::Tooltip, prelude::FluentBuilder, *,
 };
-use retrono_core::PlaybackState;
+use retrono_core::{PlaybackState, RepeatMode};
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -34,6 +34,8 @@ fn volume_tooltip_text(muted: bool, volume: f32) -> String {
 #[allow(clippy::too_many_arguments)]
 pub fn render_playbar(
     playback: &PlaybackState,
+    shuffle: bool,
+    repeat: RepeatMode,
     palette: Palette,
     hover_ratio: Option<f32>,
     scrub_ratio: Option<f32>,
@@ -42,9 +44,11 @@ pub fn render_playbar(
     dsp_active: bool,
     zone_group_extra: usize,
     viewport_w: f32,
+    on_toggle_shuffle: impl Fn(&mut Window, &mut App) + 'static,
     on_toggle_play: impl Fn(&mut Window, &mut App) + 'static,
     on_prev: impl Fn(&mut Window, &mut App) + 'static,
     on_next: impl Fn(&mut Window, &mut App) + 'static,
+    on_cycle_repeat: impl Fn(&mut Window, &mut App) + 'static,
     on_seek: impl Fn(f64, &mut Window, &mut App) + Clone + 'static,
     on_scrub: impl Fn(Option<f32>, &mut Window, &mut App) + Clone + 'static,
     on_hover_wf: impl Fn(Option<f32>, &mut Window, &mut App) + Clone + 'static,
@@ -200,10 +204,32 @@ pub fn render_playbar(
                 .gap_1()
                 .child({
                     let has_track = playback.current_track.is_some();
+                    let repeat_icon = if repeat == RepeatMode::One {
+                        IconName::Repeat1
+                    } else {
+                        IconName::Repeat
+                    };
+                    let repeat_tooltip = match repeat {
+                        RepeatMode::Off => "Repeat: Off (Click for Repeat All)",
+                        RepeatMode::All => "Repeat: All (Click for Repeat One)",
+                        RepeatMode::One => "Repeat: One (Click to turn Off)",
+                    };
                     div()
                         .flex()
                         .items_center()
-                        .gap_3()
+                        .gap(px(if compact { 8.0 } else { 12.0 }))
+                        .child(mode_transport_btn(
+                            "pb-shuffle",
+                            IconName::Shuffle,
+                            shuffle,
+                            if shuffle {
+                                "Shuffle: On (Click to disable)"
+                            } else {
+                                "Shuffle: Off (Disables Albums & Radio)"
+                            },
+                            palette,
+                            on_toggle_shuffle,
+                        ))
                         .child(transport_btn(
                             "pb-prev",
                             IconName::SkipBack,
@@ -236,6 +262,14 @@ pub fn render_playbar(
                             if has_track { "Next Track" } else { "No track loaded" },
                             palette,
                             on_next,
+                        ))
+                        .child(mode_transport_btn(
+                            "pb-repeat",
+                            repeat_icon,
+                            repeat != RepeatMode::Off,
+                            repeat_tooltip,
+                            palette,
+                            on_cycle_repeat,
                         ))
                 })
                 .child(
@@ -451,6 +485,39 @@ pub fn render_playbar(
                         .child(div().min_w_0().truncate().child(zone_label)),
                 ),
         )
+}
+
+fn mode_transport_btn(
+    id: &'static str,
+    name: IconName,
+    active: bool,
+    tooltip: &'static str,
+    palette: Palette,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let fg = if active {
+        rgb(0xFFFFFF)
+    } else {
+        palette.text_secondary
+    };
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(26.0))
+        .rounded_full()
+        .cursor_pointer()
+        .tooltip(move |w, cx| Tooltip::new(tooltip).build(w, cx))
+        .when(active, |el| el.bg(palette.accent_primary))
+        .when(!active, |el| {
+            el.bg(palette.bg_surface)
+                .border_1()
+                .border_color(palette.border_subtle)
+                .hover(|s| s.bg(palette.bg_hover))
+        })
+        .on_click(move |_, window, cx| on_click(window, cx))
+        .child(icon(name, 13.0, fg))
 }
 
 fn transport_btn(

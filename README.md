@@ -101,7 +101,7 @@ Every sample travelling from disk to DAC is tracked in real time. Open the **Sig
 
 ### Analysis, Waveforms & Discovery
 - **Audio Analysis** — `ebur128` loudness (LUFS, True Peak, Dynamic Range `DR`, silence trimming), 2048-bin waveform envelopes, and pure-Rust 23D acoustic vectors (`rustfft`) stored in `sqlite-vec`.
-- **Listening Ergonomics** — GPU `canvas` **Waveform Seekbar**, full **Queue** (reorder, history, shuffle, repeat, crossfade, volume leveling), **Now Playing** stage, 10-foot **Display Mode**, **Profiles**, sleep timer, and OS media keys (`souvlaki` SMTC / MediaPlayer / MPRIS2).
+- **Listening Ergonomics** — GPU `canvas` **Waveform Seekbar**, playbar **Shuffle / Repeat All / Repeat One** controls, sequential **Play Across Albums** (strict Albums view order, mutually exclusive with Shuffle and Local Radio), full **Queue** (reorder, history, crossfade, volume leveling), **Now Playing** stage, 10-foot **Display Mode**, **Profiles**, sleep timer, and OS media keys (`souvlaki` SMTC / MediaPlayer / MPRIS2).
 - **Offline-First Enrichers** — Optional, SQLite-cached providers: **MusicBrainz**, **Cover Art Archive**, **Wikipedia/Wikidata**, **LRCLIB** (time-synced lyrics), **Radio Browser** (+ curated offline starter stations), **AcoustID** (`rusty-chromaprint`), and optional Discogs/Last.fm keys.
 - **Hybrid Local Radio & Daily Mixes** — Combines `sqlite-vec` acoustic similarity with library graph affinity — works 100% offline.
 

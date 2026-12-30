@@ -45,6 +45,7 @@ pub fn render_queue_panel(
     on_clear: impl Fn(&mut Window, &mut App) + 'static,
     on_shuffle: impl Fn(&mut Window, &mut App) + 'static,
     on_repeat: impl Fn(&mut Window, &mut App) + 'static,
+    on_toggle_play_across_albums: impl Fn(&mut Window, &mut App) + 'static,
     on_toggle_local_radio: impl Fn(&mut Window, &mut App) + 'static,
     on_sleep_cycle: impl Fn(&mut Window, &mut App) + 'static,
     on_save_playlist: impl Fn(&mut Window, &mut App) + 'static,
@@ -300,18 +301,29 @@ pub fn render_queue_panel(
                 .child(
                     div()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .gap_1()
-                        .child(ctrl_chip("qp-shuf", IconName::Shuffle, None, queue.shuffle, true, "Toggle Shuffle", palette, on_shuffle))
+                        .child(ctrl_chip("qp-shuf", IconName::Shuffle, None, queue.shuffle, true, "Toggle Shuffle (disables Albums & Radio)", palette, on_shuffle))
                         .child(ctrl_chip(
                             "qp-rep",
                             repeat_icon,
                             Some(queue.repeat.label()),
                             queue.repeat != RepeatMode::Off,
                             true,
-                            "Cycle Repeat Mode",
+                            "Cycle Repeat Mode (Off / All / One)",
                             palette,
                             on_repeat,
+                        ))
+                        .child(ctrl_chip(
+                            "qp-albums",
+                            IconName::Disc3,
+                            Some("Albums"),
+                            queue.play_across_albums,
+                            true,
+                            "Play Across Albums (sequential, disables Shuffle & Radio)",
+                            palette,
+                            on_toggle_play_across_albums,
                         ))
                         .child(ctrl_chip(
                             "qp-lr",
@@ -319,7 +331,7 @@ pub fn render_queue_panel(
                             Some("Radio"),
                             local_radio_enabled,
                             true,
-                            "Toggle Local Radio",
+                            "Toggle Local Radio (disables Albums & Shuffle)",
                             palette,
                             on_toggle_local_radio,
                         ))

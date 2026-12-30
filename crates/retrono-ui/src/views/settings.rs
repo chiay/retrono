@@ -11,7 +11,7 @@ use gpui_kit::{
 };
 use retrono_core::{
     BackupInfo, LibraryCleanupReport, MetadataSettings, NetworkSettings, PlayAction, Profile,
-    ServerStatus, ShortcutAction, ShortcutBinding, StorageRoot, UserStateSnapshot,
+    RepeatMode, ServerStatus, ShortcutAction, ShortcutBinding, StorageRoot, UserStateSnapshot,
     VolumeLevelingConfig, VolumeLevelingMode,
 };
 use std::path::Path;
@@ -55,6 +55,10 @@ pub fn render_settings(
     analysis_total: u64,
     volume_leveling: &VolumeLevelingConfig,
     crossfade_secs: f32,
+    shuffle: bool,
+    play_across_albums: bool,
+    local_radio_enabled: bool,
+    repeat: RepeatMode,
     metadata_settings: &MetadataSettings,
     network_settings: &NetworkSettings,
     server_status: &ServerStatus,
@@ -80,6 +84,10 @@ pub fn render_settings(
     on_set_leveling: impl Fn(VolumeLevelingMode, &mut Window, &mut App) + Clone + 'static,
     on_set_crossfade: impl Fn(f32, &mut Window, &mut App) + Clone + 'static,
     on_set_play_action: impl Fn(PlayAction, &mut Window, &mut App) + Clone + 'static,
+    on_toggle_play_across_albums: impl Fn(&mut Window, &mut App) + 'static,
+    on_toggle_local_radio: impl Fn(&mut Window, &mut App) + 'static,
+    on_toggle_shuffle: impl Fn(&mut Window, &mut App) + 'static,
+    on_cycle_repeat: impl Fn(&mut Window, &mut App) + 'static,
     on_set_metadata: impl Fn(MetadataSettings, &mut Window, &mut App) + Clone + 'static,
     on_set_network: impl Fn(NetworkSettings, &mut Window, &mut App) + Clone + 'static,
     on_refresh_network: impl Fn(&mut Window, &mut App) + 'static,
@@ -550,6 +558,55 @@ pub fn render_settings(
                     .child(setting_row("Volume Leveling", leveling_row, palette))
                     .child(setting_row("Crossfade", crossfade_row, palette))
                     .child(setting_row("Default Play Action", action_row, palette))
+                    .child(setting_row(
+                        "Playback Mode",
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1p5()
+                            .child(chip_btn(
+                                "set-mode-albums".into(),
+                                "Play Across Albums",
+                                play_across_albums,
+                                palette,
+                                on_toggle_play_across_albums,
+                            ))
+                            .child(chip_btn(
+                                "set-mode-radio".into(),
+                                "Local Radio",
+                                local_radio_enabled,
+                                palette,
+                                on_toggle_local_radio,
+                            ))
+                            .child(chip_btn(
+                                "set-mode-shuffle".into(),
+                                "Shuffle",
+                                shuffle,
+                                palette,
+                                on_toggle_shuffle,
+                            )),
+                        palette,
+                    ))
+                    .child(setting_row(
+                        "Repeat Mode",
+                        chip_btn(
+                            "set-repeat-mode".into(),
+                            repeat.label(),
+                            repeat != RepeatMode::Off,
+                            palette,
+                            on_cycle_repeat,
+                        ),
+                        palette,
+                    ))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.text_secondary)
+                            .child(
+                                "Play Across Albums, Local Radio, and Shuffle are mutually exclusive. Play Across Albums strictly follows Albums view order (A-Z) and wraps to the first album when Repeat is set to All.",
+                            ),
+                    )
                     .child(
                         div()
                             .flex()

@@ -5,8 +5,8 @@ use retrono_core::{
     AlbumIdentificationCandidate, BackupInfo, CoreCommand, CoreEvent, CoreResult, DspConfig,
     DspPreset, EndpointKind, GraphStateSnapshot, MetadataSettings, NetworkSettings, OpraProfile,
     OutputConfig, PlayActionPrefs, PlaybackState, QueueEntry, QueueSnapshot, RadioStation,
-    ServerStatus, ShortcutBinding, UiPrefs, VolumeLevelingConfig, VolumeLevelingMode, ZoneSummary,
-    ZonesSnapshot, default_shortcuts,
+    RepeatMode, ServerStatus, ShortcutBinding, UiPrefs, VolumeLevelingConfig, VolumeLevelingMode,
+    ZoneSummary, ZonesSnapshot, default_shortcuts,
 };
 use retrono_db::SqliteStore;
 use retrono_dsp::opra::{OPRA_DATABASE_URL, builtin_opra_profiles, parse_opra_jsonl, search_opra};
@@ -293,6 +293,7 @@ struct CoreRuntime {
     analyzing: Arc<AtomicBool>,
     last_logged_path: Arc<Mutex<Option<PathBuf>>>,
     local_radio_enabled: bool,
+    play_across_albums: bool,
     metadata_settings: MetadataSettings,
     network_settings: NetworkSettings,
     server_status: ServerStatus,
@@ -357,6 +358,9 @@ impl CoreRuntime {
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
         let local_radio_enabled = prof_prefs.local_radio_enabled;
+        let play_across_albums = prof_prefs.play_across_albums;
+        let initial_shuffle = prof_prefs.shuffle;
+        let initial_repeat = prof_prefs.repeat;
         if library.db().list_radio_stations().unwrap_or_default().is_empty() {
             for st in builtin_radio_stations() {
                 let _ = library.db().upsert_radio_station(st);
@@ -408,6 +412,8 @@ impl CoreRuntime {
             }));
         }
         audio.set_crossfade_secs(crossfade_secs);
+        audio.set_shuffle(initial_shuffle);
+        audio.set_repeat(initial_repeat);
         audio.set_dsp_config(dsp_config.clone());
         if let Some(cfg) = saved_output_cfg {
             audio.set_output_config(cfg);
@@ -470,6 +476,7 @@ impl CoreRuntime {
             analyzing: Arc::new(AtomicBool::new(false)),
             last_logged_path: Arc::new(Mutex::new(None)),
             local_radio_enabled,
+            play_across_albums,
             metadata_settings,
             network_settings,
             server_status,
@@ -855,6 +862,7 @@ impl CoreRuntime {
             upcoming: upcoming.iter().map(|p| self.entry_for_path(p)).collect(),
             shuffle: self.audio.shuffle(),
             repeat: self.audio.repeat(),
+            play_across_albums: self.play_across_albums,
             sleep_timer_remaining_secs: sleep_rem,
             crossfade_secs: self.audio.crossfade_secs(),
             volume_leveling: self.volume_leveling.clone(),
@@ -908,6 +916,9 @@ impl CoreRuntime {
         self.dsp_dirty_at = None;
         self.audio.set_dsp_config(prefs.dsp_config);
         self.local_radio_enabled = prefs.local_radio_enabled;
+        self.play_across_albums = prefs.play_across_albums;
+        self.audio.set_shuffle(prefs.shuffle);
+        self.audio.set_repeat(prefs.repeat);
         self.shortcuts = prefs.shortcuts.clone();
 
         self.emit_user_state();
@@ -1073,22 +1084,7 @@ impl CoreRuntime {
             }
         }
 
-        // Auto-queue similar local tracks when Local Radio is enabled and upcoming queue is empty.
-        if self.local_radio_enabled {
-            if let (Some(tid), (_, _, upcoming)) = (resolved.track_id, self.audio.queue_paths()) {
-                if upcoming.is_empty() {
-                    let mut exclude = HashSet::new();
-                    exclude.insert(tid);
-                    if let Ok(recs) = self.library.db().hybrid_local_radio(tid, &exclude, 5) {
-                        let paths: Vec<PathBuf> = recs.into_iter().map(|t| t.path).collect();
-                        if !paths.is_empty() {
-                            self.audio.add_to_queue(paths);
-                            self.emit_queue();
-                        }
-                    }
-                }
-            }
-        }
+        self.maybe_queue_continuation();
 
         self.spawn_track_enrichment(
             resolved.track_id,
@@ -1098,6 +1094,69 @@ impl CoreRuntime {
             resolved.title,
             state.duration_secs,
         );
+    }
+
+    fn persist_playback_modes(&self) {
+        let db = self.library.db();
+        let pid = self.active_profile_id;
+        let _ = db.set_profile_pref(
+            pid,
+            "play_across_albums".into(),
+            if self.play_across_albums { "1" } else { "0" }.into(),
+        );
+        let _ = db.set_profile_pref(
+            pid,
+            "local_radio_enabled".into(),
+            if self.local_radio_enabled { "1" } else { "0" }.into(),
+        );
+        let _ = db.set_profile_pref(
+            pid,
+            "shuffle_enabled".into(),
+            if self.audio.shuffle() { "1" } else { "0" }.into(),
+        );
+        let rep_str = match self.audio.repeat() {
+            RepeatMode::Off => "off",
+            RepeatMode::All => "all",
+            RepeatMode::One => "one",
+        };
+        let _ = db.set_profile_pref(pid, "repeat_mode".into(), rep_str.into());
+    }
+
+    fn maybe_queue_continuation(&mut self) {
+        let (_, cur_opt, upcoming) = self.audio.queue_paths();
+        if !upcoming.is_empty() {
+            return;
+        }
+        let Some(cur_path) = cur_opt else {
+            return;
+        };
+        if cur_path.to_str().is_some_and(|s| s.starts_with("radio://")) {
+            return;
+        }
+        let resolved = self.meta_resolver.resolve(&cur_path, "");
+        let Some(tid) = resolved.track_id else {
+            return;
+        };
+
+        if self.play_across_albums {
+            let wrap = self.audio.repeat() == RepeatMode::All;
+            if let Ok(paths) = self.library.db().next_album_tracks_after_track(tid, wrap) {
+                if !paths.is_empty() {
+                    self.audio.append_continuation(paths);
+                    self.emit_queue();
+                }
+            }
+        } else if self.local_radio_enabled {
+            let mut exclude = HashSet::new();
+            exclude.insert(tid);
+            if let Ok(recs) = self.library.db().hybrid_local_radio(tid, &exclude, 5) {
+                let paths: Vec<PathBuf> = recs.into_iter().map(|t| t.path).collect();
+                if !paths.is_empty() {
+                    self.audio.append_continuation(paths);
+                    self.emit_queue();
+                }
+            }
+        }
     }
 
     fn emit_graph_state(&self) {
@@ -1307,6 +1366,7 @@ impl CoreRuntime {
             CoreCommand::OpenFiles(paths) => {
                 self.cancel_radio();
                 self.audio.open_files(paths);
+                self.maybe_queue_continuation();
                 self.emit_queue();
             }
             CoreCommand::QueueNext(path) => {
@@ -1316,15 +1376,23 @@ impl CoreRuntime {
             CoreCommand::PlayTracks { paths, start_index } => {
                 if start_index < paths.len() {
                     self.cancel_radio();
-                    self.audio.open_slice(&paths[start_index..]);
+                    if self.play_across_albums {
+                        self.audio.set_shuffle(false);
+                    }
+                    self.audio.open_tracks_at(&paths, start_index);
+                    self.maybe_queue_continuation();
                     self.emit_queue();
                 }
             }
             CoreCommand::PlayShuffled { paths, start_index } => {
                 if !paths.is_empty() {
                     self.cancel_radio();
+                    self.play_across_albums = false;
+                    self.local_radio_enabled = false;
                     self.audio.open_shuffled(&paths, start_index);
+                    self.persist_playback_modes();
                     self.emit_queue();
+                    self.emit_graph_state();
                 }
             }
             CoreCommand::QueuePlayNext(paths) => {
@@ -1352,11 +1420,21 @@ impl CoreRuntime {
                 self.emit_queue();
             }
             CoreCommand::ToggleShuffle => {
-                self.audio.toggle_shuffle();
+                let enabled = self.audio.toggle_shuffle();
+                if enabled {
+                    self.play_across_albums = false;
+                    self.local_radio_enabled = false;
+                }
+                self.persist_playback_modes();
                 self.emit_queue();
+                self.emit_graph_state();
             }
             CoreCommand::CycleRepeat => {
-                self.audio.cycle_repeat();
+                let mode = self.audio.cycle_repeat();
+                self.persist_playback_modes();
+                if self.play_across_albums && mode == RepeatMode::All {
+                    self.maybe_queue_continuation();
+                }
                 self.emit_queue();
             }
             CoreCommand::SaveQueueAsPlaylist(name) => {
@@ -1939,11 +2017,24 @@ impl CoreRuntime {
             }
             CoreCommand::ToggleLocalRadio => {
                 self.local_radio_enabled = !self.local_radio_enabled;
-                let _ = self.library.db().set_profile_pref(
-                    self.active_profile_id,
-                    "local_radio_enabled".into(),
-                    if self.local_radio_enabled { "1" } else { "0" }.into(),
-                );
+                if self.local_radio_enabled {
+                    self.play_across_albums = false;
+                    self.audio.set_shuffle(false);
+                    self.maybe_queue_continuation();
+                }
+                self.persist_playback_modes();
+                self.emit_graph_state();
+                self.emit_queue();
+            }
+            CoreCommand::TogglePlayAcrossAlbums => {
+                self.play_across_albums = !self.play_across_albums;
+                if self.play_across_albums {
+                    self.local_radio_enabled = false;
+                    self.audio.set_shuffle(false);
+                    self.maybe_queue_continuation();
+                }
+                self.persist_playback_modes();
+                self.emit_queue();
                 self.emit_graph_state();
             }
             CoreCommand::StartLocalRadioFromTrack(track_id) => {
@@ -2304,6 +2395,9 @@ struct LoadedProfilePrefs {
     crossfade_secs: f32,
     dsp_config: DspConfig,
     local_radio_enabled: bool,
+    play_across_albums: bool,
+    shuffle: bool,
+    repeat: RepeatMode,
     ui_prefs: UiPrefs,
     shortcuts: Vec<ShortcutBinding>,
 }
@@ -2367,11 +2461,37 @@ fn load_profile_prefs(db: &SqliteStore, profile_id: i64) -> LoadedProfilePrefs {
         .flatten()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default();
-    let local_radio_enabled = db
+    let mut local_radio_enabled = db
         .get_profile_pref(profile_id, "local_radio_enabled")
         .ok()
         .flatten()
         .is_some_and(|s| s == "1" || s == "true");
+    let play_across_albums = db
+        .get_profile_pref(profile_id, "play_across_albums")
+        .ok()
+        .flatten()
+        .is_some_and(|s| s == "1" || s == "true");
+    let mut shuffle = db
+        .get_profile_pref(profile_id, "shuffle_enabled")
+        .ok()
+        .flatten()
+        .is_some_and(|s| s == "1" || s == "true");
+    if play_across_albums {
+        local_radio_enabled = false;
+        shuffle = false;
+    } else if local_radio_enabled {
+        shuffle = false;
+    }
+    let repeat = db
+        .get_profile_pref(profile_id, "repeat_mode")
+        .ok()
+        .flatten()
+        .map(|s| match s.as_str() {
+            "all" => RepeatMode::All,
+            "one" => RepeatMode::One,
+            _ => RepeatMode::Off,
+        })
+        .unwrap_or(RepeatMode::Off);
     let ui_prefs: UiPrefs = db
         .get_profile_pref(profile_id, "ui_prefs_json")
         .ok()
@@ -2391,6 +2511,9 @@ fn load_profile_prefs(db: &SqliteStore, profile_id: i64) -> LoadedProfilePrefs {
         crossfade_secs,
         dsp_config,
         local_radio_enabled,
+        play_across_albums,
+        shuffle,
+        repeat,
         ui_prefs,
         shortcuts,
     }
@@ -4490,5 +4613,224 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn play_across_albums_mutual_exclusivity_persistence_and_sequential_wrap() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let data_dir = std::env::temp_dir().join(format!("retrono_paa_{nanos}"));
+        let music_dir = data_dir.join("music");
+        let a_dir = music_dir.join("alpha");
+        let b_dir = music_dir.join("beta");
+        let c_dir = music_dir.join("gamma");
+        std::fs::create_dir_all(&a_dir).unwrap();
+        std::fs::create_dir_all(&b_dir).unwrap();
+        std::fs::create_dir_all(&c_dir).unwrap();
+
+        let write_wav = |path: &Path| {
+            let sr = 44_100u32;
+            let samples = sr as usize * 2; // 2.0s mono 16-bit so test observes queue state cleanly
+            let data_bytes = (samples * 2) as u32;
+            let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+            wav.extend_from_slice(b"RIFF");
+            wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+            wav.extend_from_slice(b"WAVEfmt ");
+            wav.extend_from_slice(&16u32.to_le_bytes());
+            wav.extend_from_slice(&1u16.to_le_bytes());
+            wav.extend_from_slice(&1u16.to_le_bytes());
+            wav.extend_from_slice(&sr.to_le_bytes());
+            wav.extend_from_slice(&(sr * 2).to_le_bytes());
+            wav.extend_from_slice(&2u16.to_le_bytes());
+            wav.extend_from_slice(&16u16.to_le_bytes());
+            wav.extend_from_slice(b"data");
+            wav.extend_from_slice(&data_bytes.to_le_bytes());
+            wav.resize(44 + data_bytes as usize, 0);
+            std::fs::write(path, wav).unwrap();
+        };
+
+        let p_a1 = a_dir.join("01.wav");
+        let p_b1 = b_dir.join("01.wav");
+        let p_b2 = b_dir.join("02.wav");
+        let p_c1 = c_dir.join("01.wav");
+        for p in [&p_a1, &p_b1, &p_b2, &p_c1] {
+            write_wav(p);
+        }
+
+        // Seed library DB directly with 3 albums in deterministic A-Z order.
+        let db = SqliteStore::open(data_dir.join("library.db")).unwrap();
+        let root = db.add_root(music_dir.clone()).unwrap();
+        let make = |dir: &Path, name: &str, album: &str, artist: &str, track_no: u32| {
+            let path = dir.join(name);
+            retrono_core::ScannedFile {
+                root_id: root.id,
+                path,
+                dir_path: dir.to_path_buf(),
+                mtime_secs: 100,
+                size_bytes: 44 + 44_100 * 4,
+                title: format!("{album} {track_no}"),
+                artist: artist.into(),
+                album_artist: artist.into(),
+                album: album.into(),
+                year: Some(2020),
+                genre: Some("Jazz".into()),
+                disc_no: 1,
+                track_no,
+                duration_secs: 2.0,
+                codec: "WAV".into(),
+                sample_rate: 44_100,
+                bit_depth: 16,
+                channels: 1,
+                format_badge: "WAV 16/44.1".into(),
+                bitrate_kbps: None,
+                artwork_hash: None,
+                artwork_sm: None,
+                artwork_lg: None,
+                dominant_rgb: None,
+                label: None,
+                composer: None,
+                conductor: None,
+                ensemble: None,
+                work_title: None,
+                movement_title: None,
+                movement_no: None,
+                credits: Vec::new(),
+            }
+        };
+        db.upsert_batch(vec![
+            make(&c_dir, "01.wav", "Gamma", "Artist C", 1),
+            make(&a_dir, "01.wav", "Alpha", "Artist A", 1),
+            make(&b_dir, "02.wav", "Beta", "Artist B", 2),
+            make(&b_dir, "01.wav", "Beta", "Artist B", 1),
+        ])
+        .unwrap();
+        let _ = db.flush();
+        drop(db);
+
+        // 1) Test mutual exclusivity & sequential album queuing + Repeat All wrap.
+        {
+            let handle = start_embedded_in(data_dir.clone());
+            let wait_q = |pred: &dyn Fn(&QueueSnapshot) -> bool| -> QueueSnapshot {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let mut last = QueueSnapshot::default();
+                while Instant::now() < deadline {
+                    if let Ok(CoreEvent::QueueUpdated(q)) =
+                        handle.evt_rx.recv_timeout(Duration::from_millis(100))
+                    {
+                        if pred(&q) {
+                            return q;
+                        }
+                        last = q;
+                    }
+                }
+                panic!("timed out waiting for expected QueueSnapshot; last={last:?}");
+            };
+            let wait_lr = |expected: bool| {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while Instant::now() < deadline {
+                    if let Ok(CoreEvent::GraphStateUpdated(gs)) =
+                        handle.evt_rx.recv_timeout(Duration::from_millis(100))
+                    {
+                        if gs.local_radio_enabled == expected {
+                            return;
+                        }
+                    }
+                }
+                panic!("timed out waiting for local_radio_enabled={expected}");
+            };
+
+            // ToggleShuffle -> shuffle=true
+            handle.cmd_tx.send(CoreCommand::ToggleShuffle).unwrap();
+            wait_q(&|q| q.shuffle && !q.play_across_albums);
+
+            // TogglePlayAcrossAlbums -> play_across_albums=true, shuffle=false, local_radio=false
+            handle.cmd_tx.send(CoreCommand::TogglePlayAcrossAlbums).unwrap();
+            wait_q(&|q| q.play_across_albums && !q.shuffle);
+            wait_lr(false);
+
+            // ToggleLocalRadio -> local_radio=true, play_across_albums=false, shuffle=false
+            handle.cmd_tx.send(CoreCommand::ToggleLocalRadio).unwrap();
+            wait_lr(true);
+            wait_q(&|q| !q.play_across_albums && !q.shuffle);
+
+            // PlayShuffled -> shuffle=true, play_across_albums=false, local_radio=false
+            handle
+                .cmd_tx
+                .send(CoreCommand::PlayShuffled {
+                    paths: Arc::from([p_a1.clone(), p_b1.clone()]),
+                    start_index: Some(0),
+                })
+                .unwrap();
+            wait_q(&|q| q.shuffle && !q.play_across_albums);
+            wait_lr(false);
+
+            // Re-enable PlayAcrossAlbums and start playing Gamma (the final album) with Repeat Off.
+            handle.cmd_tx.send(CoreCommand::TogglePlayAcrossAlbums).unwrap();
+            wait_q(&|q| q.play_across_albums && !q.shuffle);
+
+            // Wait for Alpha -> Beta -> Gamma: play Alpha first, verify Beta is lazily queued.
+            handle
+                .cmd_tx
+                .send(CoreCommand::PlayTracks {
+                    paths: Arc::from([p_a1.clone()]),
+                    start_index: 0,
+                })
+                .unwrap();
+            let q_after_alpha = wait_q(&|q| {
+                q.upcoming.iter().map(|e| e.path.clone()).collect::<Vec<_>>()
+                    == vec![p_b1.clone(), p_b2.clone()]
+            });
+            assert!(q_after_alpha.play_across_albums);
+
+            // Play Gamma (last album) with Repeat Off -> no wrap queued.
+            handle
+                .cmd_tx
+                .send(CoreCommand::PlayTracks {
+                    paths: Arc::from([p_c1.clone()]),
+                    start_index: 0,
+                })
+                .unwrap();
+            let q_gamma_off = wait_q(&|q| {
+                q.current.as_ref().is_some_and(|e| e.path == p_c1) && q.repeat == RepeatMode::Off
+            });
+            assert!(
+                q_gamma_off.upcoming.is_empty(),
+                "expected no wrap with RepeatMode::Off, got {:?}",
+                q_gamma_off.upcoming
+            );
+
+            // CycleRepeat -> All while already on final track of Gamma -> wraps immediately to Alpha!
+            handle.cmd_tx.send(CoreCommand::CycleRepeat).unwrap();
+            wait_q(&|q| {
+                q.repeat == RepeatMode::All
+                    && q.upcoming.iter().map(|e| e.path.clone()).collect::<Vec<_>>()
+                        == vec![p_a1.clone()]
+            });
+
+            handle.shutdown_and_flush();
+        }
+
+        // 2) Verify play_across_albums and repeat_mode persisted across restart.
+        {
+            let handle = start_embedded_in(data_dir.clone());
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut matched = false;
+            while Instant::now() < deadline {
+                if let Ok(CoreEvent::QueueUpdated(q)) =
+                    handle.evt_rx.recv_timeout(Duration::from_millis(100))
+                {
+                    if q.play_across_albums && !q.shuffle && q.repeat == RepeatMode::All {
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            assert!(matched, "expected play_across_albums & repeat=All to persist across restart");
+            handle.shutdown_and_flush();
+        }
+
+        let _ = std::fs::remove_dir_all(&data_dir);
     }
 }

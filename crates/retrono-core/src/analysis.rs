@@ -124,6 +124,8 @@ pub struct QueueSnapshot {
     pub upcoming: Vec<QueueEntry>,
     pub shuffle: bool,
     pub repeat: RepeatMode,
+    #[serde(default)]
+    pub play_across_albums: bool,
     pub sleep_timer_remaining_secs: Option<u64>,
     pub crossfade_secs: f32,
     pub volume_leveling: VolumeLevelingConfig,

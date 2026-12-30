@@ -1,14 +1,21 @@
 use super::{album_card, empty_state};
-use crate::{layout::LayoutMetrics, theme::Palette};
-use gpui_kit::{component::scroll::ScrollableElement as _, *};
+use crate::{icons::icon, layout::LayoutMetrics, theme::Palette};
+use gpui_kit::{
+    assets::IconName,
+    component::{scroll::ScrollableElement as _, tooltip::Tooltip},
+    prelude::FluentBuilder,
+    *,
+};
 use retrono_core::AlbumSummary;
 use std::sync::Arc;
 
 pub fn render_albums(
     albums: Arc<[AlbumSummary]>,
+    play_across_albums: bool,
     scroll_handle: &UniformListScrollHandle,
     layout: LayoutMetrics,
     palette: Palette,
+    on_toggle_play_across_albums: impl Fn(&mut Window, &mut App) + 'static,
     on_open_album: impl Fn(i64, &mut Window, &mut App) + Send + Sync + Clone + 'static,
 ) -> impl IntoElement {
     if albums.is_empty() {
@@ -40,21 +47,69 @@ pub fn render_albums(
         .child(
             div()
                 .flex()
-                .items_baseline()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
                 .gap_3()
                 .child(
                     div()
-                        .text_2xl()
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(palette.text_primary)
-                        .child("Albums"),
+                        .flex()
+                        .items_baseline()
+                        .gap_3()
+                        .child(
+                            div()
+                                .text_2xl()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(palette.text_primary)
+                                .child("Albums"),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(palette.text_secondary)
+                                .child(format!("{count}")),
+                        ),
                 )
-                .child(
+                .child({
+                    let fg = if play_across_albums {
+                        rgb(0xFFFFFF)
+                    } else {
+                        palette.text_secondary
+                    };
                     div()
-                        .text_sm()
-                        .text_color(palette.text_secondary)
-                        .child(format!("{count}")),
-                ),
+                        .id("alb-play-across")
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .px_2p5()
+                        .py_1p5()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .tooltip(|w, cx| {
+                            Tooltip::new(
+                                "Continue sequentially across albums in Albums view order (disables Shuffle & Local Radio; wraps to first album when Repeat All is on)",
+                            )
+                            .build(w, cx)
+                        })
+                        .when(play_across_albums, |el| {
+                            el.bg(palette.accent_primary)
+                                .border_1()
+                                .border_color(palette.focus_ring)
+                                .text_color(fg)
+                        })
+                        .when(!play_across_albums, |el| {
+                            el.bg(palette.bg_surface)
+                                .border_1()
+                                .border_color(palette.border_subtle)
+                                .text_color(fg)
+                                .hover(|s| s.bg(palette.bg_hover))
+                        })
+                        .on_click(move |_, w, cx| on_toggle_play_across_albums(w, cx))
+                        .child(icon(IconName::Disc3, 13.0, fg))
+                        .child("Play Across Albums")
+                }),
         )
         .child(
             div()

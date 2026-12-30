@@ -248,6 +248,14 @@ impl SqliteStore {
         self.with_reader(|c| queries::album_detail(c, album_id, version_id))
     }
 
+    pub fn next_album_tracks_after_track(
+        &self,
+        track_id: i64,
+        wrap_to_start: bool,
+    ) -> CoreResult<Vec<PathBuf>> {
+        self.with_reader(|c| queries::next_album_tracks_after_track(c, track_id, wrap_to_start))
+    }
+
     pub fn artist_detail(&self, artist_id: i64) -> CoreResult<ArtistDetail> {
         self.with_reader(|c| queries::artist_detail(c, artist_id))
     }
@@ -1695,5 +1703,99 @@ mod tests {
         );
         // Profile 1 did not inherit Studio's migrated prefs.
         assert_eq!(store.get_profile_pref(1, "crossfade_secs").unwrap(), None);
+    }
+
+    #[test]
+    fn next_album_tracks_after_track_follows_album_view_order_and_wraps() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let root = store.add_root(PathBuf::from("/music")).unwrap();
+
+        let files = vec![
+            sample_file(root.id, "/music/gamma", "01.flac", "Gamma", "Artist C", 1, 1, "FLAC 16/44.1"),
+            sample_file(root.id, "/music/alpha", "d2_01.flac", "Alpha", "Artist A", 2, 1, "FLAC 16/44.1"),
+            sample_file(root.id, "/music/alpha", "d1_02.flac", "Alpha", "Artist A", 1, 2, "FLAC 16/44.1"),
+            sample_file(root.id, "/music/alpha", "d1_01.flac", "Alpha", "Artist A", 1, 1, "FLAC 16/44.1"),
+            sample_file(root.id, "/music/beta", "02.flac", "Beta", "Artist B", 1, 2, "FLAC 16/44.1"),
+            sample_file(root.id, "/music/beta", "01.flac", "Beta", "Artist B", 1, 1, "FLAC 16/44.1"),
+        ];
+        store.upsert_batch(files).unwrap();
+
+        let snap = store.snapshot().unwrap();
+        let track_id = |album: &str, name: &str| {
+            snap.tracks
+                .iter()
+                .find(|t| t.album_title == album && t.path.ends_with(name))
+                .unwrap()
+                .id
+        };
+
+        // Strict Albums view order: Alpha -> Beta -> Gamma
+        assert_eq!(
+            snap.albums.iter().map(|a| a.title.as_str()).collect::<Vec<_>>(),
+            vec!["Alpha", "Beta", "Gamma"]
+        );
+
+        let after_alpha = store
+            .next_album_tracks_after_track(track_id("Alpha", "d2_01.flac"), false)
+            .unwrap();
+        assert_eq!(
+            after_alpha,
+            vec![
+                PathBuf::from("/music/beta/01.flac"),
+                PathBuf::from("/music/beta/02.flac"),
+            ]
+        );
+
+        let after_beta = store
+            .next_album_tracks_after_track(track_id("Beta", "02.flac"), false)
+            .unwrap();
+        assert_eq!(after_beta, vec![PathBuf::from("/music/gamma/01.flac")]);
+
+        // Stops at last album when wrap_to_start = false
+        let after_gamma_no_wrap = store
+            .next_album_tracks_after_track(track_id("Gamma", "01.flac"), false)
+            .unwrap();
+        assert!(after_gamma_no_wrap.is_empty());
+
+        // Wraps back to Alpha (ordered by disc_no, track_no) when wrap_to_start = true
+        let after_gamma_wrap = store
+            .next_album_tracks_after_track(track_id("Gamma", "01.flac"), true)
+            .unwrap();
+        assert_eq!(
+            after_gamma_wrap,
+            vec![
+                PathBuf::from("/music/alpha/d1_01.flac"),
+                PathBuf::from("/music/alpha/d1_02.flac"),
+                PathBuf::from("/music/alpha/d2_01.flac"),
+            ]
+        );
+
+        // Unknown track returns empty
+        assert!(
+            store
+                .next_album_tracks_after_track(999_999, true)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Single-album wrap returns the single album's primary tracks
+        let single = SqliteStore::open_in_memory().unwrap();
+        let sr = single.add_root(PathBuf::from("/solo")).unwrap();
+        single
+            .upsert_batch(vec![
+                sample_file(sr.id, "/solo/one", "02.flac", "Only Album", "Solo", 1, 2, "FLAC 16/44.1"),
+                sample_file(sr.id, "/solo/one", "01.flac", "Only Album", "Solo", 1, 1, "FLAC 16/44.1"),
+            ])
+            .unwrap();
+        let ssnap = single.snapshot().unwrap();
+        let tid = ssnap.tracks[0].id;
+        assert!(single.next_album_tracks_after_track(tid, false).unwrap().is_empty());
+        assert_eq!(
+            single.next_album_tracks_after_track(tid, true).unwrap(),
+            vec![
+                PathBuf::from("/solo/one/01.flac"),
+                PathBuf::from("/solo/one/02.flac"),
+            ]
+        );
     }
 }

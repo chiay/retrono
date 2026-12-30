@@ -50,7 +50,7 @@ use retrono_core::{
     FocusFacet, FocusLogic, FocusQuery, FocusResult, FolderEntry, GenreSummary,
     GraphStateSnapshot, HistoryEntry, KeyBinding, LibraryCleanupReport, LibrarySnapshot,
     NetworkSettings, NowPlayingEnrichment, OpraProfile, PlayAction, PlayActionPrefs, PlaybackState,
-    QueueSnapshot, RadioStation, Route, SearchResults, ServerStatus, ShortcutAction,
+    QueueSnapshot, RadioStation, RepeatMode, Route, SearchResults, ServerStatus, ShortcutAction,
     ShortcutBinding, ThemeMode, TrackRow, TrackTagEdit, UiPrefs, UserStateSnapshot,
     VolumeLevelingConfig, WorkDetail, WorkSummary, ZonesSnapshot, default_shortcuts,
 };
@@ -75,6 +75,8 @@ struct PlaybarEntity {
     shell: WeakEntity<ShellView>,
     cmd_tx: flume::Sender<CoreCommand>,
     playback: PlaybackState,
+    shuffle: bool,
+    repeat: RepeatMode,
     hover_ratio: Option<f32>,
     scrub_ratio: Option<f32>,
     queue_open: bool,
@@ -87,9 +89,11 @@ struct PlaybarEntity {
 impl Render for PlaybarEntity {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::for_mode(self.theme_mode, window.appearance());
+        let cmd_shuf = self.cmd_tx.clone();
         let cmd_play = self.cmd_tx.clone();
         let cmd_prev = self.cmd_tx.clone();
         let cmd_next = self.cmd_tx.clone();
+        let cmd_rep = self.cmd_tx.clone();
         let cmd_seek = self.cmd_tx.clone();
         let cmd_mute = self.cmd_tx.clone();
         let self_scrub = cx.entity().downgrade();
@@ -105,6 +109,8 @@ impl Render for PlaybarEntity {
         let viewport_w = f32::from(window.viewport_size().width);
         render_playbar(
             &self.playback,
+            self.shuffle,
+            self.repeat,
             palette,
             self.hover_ratio,
             self.scrub_ratio,
@@ -114,6 +120,9 @@ impl Render for PlaybarEntity {
             self.zone_group_extra,
             viewport_w,
             move |_, _| {
+                let _ = cmd_shuf.send(CoreCommand::ToggleShuffle);
+            },
+            move |_, _| {
                 let _ = cmd_play.send(CoreCommand::TogglePlayPause);
             },
             move |_, _| {
@@ -121,6 +130,9 @@ impl Render for PlaybarEntity {
             },
             move |_, _| {
                 let _ = cmd_next.send(CoreCommand::NextTrack);
+            },
+            move |_, _| {
+                let _ = cmd_rep.send(CoreCommand::CycleRepeat);
             },
             move |secs, _, _| {
                 let _ = cmd_seek.send(CoreCommand::Seek(secs));
@@ -605,6 +617,8 @@ impl ShellView {
             shell: shell_weak.clone(),
             cmd_tx: core.cmd_tx.clone(),
             playback: PlaybackState::default(),
+            shuffle: false,
+            repeat: RepeatMode::Off,
             hover_ratio: None,
             scrub_ratio: None,
             queue_open: false,
@@ -1063,11 +1077,23 @@ impl ShellView {
                                 view.library = snapshot;
                             }
                             CoreEvent::QueueUpdated(queue) => {
+                                let shuffle = queue.shuffle;
+                                let repeat = queue.repeat;
                                 view.queue = queue;
+                                view.playbar_entity.update(cx, |pb, cx| {
+                                    if pb.shuffle != shuffle || pb.repeat != repeat {
+                                        pb.shuffle = shuffle;
+                                        pb.repeat = repeat;
+                                        cx.notify();
+                                    }
+                                });
                                 notify_shell = view.popover == ActivePopover::Queue
                                     || matches!(
                                         view.route,
-                                        Route::Home | Route::NowPlaying | Route::Settings
+                                        Route::Home
+                                            | Route::Albums
+                                            | Route::NowPlaying
+                                            | Route::Settings
                                     );
                             }
                             CoreEvent::UserStateUpdated(us) => {
@@ -1742,10 +1768,19 @@ impl ShellView {
             }),
             PlayAction::PlayNext => self.send_cmd(CoreCommand::QueuePlayNext(paths.to_vec())),
             PlayAction::AddToQueue => self.send_cmd(CoreCommand::QueueAddEnd(paths.to_vec())),
-            PlayAction::Shuffle => self.send_cmd(CoreCommand::PlayShuffled {
-                paths,
-                start_index: None,
-            }),
+            PlayAction::Shuffle => {
+                if self.queue.play_across_albums {
+                    self.send_cmd(CoreCommand::PlayTracks {
+                        paths,
+                        start_index: 0,
+                    });
+                } else {
+                    self.send_cmd(CoreCommand::PlayShuffled {
+                        paths,
+                        start_index: None,
+                    });
+                }
+            }
         }
     }
 
@@ -1762,10 +1797,16 @@ impl ShellView {
                     self.send_cmd(CoreCommand::QueueAddEnd(vec![p.clone()]));
                 }
             }
-            PlayAction::Shuffle => self.send_cmd(CoreCommand::PlayShuffled {
-                paths,
-                start_index: Some(start_index),
-            }),
+            PlayAction::Shuffle => {
+                if self.queue.play_across_albums {
+                    self.send_cmd(CoreCommand::PlayTracks { paths, start_index });
+                } else {
+                    self.send_cmd(CoreCommand::PlayShuffled {
+                        paths,
+                        start_index: Some(start_index),
+                    });
+                }
+            }
         }
     }
 
@@ -1888,7 +1929,8 @@ impl ShellView {
                     Some(_) if !self.focus_query.is_empty() => self.focus_albums_arc.clone(),
                     _ => self.library.albums.clone(),
                 };
-                let v_alb = view;
+                let v_alb = view.clone();
+                let v_paa = view;
                 let pad = layout.page_pad();
                 div()
                     .flex()
@@ -1898,9 +1940,15 @@ impl ShellView {
                     .child(div().px(px(pad)).pt_4().child(focus_el))
                     .child(render_albums(
                         albums_src,
+                        self.queue.play_across_albums,
                         &self.albums_scroll,
                         layout,
                         palette,
+                        move |_, cx| {
+                            let _ = v_paa.update(cx, |this, _| {
+                                this.send_cmd(CoreCommand::TogglePlayAcrossAlbums);
+                            });
+                        },
                         move |album_id, _, cx| {
                             let _ = v_alb.update(cx, |this, cx| this.navigate(Route::AlbumDetail(album_id), cx));
                         },
@@ -2394,6 +2442,10 @@ impl ShellView {
                 let v_lvl = view.clone();
                 let v_xf = view.clone();
                 let v_pa = view.clone();
+                let v_paa = view.clone();
+                let v_lr = view.clone();
+                let v_shuf = view.clone();
+                let v_rep = view.clone();
                 let v_meta = view.clone();
                 let v_net = view.clone();
                 let v_net_ref = view.clone();
@@ -2427,6 +2479,10 @@ impl ShellView {
                     self.analysis_total,
                     &self.queue.volume_leveling,
                     self.queue.crossfade_secs,
+                    self.queue.shuffle,
+                    self.queue.play_across_albums,
+                    self.graph.local_radio_enabled,
+                    self.queue.repeat,
                     &self.graph.metadata_settings,
                     &self.network_settings,
                     &self.server_status,
@@ -2475,6 +2531,26 @@ impl ShellView {
                                 track: act,
                                 artist: act,
                             }));
+                        });
+                    },
+                    move |_, cx| {
+                        let _ = v_paa.update(cx, |this, _| {
+                            this.send_cmd(CoreCommand::TogglePlayAcrossAlbums);
+                        });
+                    },
+                    move |_, cx| {
+                        let _ = v_lr.update(cx, |this, _| {
+                            this.send_cmd(CoreCommand::ToggleLocalRadio);
+                        });
+                    },
+                    move |_, cx| {
+                        let _ = v_shuf.update(cx, |this, _| {
+                            this.send_cmd(CoreCommand::ToggleShuffle);
+                        });
+                    },
+                    move |_, cx| {
+                        let _ = v_rep.update(cx, |this, _| {
+                            this.send_cmd(CoreCommand::CycleRepeat);
                         });
                     },
                     move |settings, _, cx| {
@@ -2806,6 +2882,7 @@ impl Render for ShellView {
         let view_q_clr = view.clone();
         let view_q_shuf = view.clone();
         let view_q_rep = view.clone();
+        let view_q_paa = view.clone();
         let view_q_lr = view.clone();
         let view_q_sleep = view.clone();
         let view_q_save = view.clone();
@@ -2968,6 +3045,11 @@ impl Render for ShellView {
                     move |_, cx| {
                         let _ = view_q_rep.update(cx, |this, _| {
                             this.send_cmd(CoreCommand::CycleRepeat);
+                        });
+                    },
+                    move |_, cx| {
+                        let _ = view_q_paa.update(cx, |this, _| {
+                            this.send_cmd(CoreCommand::TogglePlayAcrossAlbums);
                         });
                     },
                     move |_, cx| {

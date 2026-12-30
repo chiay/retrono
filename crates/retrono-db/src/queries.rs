@@ -260,10 +260,88 @@ fn map_album_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AlbumSummary> {
 }
 
 pub fn list_albums(conn: &Connection) -> CoreResult<Vec<AlbumSummary>> {
-    let sql = format!("{ALBUM_SELECT} ORDER BY a.norm_title ASC");
+    let sql = format!("{ALBUM_SELECT} ORDER BY a.norm_title ASC, a.id ASC");
     let mut stmt = conn.prepare(&sql).map_err(db_err)?;
     let rows = stmt.query_map([], map_album_row).map_err(db_err)?;
     rows.collect::<Result<Vec<_>, _>>().map_err(db_err)
+}
+
+/// Returns the primary-version tracks (ordered by disc, track, title, id) of the next
+/// album after `track_id`'s album in strict Albums view order (`norm_title ASC, id ASC`).
+/// When `wrap_to_start` is true, wraps around from the final album back to the first.
+pub fn next_album_tracks_after_track(
+    conn: &Connection,
+    track_id: i64,
+    wrap_to_start: bool,
+) -> CoreResult<Vec<PathBuf>> {
+    let Some(current_album_id): Option<i64> = conn
+        .query_row(
+            "SELECT album_id FROM tracks WHERE id = ?1",
+            params![track_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(db_err)?
+    else {
+        return Ok(Vec::new());
+    };
+
+    let mut astmt = conn
+        .prepare("SELECT id FROM albums ORDER BY norm_title ASC, id ASC")
+        .map_err(db_err)?;
+    let album_ids: Vec<i64> = astmt
+        .query_map([], |r| r.get::<_, i64>(0))
+        .map_err(db_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(db_err)?;
+
+    let Some(pos) = album_ids.iter().position(|&id| id == current_album_id) else {
+        return Ok(Vec::new());
+    };
+
+    let wrap_slice = if wrap_to_start {
+        &album_ids[..=pos]
+    } else {
+        &[]
+    };
+    let candidates = album_ids[pos + 1..].iter().chain(wrap_slice.iter());
+
+    let mut vstmt = conn
+        .prepare(
+            "SELECT id FROM album_versions WHERE album_id = ?1 ORDER BY is_primary DESC, id ASC LIMIT 1",
+        )
+        .map_err(db_err)?;
+    let mut tstmt = conn
+        .prepare(
+            "SELECT f.path FROM tracks t
+             JOIN files f ON f.id = t.file_id
+             WHERE t.album_id = ?1 AND t.version_id = ?2
+             ORDER BY t.disc_no ASC, t.track_no ASC, t.title ASC, t.id ASC",
+        )
+        .map_err(db_err)?;
+
+    for &cand_id in candidates {
+        let Some(version_id): Option<i64> = vstmt
+            .query_row(params![cand_id], |r| r.get(0))
+            .optional()
+            .map_err(db_err)?
+        else {
+            continue;
+        };
+        let paths: Vec<PathBuf> = tstmt
+            .query_map(params![cand_id, version_id], |r| {
+                let s: String = r.get(0)?;
+                Ok(PathBuf::from(s))
+            })
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        if !paths.is_empty() {
+            return Ok(paths);
+        }
+    }
+
+    Ok(Vec::new())
 }
 
 pub fn load_albums_by_ids(conn: &Connection, ids: &[i64]) -> CoreResult<Vec<AlbumSummary>> {

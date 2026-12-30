@@ -92,7 +92,7 @@ Retrono is designed to be completely free, private, and usable offline forever:
 
 ### 3.4 Persistent Bottom Playbar
 - **Left Cluster:** Album art thumbnail (click to open **Now Playing**), clickable Track Title and Artist links, Favorite (`Heart`) / Ban toggle, context menu (`...`).
-- **Center Cluster:** Transport controls (`Prev`, `Play/Pause`, `Next`, `Shuffle`, `Repeat/Loop`) + **Interactive Waveform Seekbar** rendered on GPU from pre-analyzed peak envelopes with elapsed/remaining timestamps and hover scrub tooltip.
+- **Center Cluster:** Transport controls (`Shuffle`, `Prev`, `Play/Pause`, `Next`, `Repeat: Off / All / One`) + **Interactive Waveform Seekbar** rendered on GPU from pre-analyzed peak envelopes with elapsed/remaining timestamps and hover scrub tooltip.
 - **Right Cluster:**
   - **Signal Path LED** (glowing color-coded status dot opening the Signal Path popover)
   - **Queue** button (with remaining track count)
@@ -162,10 +162,12 @@ Retrono is designed to be completely free, private, and usable offline forever:
   - *Large Waveform*
 - **Display Mode:** Clean, high-contrast 10-foot UI optimized for secondary monitors/TVs showing artwork, track metadata, progress waveform, and live synced lyrics.
 
-### 4.6 Queue & Local Radio
+### 4.6 Queue, Play Across Albums & Local Radio
 - Split/overlay panel showing the active Zone's playback queue.
 - Past played tracks appear muted above the current track; upcoming tracks support **drag-and-drop reordering**, remove, play-now jump, and save-queue-as-playlist.
-- Header controls: Clear Upcoming, Shuffle, Repeat (Off / All / One), Sleep Timer.
+- Header controls: Clear Upcoming, Shuffle, Repeat (Off / All / One), **Play Across Albums**, **Local Radio**, Sleep Timer.
+- **Play Across Albums** (also in the Albums view header and Settings → Playback & Audio Analysis) lazily queues the next album's primary version (`disc_no`, `track_no`, `title`) in strict Albums view order (`norm_title ASC, id ASC`) as soon as the last track of the current album starts playing. It stops after the final album when Repeat is `Off` and wraps back to album #1 when Repeat is `All`.
+- **Mutual Exclusivity:** Only one of **Play Across Albums**, **Local Radio**, or **Shuffle** may be active at a time. Enabling one automatically turns the others off (and `Play Across Albums` suppresses random playback even if a default Play Action is set to `Shuffle`).
 - **Local Radio** toggle automatically appends contextually similar tracks from the local library when the manual queue completes.
 
 ### 4.7 Signal Path Popover
@@ -222,7 +224,7 @@ Runs automatically in the background (configurable thread count / throttling) an
 | Tab | Contents |
 | :--- | :--- |
 | **General** | Theme (`Dark` / `Light` / `System`), UI scale factor, language, article sorting rules (ignore "The", "A", "An"), default landing view, **Database Backup & Restore** (**Create Backup**, **Backup to…**, always-visible **Restore from Backup…** file picker with inline confirmation, startup-detected **Restore Latest**, and portable-folder migration tip). |
-| **Local Profiles** | Create, switch, inline rename, and two-step confirmed delete (cannot delete the last remaining profile), with per-profile history, playlists, smart playlists, Listen Later, theme/sidebar preferences, DSP config, crossfade, volume leveling, default play actions, Local Radio toggle, and keyboard shortcuts. |
+| **Local Profiles** | Create, switch, inline rename, and two-step confirmed delete (cannot delete the last remaining profile), with per-profile history, playlists, smart playlists, Listen Later, theme/sidebar preferences, DSP config, crossfade, volume leveling, default play actions, playback mode (Play Across Albums / Local Radio / Shuffle), repeat mode, and keyboard shortcuts. |
 | **Storage** | Watched folders (local drives, mounted NAS shares), recursive ignore patterns, manual rescan, live filesystem watcher status, broken/missing file report. |
 | **Audio** | List of local & network endpoints (enable/disable, rename, icon). On Windows, select between **WASAPI (Exclusive / Shared)** and **ASIO** endpoints with backend badges. Per-device **Device Setup**: Exclusive Mode / Hog Mode, Volume Mode (*Device/Hardware*, *DSP*, *Fixed*), Max Sample Rate & Bit Depth, **ASIO Control Panel** launcher & buffer size configuration, **DSD Playback Strategy** (*Native ASIO/ALSA DSD*, *DoP v1.1*, *Convert to PCM*), Resync Delay (`0–5000 ms`), Channel Layout, Clock Priority for Multi-Room. |
 | **Library** | Tag vs. online metadata priority per field (Title, Artist, Genre, Artwork, Credits, Dates), background analysis throttling (*Off* / *Throttled* / *Fast*), **Library Cleanup** (purge deleted/orphaned entries), import defaults. |
