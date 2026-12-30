@@ -7,13 +7,52 @@ use crate::{
 };
 use gpui_kit::{
     assets::IconName,
-    component::{input::{Input, InputState}, scroll::ScrollableElement as _},
+    component::{
+        input::{Input, InputState},
+        scroll::ScrollableElement as _,
+        tooltip::Tooltip,
+    },
     prelude::FluentBuilder,
     *,
 };
 use retrono_core::{AlbumDetail, AlbumIdentificationCandidate, PlayAction, TagSummary, TrackTagEdit};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
+
+pub(crate) fn pinned_header_threshold(layout: LayoutMetrics) -> f32 {
+    if layout.content_w < 680.0 {
+        144.0
+    } else if layout.content_w < 920.0 {
+        88.0
+    } else {
+        112.0
+    }
+}
+
+pub(crate) fn should_show_pinned_album_header(
+    scrolled_y: f32,
+    max_scroll_y: f32,
+    layout: LayoutMetrics,
+) -> bool {
+    max_scroll_y > 0.0 && scrolled_y >= pinned_header_threshold(layout)
+}
+
+pub(crate) fn pinned_header_bg(dominant_rgb: Option<[u8; 3]>, palette: Palette) -> Rgba {
+    match dominant_rgb {
+        Some([r, g, b]) => {
+            let alpha = 0x38 as f32 / 255.0;
+            let inv = 1.0 - alpha;
+            Rgba {
+                r: (r as f32 / 255.0) * alpha + palette.bg_base.r * inv,
+                g: (g as f32 / 255.0) * alpha + palette.bg_base.g * inv,
+                b: (b as f32 / 255.0) * alpha + palette.bg_base.b * inv,
+                a: 1.0,
+            }
+        }
+        None => palette.bg_surface,
+    }
+}
 
 pub struct TagEditorInputs<'a> {
     pub editing_track_id: Option<i64>,
@@ -30,6 +69,7 @@ pub fn render_album_detail(
     all_tags: &[TagSummary],
     id_candidates: &[AlbumIdentificationCandidate],
     tag_editor: TagEditorInputs<'_>,
+    scroll_handle: &ScrollHandle,
     layout: LayoutMetrics,
     palette: Palette,
     default_play_action: PlayAction,
@@ -48,6 +88,7 @@ pub fn render_album_detail(
     on_toggle_tag: impl Fn(i64, i64, &mut Window, &mut App) + Clone + 'static,
     on_select_version: impl Fn(i64, i64, &mut Window, &mut App) + Clone + 'static,
     on_set_primary: impl Fn(i64, i64, &mut Window, &mut App) + Clone + 'static,
+    on_scroll_top: impl Fn(&mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let album = &detail.summary;
     let tint = album
@@ -55,12 +96,23 @@ pub fn render_album_detail(
         .map(|[r, g, b]| rgba(((r as u32) << 24) | ((g as u32) << 16) | ((b as u32) << 8) | 0x38))
         .unwrap_or_else(|| palette.bg_surface.into());
 
+    let on_default_play = Rc::new(on_default_play);
+    let on_play_now = Rc::new(on_play_now);
+    let on_play_next = Rc::new(on_play_next);
+    let on_add_queue = Rc::new(on_add_queue);
+    let on_listen_later = Rc::new(on_listen_later);
+    let on_scroll_top = Rc::new(on_scroll_top);
+
     let all_paths_vec: Vec<PathBuf> = detail.tracks.iter().map(|t| t.path.clone()).collect();
     let all_paths: Arc<[PathBuf]> = Arc::from(all_paths_vec.as_slice());
     let play_default_paths = all_paths.clone();
     let play_now_paths = all_paths.clone();
     let next_paths = all_paths_vec.clone();
-    let add_q_paths = all_paths_vec;
+    let add_q_paths = all_paths_vec.clone();
+    let pinned_default_paths = all_paths.clone();
+    let pinned_now_paths = all_paths.clone();
+    let pinned_next_paths = all_paths_vec.clone();
+    let pinned_add_q_paths = all_paths_vec;
     let ll_album_id = album.id;
     let primary_icon = match default_play_action {
         PlayAction::PlayNow => IconName::Play,
@@ -68,6 +120,12 @@ pub fn render_album_detail(
         PlayAction::AddToQueue => IconName::Plus,
         PlayAction::Shuffle => IconName::Shuffle,
     };
+
+    let hero_on_default_play = on_default_play.clone();
+    let hero_on_play_now = on_play_now.clone();
+    let hero_on_play_next = on_play_next.clone();
+    let hero_on_add_queue = on_add_queue.clone();
+    let hero_on_listen_later = on_listen_later.clone();
 
     let mut versions_bar = div().flex().flex_wrap().items_center().gap_2();
     if detail.versions.len() > 1 {
@@ -354,213 +412,236 @@ pub fn render_album_detail(
         (32.0, 200.0)
     };
     let page_pad = layout.page_pad();
+    let scrolled_y: f32 = (-scroll_handle.offset().y).into();
+    let max_scroll_y: f32 = scroll_handle.max_offset().y.into();
+    let show_pinned = should_show_pinned_album_header(scrolled_y, max_scroll_y, layout);
+    let pinned_bg = pinned_header_bg(album.dominant_rgb, palette);
+    let pinned_meta = meta_parts.clone();
 
     div()
+        .relative()
         .flex()
         .flex_col()
         .flex_1()
         .min_h_0()
+        .w_full()
+        .overflow_hidden()
         .child(
             div()
+                .id("view-album-detail")
+                .size_full()
                 .flex()
-                .flex_shrink_0()
-                .when(stack_hero, |el| el.flex_col().items_start())
-                .when(!stack_hero, |el| el.items_end())
-                .gap_6()
-                .p(px(hero_pad))
-                .bg(tint)
-                .border_b_1()
-                .border_color(palette.border_subtle)
-                .child(artwork_box(art_path, art_size, false, palette))
+                .flex_col()
+                .overflow_y_scroll()
+                .track_scroll(scroll_handle)
                 .child(
                     div()
                         .flex()
                         .flex_col()
-                        .flex_1()
-                        .min_w_0()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_3xl()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(palette.text_primary)
-                                .child(album.title.clone()),
-                        )
-                        .child({
-                            let cb_art = on_open_artist.clone();
-                            div()
-                                .id("ad-artist-link")
-                                .flex()
-                                .text_base()
-                                .text_color(palette.accent_text)
-                                .when_some(album.artist_id, |el, aid| {
-                                    el.cursor_pointer()
-                                        .on_click(move |_, w, cx| cb_art(aid, w, cx))
-                                })
-                                .child(album.artist_name.clone())
-                        })
+                        .flex_none()
+                        .w_full()
+                        .min_h_full()
                         .child(
                             div()
                                 .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .gap_2()
-                                .text_xs()
-                                .text_color(palette.text_secondary)
-                                .child(render_album_badges("ad-hero-badge", album, false, palette))
-                                .child(meta_parts),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .gap_2()
-                                .pt_2()
+                                .flex_shrink_0()
+                                .when(stack_hero, |el| el.flex_col().items_start())
+                                .when(!stack_hero, |el| el.items_end())
+                                .gap_6()
+                                .p(px(hero_pad))
+                                .bg(tint)
+                                .border_b_1()
+                                .border_color(palette.border_subtle)
+                                .child(artwork_box(art_path, art_size, false, palette))
                                 .child(
                                     div()
-                                        .id("ad-play-all")
                                         .flex()
-                                        .items_center()
+                                        .flex_col()
+                                        .flex_1()
+                                        .min_w_0()
                                         .gap_2()
-                                        .px_4()
-                                        .py_2()
-                                        .rounded_full()
-                                        .cursor_pointer()
-                                        .bg(palette.accent_primary)
-                                        .text_sm()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(0xFFFFFF))
-                                        .on_click(move |_, w, cx| {
-                                            if !play_default_paths.is_empty() {
-                                                on_default_play(play_default_paths.clone(), w, cx);
-                                            }
+                                        .child(
+                                            div()
+                                                .text_3xl()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(palette.text_primary)
+                                                .child(album.title.clone()),
+                                        )
+                                        .child({
+                                            let cb_art = on_open_artist.clone();
+                                            div()
+                                                .id("ad-artist-link")
+                                                .flex()
+                                                .text_base()
+                                                .text_color(palette.accent_text)
+                                                .when_some(album.artist_id, |el, aid| {
+                                                    el.cursor_pointer()
+                                                        .on_click(move |_, w, cx| cb_art(aid, w, cx))
+                                                })
+                                                .child(album.artist_name.clone())
                                         })
-                                        .child(icon(primary_icon, 14.0, rgb(0xFFFFFF)))
-                                        .child(default_play_action.label()),
-                                )
-                                .when(default_play_action != PlayAction::PlayNow, |el| {
-                                    el.child(
-                                        div()
-                                            .id("ad-play-now")
-                                            .flex()
-                                            .items_center()
-                                            .gap_1p5()
-                                            .px_3()
-                                            .py_2()
-                                            .rounded_full()
-                                            .cursor_pointer()
-                                            .bg(palette.bg_surface)
-                                            .border_1()
-                                            .border_color(palette.border_subtle)
-                                            .text_xs()
-                                            .text_color(palette.text_primary)
-                                            .hover(|s| s.bg(palette.bg_hover))
-                                            .on_click(move |_, w, cx| {
-                                                if !play_now_paths.is_empty() {
-                                                    on_play_now(play_now_paths.clone(), w, cx);
-                                                }
-                                            })
-                                            .child(icon(IconName::Play, 14.0, palette.text_primary))
-                                            .child("Play Now"),
-                                    )
-                                })
-                                .when(default_play_action != PlayAction::PlayNext, |el| {
-                                    el.child(
-                                        div()
-                                            .id("ad-play-next")
-                                            .flex()
-                                            .items_center()
-                                            .gap_1p5()
-                                            .px_3()
-                                            .py_2()
-                                            .rounded_full()
-                                            .cursor_pointer()
-                                            .bg(palette.bg_surface)
-                                            .border_1()
-                                            .border_color(palette.border_subtle)
-                                            .text_xs()
-                                            .text_color(palette.text_primary)
-                                            .hover(|s| s.bg(palette.bg_hover))
-                                            .on_click(move |_, w, cx| {
-                                                if !next_paths.is_empty() {
-                                                    on_play_next(next_paths.clone(), w, cx);
-                                                }
-                                            })
-                                            .child(icon(IconName::ListPlus, 14.0, palette.text_primary))
-                                            .child("Play Next"),
-                                    )
-                                })
-                                .when(default_play_action != PlayAction::AddToQueue, |el| {
-                                    el.child(
-                                        div()
-                                            .id("ad-add-queue")
-                                            .flex()
-                                            .items_center()
-                                            .gap_1p5()
-                                            .px_3()
-                                            .py_2()
-                                            .rounded_full()
-                                            .cursor_pointer()
-                                            .bg(palette.bg_surface)
-                                            .border_1()
-                                            .border_color(palette.border_subtle)
-                                            .text_xs()
-                                            .text_color(palette.text_primary)
-                                            .hover(|s| s.bg(palette.bg_hover))
-                                            .on_click(move |_, w, cx| {
-                                                if !add_q_paths.is_empty() {
-                                                    on_add_queue(add_q_paths.clone(), w, cx);
-                                                }
-                                            })
-                                            .child(icon(IconName::Plus, 14.0, palette.text_primary))
-                                            .child("Add to Queue"),
-                                    )
-                                })
-                                .child(
-                                    div()
-                                        .id("ad-listen-later")
-                                        .flex()
-                                        .items_center()
-                                        .gap_1p5()
-                                        .px_3()
-                                        .py_2()
-                                        .rounded_full()
-                                        .cursor_pointer()
-                                        .bg(palette.bg_surface)
-                                        .border_1()
-                                        .border_color(palette.border_subtle)
-                                        .text_xs()
-                                        .text_color(palette.text_primary)
-                                        .hover(|s| s.bg(palette.bg_hover))
-                                        .on_click(move |_, w, cx| on_listen_later(ll_album_id, w, cx))
-                                        .child(icon(IconName::Bookmark, 14.0, palette.text_primary))
-                                        .child("Listen Later"),
-                                )
-                                .child(
-                                    div()
-                                        .id("ad-identify")
-                                        .flex()
-                                        .items_center()
-                                        .gap_1p5()
-                                        .px_3()
-                                        .py_2()
-                                        .rounded_full()
-                                        .cursor_pointer()
-                                        .bg(palette.bg_surface)
-                                        .border_1()
-                                        .border_color(palette.border_subtle)
-                                        .text_xs()
-                                        .text_color(palette.text_primary)
-                                        .hover(|s| s.bg(palette.bg_hover))
-                                        .on_click(move |_, w, cx| on_identify_album(ll_album_id, w, cx))
-                                        .child(icon(IconName::Search, 14.0, palette.text_primary))
-                                        .child("Identify Album"),
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .gap_2()
+                                                .text_xs()
+                                                .text_color(palette.text_secondary)
+                                                .child(render_album_badges("ad-hero-badge", album, false, palette))
+                                                .child(meta_parts),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .gap_2()
+                                                .pt_2()
+                                                .child(
+                                                    div()
+                                                        .id("ad-play-all")
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_2()
+                                                        .px_4()
+                                                        .py_2()
+                                                        .rounded_full()
+                                                        .cursor_pointer()
+                                                        .bg(palette.accent_primary)
+                                                        .text_sm()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(rgb(0xFFFFFF))
+                                                        .on_click(move |_, w, cx| {
+                                                            if !play_default_paths.is_empty() {
+                                                                hero_on_default_play(play_default_paths.clone(), w, cx);
+                                                            }
+                                                        })
+                                                        .child(icon(primary_icon, 14.0, rgb(0xFFFFFF)))
+                                                        .child(default_play_action.label()),
+                                                )
+                                                .when(default_play_action != PlayAction::PlayNow, |el| {
+                                                    el.child(
+                                                        div()
+                                                            .id("ad-play-now")
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap_1p5()
+                                                            .px_3()
+                                                            .py_2()
+                                                            .rounded_full()
+                                                            .cursor_pointer()
+                                                            .bg(palette.bg_surface)
+                                                            .border_1()
+                                                            .border_color(palette.border_subtle)
+                                                            .text_xs()
+                                                            .text_color(palette.text_primary)
+                                                            .hover(|s| s.bg(palette.bg_hover))
+                                                            .on_click(move |_, w, cx| {
+                                                                if !play_now_paths.is_empty() {
+                                                                    hero_on_play_now(play_now_paths.clone(), w, cx);
+                                                                }
+                                                            })
+                                                            .child(icon(IconName::Play, 14.0, palette.text_primary))
+                                                            .child("Play Now"),
+                                                    )
+                                                })
+                                                .when(default_play_action != PlayAction::PlayNext, |el| {
+                                                    el.child(
+                                                        div()
+                                                            .id("ad-play-next")
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap_1p5()
+                                                            .px_3()
+                                                            .py_2()
+                                                            .rounded_full()
+                                                            .cursor_pointer()
+                                                            .bg(palette.bg_surface)
+                                                            .border_1()
+                                                            .border_color(palette.border_subtle)
+                                                            .text_xs()
+                                                            .text_color(palette.text_primary)
+                                                            .hover(|s| s.bg(palette.bg_hover))
+                                                            .on_click(move |_, w, cx| {
+                                                                if !next_paths.is_empty() {
+                                                                    hero_on_play_next(next_paths.clone(), w, cx);
+                                                                }
+                                                            })
+                                                            .child(icon(IconName::ListPlus, 14.0, palette.text_primary))
+                                                            .child("Play Next"),
+                                                    )
+                                                })
+                                                .when(default_play_action != PlayAction::AddToQueue, |el| {
+                                                    el.child(
+                                                        div()
+                                                            .id("ad-add-queue")
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap_1p5()
+                                                            .px_3()
+                                                            .py_2()
+                                                            .rounded_full()
+                                                            .cursor_pointer()
+                                                            .bg(palette.bg_surface)
+                                                            .border_1()
+                                                            .border_color(palette.border_subtle)
+                                                            .text_xs()
+                                                            .text_color(palette.text_primary)
+                                                            .hover(|s| s.bg(palette.bg_hover))
+                                                            .on_click(move |_, w, cx| {
+                                                                if !add_q_paths.is_empty() {
+                                                                    hero_on_add_queue(add_q_paths.clone(), w, cx);
+                                                                }
+                                                            })
+                                                            .child(icon(IconName::Plus, 14.0, palette.text_primary))
+                                                            .child("Add to Queue"),
+                                                    )
+                                                })
+                                                .child(
+                                                    div()
+                                                        .id("ad-listen-later")
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_1p5()
+                                                        .px_3()
+                                                        .py_2()
+                                                        .rounded_full()
+                                                        .cursor_pointer()
+                                                        .bg(palette.bg_surface)
+                                                        .border_1()
+                                                        .border_color(palette.border_subtle)
+                                                        .text_xs()
+                                                        .text_color(palette.text_primary)
+                                                        .hover(|s| s.bg(palette.bg_hover))
+                                                        .on_click(move |_, w, cx| hero_on_listen_later(ll_album_id, w, cx))
+                                                        .child(icon(IconName::Bookmark, 14.0, palette.text_primary))
+                                                        .child("Listen Later"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("ad-identify")
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_1p5()
+                                                        .px_3()
+                                                        .py_2()
+                                                        .rounded_full()
+                                                        .cursor_pointer()
+                                                        .bg(palette.bg_surface)
+                                                        .border_1()
+                                                        .border_color(palette.border_subtle)
+                                                        .text_xs()
+                                                        .text_color(palette.text_primary)
+                                                        .hover(|s| s.bg(palette.bg_hover))
+                                                        .on_click(move |_, w, cx| on_identify_album(ll_album_id, w, cx))
+                                                        .child(icon(IconName::Search, 14.0, palette.text_primary))
+                                                        .child("Identify Album"),
+                                                ),
+                                        ),
                                 ),
-                        ),
-                ),
-        )
-        .child(
+                        )
+                        .child(
             div()
                 .flex()
                 .flex_shrink_0()
@@ -765,9 +846,227 @@ pub fn render_album_detail(
                             .child(cr_row),
                     )
                 }),
+                        ),
+                ),
         )
-        .overflow_y_scrollbar()
-        .id("view-album-detail")
+        .when(show_pinned, |el| {
+            let show_meta = layout.content_w >= 620.0 && !pinned_meta.is_empty();
+            let show_primary_label = layout.content_w >= 540.0;
+            let show_play_next = default_play_action != PlayAction::PlayNext && layout.content_w >= 600.0;
+            let show_add_queue = default_play_action != PlayAction::AddToQueue && layout.content_w >= 660.0;
+            let show_listen_later = layout.content_w >= 720.0;
+            let top_art = on_scroll_top.clone();
+            let top_title = on_scroll_top.clone();
+            let top_btn = on_scroll_top.clone();
+            let cb_pinned_art = on_open_artist.clone();
+            let primary_label = default_play_action.label();
+            el.child(
+                div()
+                    .id("ad-pinned-header")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .pl(px(page_pad))
+                    .pr(px(page_pad.max(20.0)))
+                    .py_2p5()
+                    .bg(pinned_bg)
+                    .border_b_1()
+                    .border_color(palette.border_subtle)
+                    .shadow_sm()
+                    .block_mouse_except_scroll()
+                    .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+                    .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .id("ad-pinned-art")
+                                    .flex_shrink_0()
+                                    .cursor_pointer()
+                                    .tooltip(|w, cx| {
+                                        Tooltip::new("Back to album header").build(w, cx)
+                                    })
+                                    .on_click(move |_, w, cx| top_art(w, cx))
+                                    .child(artwork_box(art_path, 42.0, false, palette)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .id("ad-pinned-title")
+                                            .text_sm()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(palette.text_primary)
+                                            .truncate()
+                                            .cursor_pointer()
+                                            .on_click(move |_, w, cx| top_title(w, cx))
+                                            .child(album.title.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .min_w_0()
+                                            .gap_1p5()
+                                            .text_xs()
+                                            .child(
+                                                div()
+                                                    .id("ad-pinned-artist")
+                                                    .text_color(palette.accent_text)
+                                                    .truncate()
+                                                    .when_some(album.artist_id, |a_el, aid| {
+                                                        a_el.cursor_pointer().on_click(
+                                                            move |_, w, cx| {
+                                                                cb_pinned_art(aid, w, cx)
+                                                            },
+                                                        )
+                                                    })
+                                                    .child(album.artist_name.clone()),
+                                            )
+                                            .when(show_meta, |sub| {
+                                                sub.child(
+                                                    div()
+                                                        .text_color(palette.text_secondary)
+                                                        .truncate()
+                                                        .min_w_0()
+                                                        .child(format!("· {pinned_meta}")),
+                                                )
+                                            }),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .flex_shrink_0()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .id("ad-pinned-play-all")
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap_1p5()
+                                    .h(px(30.0))
+                                    .when(show_primary_label, |b| b.px_3())
+                                    .when(!show_primary_label, |b| b.w(px(30.0)))
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .bg(palette.accent_primary)
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(0xFFFFFF))
+                                    .tooltip(move |w, cx| Tooltip::new(primary_label).build(w, cx))
+                                    .on_click(move |_, w, cx| {
+                                        if !pinned_default_paths.is_empty() {
+                                            on_default_play(pinned_default_paths.clone(), w, cx);
+                                        }
+                                    })
+                                    .child(icon(primary_icon, 13.0, rgb(0xFFFFFF)))
+                                    .when(show_primary_label, |b| b.child(primary_label)),
+                            )
+                            .when(default_play_action != PlayAction::PlayNow, |actions| {
+                                actions.child(pinned_icon_btn(
+                                    "ad-pinned-play-now",
+                                    IconName::Play,
+                                    "Play Now",
+                                    palette,
+                                    move |w, cx| {
+                                        if !pinned_now_paths.is_empty() {
+                                            on_play_now(pinned_now_paths.clone(), w, cx);
+                                        }
+                                    },
+                                ))
+                            })
+                            .when(show_play_next, |actions| {
+                                actions.child(pinned_icon_btn(
+                                    "ad-pinned-play-next",
+                                    IconName::ListPlus,
+                                    "Play Next",
+                                    palette,
+                                    move |w, cx| {
+                                        if !pinned_next_paths.is_empty() {
+                                            on_play_next(pinned_next_paths.clone(), w, cx);
+                                        }
+                                    },
+                                ))
+                            })
+                            .when(show_add_queue, |actions| {
+                                actions.child(pinned_icon_btn(
+                                    "ad-pinned-add-queue",
+                                    IconName::Plus,
+                                    "Add to Queue",
+                                    palette,
+                                    move |w, cx| {
+                                        if !pinned_add_q_paths.is_empty() {
+                                            on_add_queue(pinned_add_q_paths.clone(), w, cx);
+                                        }
+                                    },
+                                ))
+                            })
+                            .when(show_listen_later, |actions| {
+                                actions.child(pinned_icon_btn(
+                                    "ad-pinned-listen-later",
+                                    IconName::Bookmark,
+                                    "Listen Later",
+                                    palette,
+                                    move |w, cx| on_listen_later(ll_album_id, w, cx),
+                                ))
+                            })
+                            .child(pinned_icon_btn(
+                                "ad-pinned-top",
+                                IconName::ChevronUp,
+                                "Back to album header",
+                                palette,
+                                move |w, cx| top_btn(w, cx),
+                            )),
+                    ),
+            )
+        })
+        .vertical_scrollbar(scroll_handle)
+}
+
+fn pinned_icon_btn(
+    id: &'static str,
+    icon_name: IconName,
+    tooltip_text: &'static str,
+    palette: Palette,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(30.0))
+        .flex_shrink_0()
+        .rounded_full()
+        .cursor_pointer()
+        .bg(palette.bg_surface)
+        .border_1()
+        .border_color(palette.border_subtle)
+        .hover(|s| s.bg(palette.bg_hover))
+        .tooltip(move |w, cx| Tooltip::new(tooltip_text).build(w, cx))
+        .on_click(move |_, w, cx| on_click(w, cx))
+        .child(icon(icon_name, 13.0, palette.text_primary))
 }
 
 fn tag_field(
@@ -799,4 +1098,62 @@ fn tag_field(
                 .border_color(palette.border_subtle)
                 .child(Input::new(state).appearance(false)),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{pinned_header_bg, pinned_header_threshold, should_show_pinned_album_header};
+    use crate::layout::LayoutMetrics;
+    use crate::theme::Palette;
+
+    fn layout_with_content_w(content_w: f32) -> LayoutMetrics {
+        LayoutMetrics {
+            viewport_w: content_w + 220.0,
+            viewport_h: 800.0,
+            sidebar_collapsed: false,
+            content_w,
+        }
+    }
+
+    #[test]
+    fn pinned_header_triggers_only_when_overflowing_past_threshold() {
+        let wide = layout_with_content_w(1000.0);
+        let mid = layout_with_content_w(800.0);
+        let narrow = layout_with_content_w(600.0);
+
+        assert_eq!(pinned_header_threshold(wide), 112.0);
+        assert_eq!(pinned_header_threshold(mid), 88.0);
+        assert_eq!(pinned_header_threshold(narrow), 144.0);
+
+        // Never shown when content does not overflow.
+        assert!(!should_show_pinned_album_header(0.0, 0.0, wide));
+        assert!(!should_show_pinned_album_header(200.0, 0.0, wide));
+        assert!(!should_show_pinned_album_header(200.0, 0.0, mid));
+        assert!(!should_show_pinned_album_header(200.0, 0.0, narrow));
+
+        // Exact threshold boundaries when overflowing.
+        assert!(!should_show_pinned_album_header(111.9, 300.0, wide));
+        assert!(should_show_pinned_album_header(112.0, 300.0, wide));
+
+        assert!(!should_show_pinned_album_header(87.9, 300.0, mid));
+        assert!(should_show_pinned_album_header(88.0, 300.0, mid));
+
+        assert!(!should_show_pinned_album_header(143.9, 300.0, narrow));
+        assert!(should_show_pinned_album_header(144.0, 300.0, narrow));
+    }
+
+    #[test]
+    fn pinned_header_bg_is_always_opaque() {
+        for palette in [Palette::dark(), Palette::light()] {
+            let tinted = pinned_header_bg(Some([180, 90, 40]), palette);
+            assert_eq!(tinted.a, 1.0);
+            assert!((0.0..=1.0).contains(&tinted.r));
+            assert!((0.0..=1.0).contains(&tinted.g));
+            assert!((0.0..=1.0).contains(&tinted.b));
+
+            let fallback = pinned_header_bg(None, palette);
+            assert_eq!(fallback.a, 1.0);
+            assert_eq!(fallback, palette.bg_surface);
+        }
+    }
 }

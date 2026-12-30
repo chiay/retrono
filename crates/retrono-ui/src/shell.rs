@@ -580,6 +580,7 @@ pub struct ShellView {
     history_scroll: UniformListScrollHandle,
     queue_upcoming_scroll: UniformListScrollHandle,
     opra_scroll: UniformListScrollHandle,
+    album_detail_scroll: ScrollHandle,
     media_controls: OsMediaControls,
     _event_task: Task<()>,
     _appearance_sub: Subscription,
@@ -611,6 +612,7 @@ impl ShellView {
         let history_scroll = UniformListScrollHandle::new();
         let queue_upcoming_scroll = UniformListScrollHandle::new();
         let opra_scroll = UniformListScrollHandle::new();
+        let album_detail_scroll = ScrollHandle::new();
 
         let shell_weak = cx.entity().downgrade();
         let playbar_entity = cx.new(|_| PlaybarEntity {
@@ -1305,6 +1307,7 @@ impl ShellView {
             history_scroll,
             queue_upcoming_scroll,
             opra_scroll,
+            album_detail_scroll,
             media_controls,
             _event_task: event_task,
             _appearance_sub: appearance_sub,
@@ -1357,6 +1360,7 @@ impl ShellView {
             Route::AlbumDetail(id) => {
                 if self.album_detail.as_ref().is_some_and(|d| d.summary.id != id) {
                     self.album_detail = None;
+                    self.album_detail_scroll.set_offset(point(px(0.), px(0.)));
                 }
                 self.send_cmd(CoreCommand::LoadAlbumDetail {
                     album_id: id,
@@ -1391,6 +1395,9 @@ impl ShellView {
             self.restore_confirm_path = None;
             self.profile_rename_id = None;
             self.profile_delete_confirm_id = None;
+        }
+        if matches!(next, Route::AlbumDetail(_)) {
+            self.album_detail_scroll.set_offset(point(px(0.), px(0.)));
         }
         self.back_stack.push(self.route);
         self.forward_stack.clear();
@@ -2237,7 +2244,8 @@ impl ShellView {
                 let v_ident = view.clone();
                 let v_apply_id = view.clone();
                 let v_edit = view.clone();
-                let v_save = view;
+                let v_save = view.clone();
+                let v_top = view;
                 render_album_detail(
                     detail,
                     &self.graph.tags,
@@ -2250,6 +2258,7 @@ impl ShellView {
                         year: &self.tag_year_input,
                         genre: &self.tag_genre_input,
                     },
+                    &self.album_detail_scroll,
                     layout,
                     palette,
                     self.user_state.play_actions.album,
@@ -2382,6 +2391,12 @@ impl ShellView {
                                 album_id,
                                 version_id: ver_id,
                             });
+                        });
+                    },
+                    move |_, cx| {
+                        let _ = v_top.update(cx, |this, cx| {
+                            this.album_detail_scroll.set_offset(point(px(0.), px(0.)));
+                            cx.notify();
                         });
                     },
                 )

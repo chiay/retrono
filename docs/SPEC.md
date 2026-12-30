@@ -105,7 +105,7 @@ Retrono is designed to be completely free, private, and usable offline forever:
 ## 4. Core Screens & Behavioral Specification
 
 ### 4.1 Album View
-- Dynamic cover-tinted hero header with high-resolution artwork.
+- Dynamic cover-tinted hero header with high-resolution artwork, plus a simplified **scroll-pinned album header** that appears when the track list overflows past the hero (opaque tinted 42 px thumbnail, album title, clickable artist link, responsive quick playback controls, and back-to-top button; blocks click-through while preserving wheel scrolling over the bar).
 - Metadata strip: Primary artist(s), Release Date & Original Release Date, styled format/quality badges (`Hi-Res`, `MIX`, `DSD`, `PCM`, lossless/lossy, e.g. `FLAC 24/192`, `DSD128`) and track bitrate display, **Dynamic Range** badge (e.g., `DR12`), total duration & track count, source indicator.
 - Split **`Play Now`** button honoring user Play Actions (Play Now, Play Next, Queue, Start Radio, Shuffle).
 - Action row: Favorite, Listen Later, Add to Playlist, Add Tag, Identify/Edit Album, `...` menu.
