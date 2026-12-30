@@ -136,7 +136,7 @@ Embedded **SQLite** via **`rusqlite` (`bundled`)** with **`FTS5`** and **`sqlite
 - `FTS5` virtual tables powering instant prefix/fuzzy Global Search
 - **`sqlite-vec`** virtual table storing pure-Rust `ebur128` + `rustfft` 23D acoustic vectors for `< 2 ms` offline k-NN similarity lookup
 - Covering composite indexes (`idx_albums_artist`, `idx_album_versions_album_primary`, `idx_tracks_version`, etc.) for sub-10 ms Focus faceted queries across 100k–500k+ tracks
-- Atomic, lossless backup & restore via `VACUUM INTO`
+- Atomic, lossless backup & restore via `VACUUM INTO` (with `PRAGMA quick_check` integrity validation, automatic forward schema migration, startup discovery of the latest `.db` backup in `data/backups/`, active-`library.db` self-target guards, and full live `CoreRuntime` state reload + watcher restart)
 
 ### 4.2 Core Graph Schema Overview
 | Table Group | Tables | Purpose |
@@ -146,7 +146,7 @@ Embedded **SQLite** via **`rusqlite` (`bundled`)** with **`FTS5`** and **`sqlite
 | **People & Credits** | `people`, `credits` | Unified entity for Artists, Composers, Conductors, Producers, Engineers, Session Musicians; typed `(entity_type, entity_id, person_id, role_category, role_name)` edge table enabling bidirectional hyperlinking. |
 | **Classical Works** | `works`, `performances` | Abstract compositions (title, catalog_no, period, form, key, composer_id) linked to contiguous track/movement spans + conductor, ensemble, soloists, venue, recording date. |
 | **Taxonomy & User** | `genres`, `entity_genres`, `tags`, `entity_tags` | Parent-child genre hierarchy and user tags. |
-| **Collections & State** | `playlists`, `playlist_items`, `smart_playlists`, `bookmarks`, `listen_later`, `profiles`, `play_history` | Standard playlists, serialized Focus AST smart playlists, saved views, discovery inbox, local profiles, and full playback log. |
+| **Collections & State** | `playlists`, `playlist_items`, `smart_playlists`, `bookmarks`, `listen_later`, `profiles`, `profile_prefs`, `play_history` | Standard playlists, serialized Focus AST smart playlists, saved views, discovery inbox, local profiles with per-profile user preferences (`ON DELETE CASCADE`), and full playback log. |
 | **Analysis & Similarity** | `audio_analysis`, `track_vectors` | Track/album LUFS, true peak, dynamic range (`DR`), silence boundaries (`silence_start_ms`, `silence_end_ms`), quantized `u8` 2048-bin waveform blob, and pure-Rust 23D `rustfft` acoustic feature vectors (`sqlite-vec`) powering offline **Local Radio** & **Daily Mixes**. |
 
 ### 4.3 Ingestion, Fingerprinting & Classical Parser (`retrono-library`)

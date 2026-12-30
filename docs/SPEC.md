@@ -221,7 +221,8 @@ Runs automatically in the background (configurable thread count / throttling) an
 
 | Tab | Contents |
 | :--- | :--- |
-| **General** | Theme (`Dark` / `Light` / `System`), UI scale factor, language, article sorting rules (ignore "The", "A", "An"), default landing view, local **Database Backup & Restore**. |
+| **General** | Theme (`Dark` / `Light` / `System`), UI scale factor, language, article sorting rules (ignore "The", "A", "An"), default landing view, **Database Backup & Restore** (**Create Backup**, **Backup to…**, always-visible **Restore from Backup…** file picker with inline confirmation, startup-detected **Restore Latest**, and portable-folder migration tip). |
+| **Local Profiles** | Create, switch, inline rename, and two-step confirmed delete (cannot delete the last remaining profile), with per-profile history, playlists, smart playlists, Listen Later, theme/sidebar preferences, DSP config, crossfade, volume leveling, default play actions, Local Radio toggle, and keyboard shortcuts. |
 | **Storage** | Watched folders (local drives, mounted NAS shares), recursive ignore patterns, manual rescan, live filesystem watcher status, broken/missing file report. |
 | **Audio** | List of local & network endpoints (enable/disable, rename, icon). On Windows, select between **WASAPI (Exclusive / Shared)** and **ASIO** endpoints with backend badges. Per-device **Device Setup**: Exclusive Mode / Hog Mode, Volume Mode (*Device/Hardware*, *DSP*, *Fixed*), Max Sample Rate & Bit Depth, **ASIO Control Panel** launcher & buffer size configuration, **DSD Playback Strategy** (*Native ASIO/ALSA DSD*, *DoP v1.1*, *Convert to PCM*), Resync Delay (`0–5000 ms`), Channel Layout, Clock Priority for Multi-Room. |
 | **Library** | Tag vs. online metadata priority per field (Title, Artist, Genre, Artwork, Credits, Dates), background analysis throttling (*Off* / *Throttled* / *Fast*), **Library Cleanup** (purge deleted/orphaned entries), import defaults. |

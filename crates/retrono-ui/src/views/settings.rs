@@ -938,9 +938,21 @@ pub fn render_settings(
                 })
                 .child(
                     div()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
                         .text_xs()
                         .text_color(palette.text_secondary)
-                        .child("Tip: Use Restore from Backup… to load any .db backup from another installation or portable folder. To carry cached artwork too, copy the data/ folder while Retrono is closed."),
+                        .child(
+                            "How to restore: Click \"Restore from Backup…\" and select any .db backup file \
+                             (saved by default in <Data Dir>/backups/), then click \"Confirm Restore\". \
+                             Backups from older versions are migrated automatically.",
+                        )
+                        .child(
+                            "Upgrading or moving to another Portable folder: Either copy the entire data/ folder \
+                             (keeps library.db, backups, and cached artwork) while Retrono is closed, or use \
+                             \"Restore from Backup…\" to import a .db file and run \"Rescan Library\" to rebuild cover art.",
+                        ),
                 ),
         ))
         .child(section_card(

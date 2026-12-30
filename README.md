@@ -227,6 +227,20 @@ cargo build --workspace
 
 For multi-device setups (such as playing local music from your laptop to a Raspberry Pi DAC & speakers), headless servers, multi-room grouping, and firewall ports, see [docs/REMOTE_PLAYBACK.md](docs/REMOTE_PLAYBACK.md).
 
+### Backup, Restore & Portable Migration
+
+Open **Settings → Database Backup, Restore & Cleanup**:
+
+- **Create Backup** writes an atomic SQLite snapshot to `<Data Dir>/backups/retrono-backup-<timestamp>.db`.
+- **Backup to…** saves a `.db` snapshot to any custom location (for example, an external drive or cloud folder).
+- **Restore from Backup…** opens a file picker to load any `.db` backup file from the current installation, another machine, or another portable folder, then asks for inline confirmation (**Confirm Restore**). Integrity is checked, older schemas are migrated automatically, and profiles, settings, DSP, shortcuts, and the library reload live.
+- **Restore Latest** appears automatically whenever a `.db` backup exists in `<Data Dir>/backups/` (persisted across restarts) and uses the same inline confirmation step.
+
+**Moving or upgrading a Portable version:**
+
+- **Full transfer (recommended):** Close Retrono and copy the entire `data/` folder (`library.db`, `artwork/`, `backups/`, `opra_database_v1.jsonl`) into the new portable folder.
+- **Database-only restore:** Launch the new portable build, open **Settings → Database Backup, Restore & Cleanup → Restore from Backup…**, select a `.db` file from the old `data/backups/` folder, confirm, and run **Rescan Library** if cover art needs to be regenerated.
+
 ---
 
 ## Documentation
