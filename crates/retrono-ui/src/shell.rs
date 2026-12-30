@@ -536,6 +536,8 @@ pub struct ShellView {
     shortcuts: Vec<ShortcutBinding>,
     rebinding_action: Option<ShortcutAction>,
     last_backup: Option<BackupInfo>,
+    last_restore: Option<PathBuf>,
+    restore_confirm_path: Option<PathBuf>,
     cleanup_report: Option<LibraryCleanupReport>,
     cleanup_confirm_pending: bool,
     profile_new_input: Entity<InputState>,
@@ -1133,7 +1135,9 @@ impl ShellView {
                                 view.last_backup = Some(info);
                                 notify_shell = view.route == Route::Settings;
                             }
-                            CoreEvent::RestoreCompleted(_) => {
+                            CoreEvent::RestoreCompleted(path) => {
+                                view.last_restore = Some(path);
+                                view.restore_confirm_path = None;
                                 view.last_error = None;
                                 notify_shell = true;
                             }
@@ -1243,6 +1247,8 @@ impl ShellView {
             shortcuts: default_shortcuts(),
             rebinding_action: None,
             last_backup: None,
+            last_restore: None,
+            restore_confirm_path: None,
             cleanup_report: None,
             cleanup_confirm_pending: false,
             profile_new_input,
@@ -1356,6 +1362,7 @@ impl ShellView {
         }
         if next != Route::Settings {
             self.cleanup_confirm_pending = false;
+            self.restore_confirm_path = None;
             self.profile_rename_id = None;
             self.profile_delete_confirm_id = None;
         }
@@ -1380,6 +1387,7 @@ impl ShellView {
             }
             if prev != Route::Settings {
                 self.cleanup_confirm_pending = false;
+                self.restore_confirm_path = None;
                 self.profile_rename_id = None;
                 self.profile_delete_confirm_id = None;
             }
@@ -1404,6 +1412,7 @@ impl ShellView {
             }
             if next != Route::Settings {
                 self.cleanup_confirm_pending = false;
+                self.restore_confirm_path = None;
                 self.profile_rename_id = None;
                 self.profile_delete_confirm_id = None;
             }
@@ -1437,8 +1446,9 @@ impl ShellView {
                 || self.profile_delete_confirm_id.take().is_some()
             {
                 cx.notify();
-            } else if self.cleanup_confirm_pending {
+            } else if self.cleanup_confirm_pending || self.restore_confirm_path.is_some() {
                 self.cleanup_confirm_pending = false;
+                self.restore_confirm_path = None;
                 cx.notify();
             }
             self.focus_handle.focus(window, cx);
@@ -1665,6 +1675,55 @@ impl ShellView {
                     cfg.convolution.enabled = true;
                     cfg.convolution.ir_path = Some(p);
                     let _ = cmd_tx.send(CoreCommand::SetDspConfig(cfg));
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn prompt_backup_to(&mut self, cx: &mut Context<Self>) {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let suggested = format!("retrono-backup-{ts}.db");
+        let data_dir = PathBuf::from(&self.server_status.data_dir);
+        let backups_dir = data_dir.join("backups");
+        let initial_dir = if !self.server_status.data_dir.is_empty() && backups_dir.is_dir() {
+            backups_dir
+        } else if !self.server_status.data_dir.is_empty() && data_dir.is_dir() {
+            data_dir
+        } else {
+            std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+        };
+        let rx = cx.prompt_for_new_path(&initial_dir, Some(&suggested));
+        let cmd_tx = self.core.cmd_tx.clone();
+        cx.spawn(async move |_, _| {
+            if let Ok(Ok(Some(mut path))) = rx.await {
+                if path.extension().is_none() {
+                    path.set_extension("db");
+                }
+                let _ = cmd_tx.send(CoreCommand::BackupDatabase(Some(path)));
+            }
+        })
+        .detach();
+    }
+
+    fn prompt_restore_backup(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Select Retrono Backup (.db)".into()),
+        });
+        let view = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok(Ok(Some(mut paths))) = rx.await {
+                if let Some(path) = paths.pop() {
+                    let _ = view.update(cx, |this, cx| {
+                        this.restore_confirm_path = Some(path);
+                        cx.notify();
+                    });
                 }
             }
         })
@@ -2339,7 +2398,11 @@ impl ShellView {
                 let v_net = view.clone();
                 let v_net_ref = view.clone();
                 let v_bkp = view.clone();
-                let v_rst = view.clone();
+                let v_bkp_to = view.clone();
+                let v_rst_pick = view.clone();
+                let v_rst_latest = view.clone();
+                let v_rst_confirm = view.clone();
+                let v_rst_cancel = view.clone();
                 let v_cln_p = view.clone();
                 let v_cln_req = view.clone();
                 let v_cln_cancel = view.clone();
@@ -2369,6 +2432,8 @@ impl ShellView {
                     &self.server_status,
                     self.zones.discovered_endpoints.len(),
                     self.last_backup.as_ref(),
+                    self.last_restore.as_deref(),
+                    self.restore_confirm_path.as_deref(),
                     self.cleanup_report.as_ref(),
                     self.cleanup_confirm_pending,
                     &self.shortcuts,
@@ -2433,10 +2498,33 @@ impl ShellView {
                         });
                     },
                     move |_, cx| {
-                        let _ = v_rst.update(cx, |this, _| {
-                            if let Some(info) = this.last_backup.clone() {
-                                this.send_cmd(CoreCommand::RestoreDatabase(info.path));
+                        let _ = v_bkp_to.update(cx, |this, cx| {
+                            this.prompt_backup_to(cx);
+                        });
+                    },
+                    move |_, cx| {
+                        let _ = v_rst_pick.update(cx, |this, cx| {
+                            this.prompt_restore_backup(cx);
+                        });
+                    },
+                    move |_, cx| {
+                        let _ = v_rst_latest.update(cx, |this, cx| {
+                            this.restore_confirm_path = this.last_backup.as_ref().map(|b| b.path.clone());
+                            cx.notify();
+                        });
+                    },
+                    move |_, cx| {
+                        let _ = v_rst_confirm.update(cx, |this, cx| {
+                            if let Some(path) = this.restore_confirm_path.take() {
+                                this.send_cmd(CoreCommand::RestoreDatabase(path));
+                                cx.notify();
                             }
+                        });
+                    },
+                    move |_, cx| {
+                        let _ = v_rst_cancel.update(cx, |this, cx| {
+                            this.restore_confirm_path = None;
+                            cx.notify();
                         });
                     },
                     move |_, cx| {

@@ -14,6 +14,7 @@ use retrono_core::{
     ServerStatus, ShortcutAction, ShortcutBinding, StorageRoot, UserStateSnapshot,
     VolumeLevelingConfig, VolumeLevelingMode,
 };
+use std::path::Path;
 
 const CROSSFADE_PRESETS: &[f32] = &[0.0, 2.0, 5.0, 8.0];
 const LEVELING_MODES: &[VolumeLevelingMode] = &[
@@ -59,6 +60,8 @@ pub fn render_settings(
     server_status: &ServerStatus,
     discovered_endpoints: usize,
     last_backup: Option<&BackupInfo>,
+    last_restore: Option<&Path>,
+    restore_confirm_path: Option<&Path>,
     cleanup_report: Option<&LibraryCleanupReport>,
     cleanup_confirm_pending: bool,
     shortcuts: &[ShortcutBinding],
@@ -81,7 +84,11 @@ pub fn render_settings(
     on_set_network: impl Fn(NetworkSettings, &mut Window, &mut App) + Clone + 'static,
     on_refresh_network: impl Fn(&mut Window, &mut App) + 'static,
     on_backup: impl Fn(&mut Window, &mut App) + 'static,
-    on_restore_latest: impl Fn(&mut Window, &mut App) + 'static,
+    on_backup_to: impl Fn(&mut Window, &mut App) + 'static,
+    on_pick_restore: impl Fn(&mut Window, &mut App) + 'static,
+    on_request_restore_latest: impl Fn(&mut Window, &mut App) + 'static,
+    on_confirm_restore: impl Fn(&mut Window, &mut App) + 'static,
+    on_cancel_restore: impl Fn(&mut Window, &mut App) + 'static,
     on_preview_cleanup: impl Fn(&mut Window, &mut App) + 'static,
     on_request_cleanup: impl Fn(&mut Window, &mut App) + 'static,
     on_cancel_cleanup: impl Fn(&mut Window, &mut App) + 'static,
@@ -753,9 +760,23 @@ pub fn render_settings(
                         .flex_wrap()
                         .items_center()
                         .gap_2()
-                        .child(chip_btn("db-bkp".into(), "Create Backup (VACUUM INTO)", true, palette, on_backup))
-                        .when(last_backup.is_some(), |el| {
-                            el.child(chip_btn("db-rst".into(), "Restore Latest Backup", false, palette, on_restore_latest))
+                        .child(chip_btn("db-bkp".into(), "Create Backup", true, palette, on_backup))
+                        .child(chip_btn("db-bkp-to".into(), "Backup to…", false, palette, on_backup_to))
+                        .child(chip_btn(
+                            "db-rst-pick".into(),
+                            "Restore from Backup…",
+                            false,
+                            palette,
+                            on_pick_restore,
+                        ))
+                        .when(last_backup.is_some() && restore_confirm_path.is_none(), |el| {
+                            el.child(chip_btn(
+                                "db-rst-latest".into(),
+                                "Restore Latest",
+                                false,
+                                palette,
+                                on_request_restore_latest,
+                            ))
                         })
                         .child(chip_btn("db-cln-prev".into(), "Scan Missing & Orphans", false, palette, on_preview_cleanup))
                         .when(!cleanup_confirm_pending, |el| {
@@ -796,6 +817,82 @@ pub fn render_settings(
                             ))
                         }),
                 )
+                .when_some(restore_confirm_path, |el, path| {
+                    let fname = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| path.display().to_string());
+                    el.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .bg(palette.bg_sidebar)
+                            .border_1()
+                            .border_color(palette.error_bg)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(palette.text_primary)
+                                            .child(format!(
+                                                "Replace current library & settings with {fname}?"
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_xs()
+                                            .text_color(palette.text_secondary)
+                                            .child(path.display().to_string()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .id("db-rst-confirm")
+                                            .px_2p5()
+                                            .py_1()
+                                            .rounded_md()
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .bg(palette.error_bg)
+                                            .border_1()
+                                            .border_color(palette.error_bg)
+                                            .text_color(rgb(0xFFFFFF))
+                                            .on_click(move |_, w, cx| on_confirm_restore(w, cx))
+                                            .child("Confirm Restore"),
+                                    )
+                                    .child(chip_btn(
+                                        "db-rst-cancel".into(),
+                                        "Cancel",
+                                        false,
+                                        palette,
+                                        on_cancel_restore,
+                                    )),
+                            ),
+                    )
+                })
                 .when_some(last_backup, |el, info| {
                     el.child(
                         div()
@@ -808,6 +905,19 @@ pub fn render_settings(
                                 "Last backup: {} ({:.1} KB)",
                                 info.path.display(),
                                 info.size_bytes as f64 / 1024.0
+                            )),
+                    )
+                })
+                .when_some(last_restore, |el, path| {
+                    el.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(palette.accent_text)
+                            .child(format!(
+                                "Restored from: {} — If migrating to a new portable folder without copying data/artwork/, run Rescan Library to rebuild cover art.",
+                                path.display()
                             )),
                     )
                 })
@@ -825,7 +935,13 @@ pub fn render_settings(
                                 rep.reclaimed_bytes as f64 / 1024.0
                             )),
                     )
-                }),
+                })
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(palette.text_secondary)
+                        .child("Tip: Use Restore from Backup… to load any .db backup from another installation or portable folder. To carry cached artwork too, copy the data/ folder while Retrono is closed."),
+                ),
         ))
         .child(section_card(
             "Keyboard Shortcuts",

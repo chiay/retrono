@@ -2,11 +2,11 @@ mod ws_rpc;
 
 use retrono_audio::{AudioEngine, BackendFactory};
 use retrono_core::{
-    AlbumIdentificationCandidate, CoreCommand, CoreEvent, CoreResult, DspConfig, DspPreset,
-    EndpointKind, GraphStateSnapshot, MetadataSettings, NetworkSettings, OpraProfile, OutputConfig,
-    PlayActionPrefs, PlaybackState, QueueEntry, QueueSnapshot, RadioStation, ServerStatus,
-    ShortcutBinding, UiPrefs, VolumeLevelingConfig, VolumeLevelingMode, ZoneSummary, ZonesSnapshot,
-    default_shortcuts,
+    AlbumIdentificationCandidate, BackupInfo, CoreCommand, CoreEvent, CoreResult, DspConfig,
+    DspPreset, EndpointKind, GraphStateSnapshot, MetadataSettings, NetworkSettings, OpraProfile,
+    OutputConfig, PlayActionPrefs, PlaybackState, QueueEntry, QueueSnapshot, RadioStation,
+    ServerStatus, ShortcutBinding, UiPrefs, VolumeLevelingConfig, VolumeLevelingMode, ZoneSummary,
+    ZonesSnapshot, default_shortcuts,
 };
 use retrono_db::SqliteStore;
 use retrono_dsp::opra::{OPRA_DATABASE_URL, builtin_opra_profiles, parse_opra_jsonl, search_opra};
@@ -57,6 +57,10 @@ impl TrackMetaResolver {
         if guard.as_ref().is_some_and(|(p, _)| p == path) {
             *guard = None;
         }
+    }
+
+    fn invalidate_all(&self) {
+        *self.cache.lock().unwrap() = None;
     }
 
     fn resolve(&self, path: &Path, fallback_title: &str) -> ResolvedTrack {
@@ -297,9 +301,11 @@ struct CoreRuntime {
     transport: Arc<Mutex<TransportManager>>,
     shared: CoreSharedState,
     evt_tx: flume::Sender<CoreEvent>,
+    restore_done_tx: flume::Sender<Result<PathBuf, String>>,
 }
 
 impl CoreRuntime {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         data_dir: PathBuf,
         is_portable: bool,
@@ -309,6 +315,7 @@ impl CoreRuntime {
         playback_tx: flume::Sender<PlaybackState>,
         radio_stream_tx: flume::Sender<(u64, PathBuf, Box<dyn retrono_core::AudioDecoder>)>,
         evt_bcast: broadcast::Sender<CoreEvent>,
+        restore_done_tx: flume::Sender<Result<PathBuf, String>>,
     ) -> Self {
         let _ = std::fs::create_dir_all(&data_dir);
         let db = SqliteStore::open(data_dir.join("library.db"))
@@ -471,6 +478,7 @@ impl CoreRuntime {
             transport: Arc::new(Mutex::new(TransportManager::new())),
             shared,
             evt_tx,
+            restore_done_tx,
         }
     }
 
@@ -908,6 +916,54 @@ impl CoreRuntime {
         self.emit_dsp();
         self.emit(CoreEvent::ShortcutsUpdated(self.shortcuts.clone()));
         self.emit(CoreEvent::UiPrefsUpdated(prefs.ui_prefs));
+    }
+
+    fn reload_after_restore(&mut self, src: PathBuf) {
+        self.meta_resolver.invalidate_all();
+        let db = self.library.db().clone();
+
+        self.dsp_presets = db
+            .get_pref("dsp_presets_json")
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        self.metadata_settings = db
+            .get_pref("metadata_settings_json")
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        self.enricher = Enricher::with_db(db.clone(), self.metadata_settings.clone());
+        if let Some(cfg) = db
+            .get_pref("output_config_json")
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str::<OutputConfig>(&s).ok())
+        {
+            self.audio.set_output_config(cfg);
+        }
+        if let Some(ns) = db
+            .get_pref("network_settings_json")
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str::<NetworkSettings>(&s).ok())
+        {
+            self.network_settings = ns;
+            self.emit_network_status();
+        }
+
+        // Reload profile + per-profile prefs AFTER global dsp_presets & metadata_settings.
+        self.active_profile_id = resolve_valid_profile_id(&db);
+        let prefs = load_profile_prefs(&db, self.active_profile_id);
+        self.apply_profile_prefs(prefs);
+
+        self.restart_watcher();
+        if let Ok(snap) = db.snapshot() {
+            self.emit(CoreEvent::LibraryUpdated(snap));
+        }
+        self.emit_zones();
+        self.emit(CoreEvent::RestoreCompleted(src));
     }
 
     fn persist_presets(&self) {
@@ -1989,12 +2045,25 @@ impl CoreRuntime {
             }
             CoreCommand::RefreshNetworkEndpoints => self.emit_zones(),
             CoreCommand::BackupDatabase(custom_dest) => {
+                self.flush_dsp_if_dirty();
                 let ts = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_secs();
-                let dest = custom_dest
-                    .unwrap_or_else(|| self.data_dir.join("backups").join(format!("retrono-backup-{ts}.db")));
+                let dest = match custom_dest {
+                    Some(p) if p.is_dir() => p.join(format!("retrono-backup-{ts}.db")),
+                    Some(p) => p,
+                    None => self
+                        .data_dir
+                        .join("backups")
+                        .join(format!("retrono-backup-{ts}.db")),
+                };
+                if same_file_path(&dest, &self.data_dir.join("library.db")) {
+                    self.emit(CoreEvent::Error(
+                        "Cannot overwrite the currently active library.db file.".into(),
+                    ));
+                    return;
+                }
                 let db = self.library.db().clone();
                 let tx = self.evt_tx.clone();
                 tokio::task::spawn_blocking(move || match db.backup_to(dest) {
@@ -2007,52 +2076,21 @@ impl CoreRuntime {
                 });
             }
             CoreCommand::RestoreDatabase(src) => {
+                if same_file_path(&src, &self.data_dir.join("library.db")) {
+                    self.emit(CoreEvent::Error(
+                        "Cannot restore from the currently active library.db file.".into(),
+                    ));
+                    return;
+                }
+                self.dsp_dirty_at = None;
                 let db = self.library.db().clone();
-                let tx = self.evt_tx.clone();
-                let evt_bcast = self.shared.evt_bcast.clone();
-                let shared_ui_prefs = self.shared.ui_prefs.clone();
-                let meta_settings = self.metadata_settings.clone();
-                let play_actions_shared = self.play_actions.clone();
-                tokio::task::spawn_blocking(move || match db.restore_from(src.clone()) {
-                    Ok(()) => {
-                        let _ = tx.send(CoreEvent::RestoreCompleted(src));
-                        if let Ok(snap) = db.snapshot() {
-                            let _ = tx.send(CoreEvent::LibraryUpdated(snap));
-                        }
-                        let restored_profile_id = resolve_valid_profile_id(&db);
-                        let restored_prefs = load_profile_prefs(&db, restored_profile_id);
-                        let restored_presets: Vec<DspPreset> = db
-                            .get_pref("dsp_presets_json")
-                            .ok()
-                            .flatten()
-                            .and_then(|s| serde_json::from_str(&s).ok())
-                            .unwrap_or_default();
-                        *play_actions_shared.lock().unwrap() = restored_prefs.play_actions;
-                        let us = build_user_state_from_db(
-                            &db,
-                            restored_profile_id,
-                            restored_prefs.play_actions,
-                        );
-                        let _ = tx.send(CoreEvent::UserStateUpdated(us));
-                        let gs = build_graph_state_from_db(
-                            &db,
-                            restored_profile_id,
-                            restored_prefs.local_radio_enabled,
-                            meta_settings,
-                        );
-                        let _ = tx.send(CoreEvent::GraphStateUpdated(gs));
-                        let _ = tx.send(CoreEvent::DspConfigUpdated {
-                            config: restored_prefs.dsp_config,
-                            presets: restored_presets,
-                        });
-                        let _ = tx.send(CoreEvent::ShortcutsUpdated(restored_prefs.shortcuts));
-                        *shared_ui_prefs.lock().unwrap() = restored_prefs.ui_prefs;
-                        let _ = evt_bcast.send(CoreEvent::UiPrefsUpdated(restored_prefs.ui_prefs));
-                        let _ = tx.send(CoreEvent::UiPrefsUpdated(restored_prefs.ui_prefs));
-                    }
-                    Err(e) => {
-                        let _ = tx.send(CoreEvent::Error(format!("restore failed: {e}")));
-                    }
+                let done_tx = self.restore_done_tx.clone();
+                tokio::task::spawn_blocking(move || {
+                    let outcome = db
+                        .restore_from(src.clone())
+                        .map(|()| src)
+                        .map_err(|e| format!("restore failed: {e}"));
+                    let _ = done_tx.send(outcome);
                 });
             }
             CoreCommand::PreviewLibraryCleanup => {
@@ -2201,6 +2239,63 @@ fn playback_key(state: &PlaybackState) -> (Option<PathBuf>, bool, usize, u32, bo
         state.active_device.clone(),
         state.signal_path.stages.len(),
     )
+}
+
+fn same_file_path(a: &Path, b: &Path) -> bool {
+    if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        return ca == cb;
+    }
+    #[cfg(windows)]
+    {
+        a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+fn find_latest_backup(backups_dir: &Path) -> Option<BackupInfo> {
+    let entries = std::fs::read_dir(backups_dir).ok()?;
+    let mut best: Option<BackupInfo> = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("db"))
+        {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let created_epoch_secs = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let candidate = BackupInfo {
+            path,
+            size_bytes: meta.len(),
+            created_epoch_secs,
+        };
+        let is_newer = match &best {
+            None => true,
+            Some(prev) => {
+                (candidate.created_epoch_secs, &candidate.path)
+                    > (prev.created_epoch_secs, &prev.path)
+            }
+        };
+        if is_newer {
+            best = Some(candidate);
+        }
+    }
+    best
 }
 
 struct LoadedProfilePrefs {
@@ -2661,6 +2756,8 @@ fn start_with_config(cfg: ServerConfig) -> CoreResult<HeadlessServer> {
                 let (playback_tx, playback_rx) = flume::bounded::<PlaybackState>(64);
                 let (radio_stream_tx, radio_stream_rx) =
                     flume::bounded::<(u64, PathBuf, Box<dyn retrono_core::AudioDecoder>)>(4);
+                let (restore_done_tx, restore_done_rx) =
+                    flume::bounded::<Result<PathBuf, String>>(4);
                 let (evt_bcast, _) = broadcast::channel::<CoreEvent>(256);
                 let mut core = CoreRuntime::new(
                     cfg.data_dir,
@@ -2671,6 +2768,7 @@ fn start_with_config(cfg: ServerConfig) -> CoreResult<HeadlessServer> {
                     playback_tx,
                     radio_stream_tx,
                     evt_bcast.clone(),
+                    restore_done_tx,
                 );
 
                 if core
@@ -2807,6 +2905,7 @@ fn start_with_config(cfg: ServerConfig) -> CoreResult<HeadlessServer> {
                     let db = core.library.db().clone();
                     let tx = evt_tx_c.clone();
                     let opra = core.opra_catalog.clone();
+                    let backups_dir = core.data_dir.join("backups");
                     let profile_id = core.active_profile_id;
                     let local_radio = core.local_radio_enabled;
                     let meta_settings = core.metadata_settings.clone();
@@ -2814,6 +2913,9 @@ fn start_with_config(cfg: ServerConfig) -> CoreResult<HeadlessServer> {
                     let cmd_dev = cmd_tx_c.clone();
                     tokio::task::spawn_blocking(move || {
                         let _ = cmd_dev.send(CoreCommand::RefreshDevices);
+                        if let Some(info) = find_latest_backup(&backups_dir) {
+                            let _ = tx.send(CoreEvent::BackupCompleted(info));
+                        }
                         if let Ok(snap) = db.snapshot() {
                             let _ = tx.send(CoreEvent::LibraryUpdated(snap));
                         }
@@ -2861,6 +2963,14 @@ fn start_with_config(cfg: ServerConfig) -> CoreResult<HeadlessServer> {
                                 if stream_gen == core.radio_gen.load(Ordering::Acquire) {
                                     core.audio.open_stream(display_path, dec);
                                     core.emit_queue();
+                                }
+                            }
+                        }
+                        res = restore_done_rx.recv_async() => {
+                            if let Ok(outcome) = res {
+                                match outcome {
+                                    Ok(src) => core.reload_after_restore(src),
+                                    Err(msg) => core.emit(CoreEvent::Error(msg)),
                                 }
                             }
                         }
@@ -3568,6 +3678,7 @@ mod tests {
         let (radio_stream_tx, _radio_stream_rx) =
             flume::bounded::<(u64, PathBuf, Box<dyn retrono_core::AudioDecoder>)>(4);
         let (evt_tx, _evt_rx) = flume::unbounded::<CoreEvent>();
+        let (restore_done_tx, _restore_done_rx) = flume::bounded::<Result<PathBuf, String>>(4);
         let (evt_bcast, _) = broadcast::channel::<CoreEvent>(64);
         let mut core = CoreRuntime::new(
             dir.join("data"),
@@ -3578,6 +3689,7 @@ mod tests {
             playback_tx,
             radio_stream_tx,
             evt_bcast,
+            restore_done_tx,
         );
         core.transport.lock().unwrap().register_endpoint(retrono_core::NetworkEndpoint {
             id: "zone-b".into(),
@@ -4158,5 +4270,225 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn startup_detects_latest_backup_and_cross_portable_restore_syncs_core_state() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("retrono_bkp_restore_sync_{nanos}"));
+        let dir_a = root.join("portable_a");
+        let dir_b = root.join("portable_b");
+        let external_backup = root.join("exported").join("portable-a-copy.sqlite.db");
+
+        let expected_ui = UiPrefs {
+            theme_mode: retrono_core::ThemeMode::Light,
+            sidebar_collapsed: Some(true),
+        };
+        let mut expected_dsp = DspConfig::default();
+        expected_dsp.enabled = true;
+        expected_dsp.headroom.gain_db = -4.5;
+
+        // 1) Populate portable_a, create both an internal backup and an external custom-path backup.
+        let expected_profile_id;
+        {
+            let handle = start_embedded_in(dir_a.clone());
+            handle.cmd_tx.send(CoreCommand::SetUiPrefs(expected_ui)).unwrap();
+            handle
+                .cmd_tx
+                .send(CoreCommand::SetDspConfig(expected_dsp.clone()))
+                .unwrap();
+            handle
+                .cmd_tx
+                .send(CoreCommand::SetCrossfadeSecs(6.0))
+                .unwrap();
+            handle
+                .cmd_tx
+                .send(CoreCommand::CreateProfile("Portable User".into()))
+                .unwrap();
+
+            // Wait for the new profile to be created, then switch back to 1? Actually stay on it
+            // so we verify active_profile_id + per-profile prefs survive restore!
+            let d_prof = Instant::now() + Duration::from_secs(5);
+            let mut new_prof_id = None;
+            while Instant::now() < d_prof {
+                if let Ok(CoreEvent::UserStateUpdated(us)) =
+                    handle.evt_rx.recv_timeout(Duration::from_millis(100))
+                {
+                    if let Some(p) = us.profiles.iter().find(|p| p.name == "Portable User") {
+                        new_prof_id = Some(p.id);
+                        break;
+                    }
+                }
+            }
+            expected_profile_id = new_prof_id.expect("Portable User profile should exist");
+            handle.cmd_tx.send(CoreCommand::SetUiPrefs(expected_ui)).unwrap();
+            handle
+                .cmd_tx
+                .send(CoreCommand::SetDspConfig(expected_dsp.clone()))
+                .unwrap();
+            handle
+                .cmd_tx
+                .send(CoreCommand::SetCrossfadeSecs(6.0))
+                .unwrap();
+            // Let commands apply before issuing backups (BackupDatabase flushes dirty DSP).
+            std::thread::sleep(Duration::from_millis(150));
+
+            handle.cmd_tx.send(CoreCommand::BackupDatabase(None)).unwrap();
+            handle
+                .cmd_tx
+                .send(CoreCommand::BackupDatabase(Some(external_backup.clone())))
+                .unwrap();
+
+            let d_bkp = Instant::now() + Duration::from_secs(5);
+            let mut saw_internal = false;
+            let mut saw_external = false;
+            while Instant::now() < d_bkp && !(saw_internal && saw_external) {
+                if let Ok(CoreEvent::BackupCompleted(info)) =
+                    handle.evt_rx.recv_timeout(Duration::from_millis(100))
+                {
+                    if info.path.starts_with(dir_a.join("backups")) {
+                        saw_internal = true;
+                    } else if info.path == external_backup {
+                        saw_external = true;
+                    }
+                }
+            }
+            assert!(saw_internal, "internal backup should complete inside backups/");
+            assert!(saw_external, "external custom-path backup should complete");
+            assert!(external_backup.is_file());
+            handle.shutdown_and_flush();
+        }
+
+        // 2) Restart portable_a: startup should auto-detect the existing backup inside backups/.
+        {
+            let handle = start_embedded_in(dir_a.clone());
+            let d_start = Instant::now() + Duration::from_secs(5);
+            let mut detected = None;
+            while Instant::now() < d_start {
+                if let Ok(CoreEvent::BackupCompleted(info)) =
+                    handle.evt_rx.recv_timeout(Duration::from_millis(100))
+                {
+                    detected = Some(info);
+                    break;
+                }
+            }
+            let info = detected.expect("startup should emit BackupCompleted for existing backup");
+            assert!(info.path.starts_with(dir_a.join("backups")));
+            assert!(info.size_bytes > 0);
+            handle.shutdown_and_flush();
+        }
+
+        // 3) Start fresh portable_b, test active library.db guards, then restore from external_backup.
+        {
+            let handle = start_embedded_in(dir_b.clone());
+            let live_db = dir_b.join("library.db");
+
+            handle
+                .cmd_tx
+                .send(CoreCommand::RestoreDatabase(live_db.clone()))
+                .unwrap();
+            let d_err1 = Instant::now() + Duration::from_secs(5);
+            let mut saw_restore_guard = false;
+            while Instant::now() < d_err1 {
+                if let Ok(CoreEvent::Error(msg)) =
+                    handle.evt_rx.recv_timeout(Duration::from_millis(100))
+                {
+                    if msg.contains("active library.db") {
+                        saw_restore_guard = true;
+                        break;
+                    }
+                }
+            }
+            assert!(saw_restore_guard, "restoring from active library.db must fail");
+
+            handle
+                .cmd_tx
+                .send(CoreCommand::BackupDatabase(Some(live_db)))
+                .unwrap();
+            let d_err2 = Instant::now() + Duration::from_secs(5);
+            let mut saw_backup_guard = false;
+            while Instant::now() < d_err2 {
+                if let Ok(CoreEvent::Error(msg)) =
+                    handle.evt_rx.recv_timeout(Duration::from_millis(100))
+                {
+                    if msg.contains("active library.db") {
+                        saw_backup_guard = true;
+                        break;
+                    }
+                }
+            }
+            assert!(saw_backup_guard, "backing up over active library.db must fail");
+
+            handle
+                .cmd_tx
+                .send(CoreCommand::RestoreDatabase(external_backup.clone()))
+                .unwrap();
+            let d_rst = Instant::now() + Duration::from_secs(5);
+            let mut saw_done = false;
+            let mut saw_ui = false;
+            let mut saw_dsp = false;
+            let mut saw_user = false;
+            let mut saw_xfade = false;
+            while Instant::now() < d_rst {
+                match handle.evt_rx.recv_timeout(Duration::from_millis(100)) {
+                    Ok(CoreEvent::RestoreCompleted(p)) if p == external_backup => {
+                        saw_done = true;
+                        break;
+                    }
+                    Ok(CoreEvent::UiPrefsUpdated(ui)) if ui == expected_ui => saw_ui = true,
+                    Ok(CoreEvent::DspConfigUpdated { config, .. })
+                        if config.enabled && (config.headroom.gain_db - (-4.5)).abs() < 0.01 =>
+                    {
+                        saw_dsp = true;
+                    }
+                    Ok(CoreEvent::UserStateUpdated(us))
+                        if us.active_profile_id == expected_profile_id
+                            && us.profiles.iter().any(|p| p.name == "Portable User") =>
+                    {
+                        saw_user = true;
+                    }
+                    Ok(CoreEvent::QueueUpdated(q)) if (q.crossfade_secs - 6.0).abs() < 0.01 => {
+                        saw_xfade = true;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(saw_done, "RestoreCompleted should fire");
+            assert!(saw_ui, "UiPrefsUpdated should match restored backup");
+            assert!(saw_dsp, "DspConfigUpdated should match restored backup");
+            assert!(saw_user, "UserStateUpdated should sync restored active profile");
+            assert!(saw_xfade, "QueueUpdated should sync restored crossfade");
+
+            // Verify in-memory active_profile_id is synced: mutate UiPrefs on restored profile
+            // and confirm it persists across restart of portable_b.
+            let after_restore_ui = UiPrefs {
+                theme_mode: retrono_core::ThemeMode::Dark,
+                sidebar_collapsed: Some(false),
+            };
+            handle
+                .cmd_tx
+                .send(CoreCommand::SetUiPrefs(after_restore_ui))
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(150));
+            handle.shutdown_and_flush();
+        }
+
+        // 4) Restart portable_b and verify mutation applied to restored active profile persisted.
+        {
+            let handle = start_embedded_in(dir_b.clone());
+            assert_eq!(
+                handle.initial_ui_prefs,
+                UiPrefs {
+                    theme_mode: retrono_core::ThemeMode::Dark,
+                    sidebar_collapsed: Some(false),
+                }
+            );
+            handle.shutdown_and_flush();
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

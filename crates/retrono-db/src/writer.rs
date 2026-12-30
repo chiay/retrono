@@ -1352,9 +1352,13 @@ fn set_pref(conn: &mut Connection, key: &str, value: &str) -> CoreResult<()> {
 
 fn backup_to(conn: &mut Connection, dest: &Path) -> CoreResult<BackupInfo> {
     if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent)?;
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
     }
-    let tmp = dest.with_extension("db.tmp");
+    let mut tmp_os = dest.as_os_str().to_os_string();
+    tmp_os.push(".tmp");
+    let tmp = PathBuf::from(tmp_os);
     let _ = std::fs::remove_file(&tmp);
     let tmp_str = tmp.to_string_lossy().to_string();
     conn.execute("VACUUM INTO ?1", params![tmp_str])
