@@ -405,6 +405,20 @@ impl ActivePipeline {
                 self.wake.notify_data();
                 self.wake.notify_space();
             }
+            EngineCtrl::QueueNext(ref p) => {
+                let len = {
+                    let mut qs = self.queue_state.lock().unwrap();
+                    qs.queue.push_back(p.clone());
+                    qs.queue.len()
+                };
+                self.state.lock().unwrap().queue_len = len;
+                self.wake.notify_space();
+            }
+            EngineCtrl::ReplaceQueue(ref next_q) => {
+                self.queue_state.lock().unwrap().queue = next_q.clone();
+                self.state.lock().unwrap().queue_len = next_q.len();
+                self.wake.notify_space();
+            }
             _ => {
                 self.wake.notify_space();
             }
@@ -1347,8 +1361,8 @@ fn run_pipeline(
                         on_update(s.clone());
                     }
                     EngineCtrl::QueueNext(p) => {
-                        queue.push_back(p.clone());
-                        queue_state.lock().unwrap().queue.push_back(p);
+                        queue.push_back(p);
+                        queue_state.lock().unwrap().queue = queue.clone();
                         let mut s = state.lock().unwrap();
                         s.queue_len = queue.len();
                         on_update(s.clone());
