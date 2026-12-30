@@ -153,7 +153,7 @@ If a firewall is active between devices on your LAN, allow the following ports:
 ## 8. Raspberry Pi & Linux Notes
 
 ### Installing Prebuilt ARM64 (`aarch64`) Packages
-Releases (v0.1.2-alpha and later; latest v0.1.5-alpha) include native Linux ARM64 headless packages (`retrono-bridge` and `retrono-server`, verified with checksums in `SHA256SUMS.txt`):
+Releases (v0.1.2-alpha and later; latest v0.1.6-alpha) include native Linux ARM64 headless packages (`retrono-bridge` and `retrono-server`, verified with checksums in `SHA256SUMS.txt`):
 
 **Option A — Debian / Raspberry Pi OS (`.deb`, includes `systemd` units):**
 ```bash
