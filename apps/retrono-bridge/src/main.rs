@@ -14,6 +14,7 @@ struct BridgeArgs {
     enable_mdns: bool,
     device: Option<String>,
     mode: OutputMode,
+    auth_token: Option<String>,
     list_devices: bool,
     show_help: bool,
 }
@@ -23,17 +24,28 @@ impl Default for BridgeArgs {
         Self {
             name: "Retrono Bridge".to_string(),
             id: None,
-            bind: "0.0.0.0".parse().unwrap(),
+            bind: "127.0.0.1".parse().unwrap(),
             port: 9410,
             audio_port: 9411,
             clock_priority: 50,
             enable_mdns: true,
             device: None,
             mode: OutputMode::Exclusive,
+            auth_token: None,
             list_devices: false,
             show_help: false,
         }
     }
+}
+
+fn validate_bind_auth(bind: IpAddr, auth_token: Option<&str>) -> Result<(), String> {
+    if !bind.is_loopback() && auth_token.map(str::trim).unwrap_or("").is_empty() {
+        return Err(
+            "binding retrono-bridge to a non-loopback address requires an auth token (--auth-token or RETRONO_AUTH_TOKEN)"
+                .to_string(),
+        );
+    }
+    Ok(())
 }
 
 impl BridgeArgs {
@@ -113,6 +125,16 @@ impl BridgeArgs {
                         }
                     };
                 }
+                "--auth-token" => {
+                    let raw = args
+                        .next()
+                        .ok_or_else(|| "missing value for --auth-token".to_string())?;
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        return Err("--auth-token value cannot be empty".to_string());
+                    }
+                    cfg.auth_token = Some(trimmed.to_string());
+                }
                 "--list-devices" | "-l" => cfg.list_devices = true,
                 "--no-mdns" => cfg.enable_mdns = false,
                 "--help" | "-h" => cfg.show_help = true,
@@ -150,10 +172,11 @@ fn print_usage() {
          Options:\n\
            --name <name>              Friendly zone name (default: Retrono Bridge)\n\
            --id <id>                  Unique endpoint identifier\n\
-           --bind <ip>                Interface IP to bind (default: 0.0.0.0)\n\
+           --bind <ip>                Interface IP to bind (default: 127.0.0.1)\n\
            --port <port>              ORAT TCP control port (default: 9410)\n\
            --audio-port <port>        ORAT UDP audio port (default: 9411)\n\
            --clock-priority <0-255>   Group clock priority (default: 50)\n\
+           --auth-token <token>       Shared auth token (env: RETRONO_AUTH_TOKEN)\n\
            -d, --device <id>          Target output device id (e.g. hw:1,0)\n\
            --mode <exclusive|shared>  Default output mode (default: exclusive)\n\
            -l, --list-devices         List available output devices and exit\n\
@@ -164,13 +187,22 @@ fn print_usage() {
 
 #[tokio::main]
 async fn main() {
-    let args = match BridgeArgs::parse_from(std::env::args().skip(1)) {
+    let mut args = match BridgeArgs::parse_from(std::env::args().skip(1)) {
         Ok(a) => a,
         Err(err) => {
             eprintln!("retrono-bridge: {err}\nRun with --help for usage.");
             std::process::exit(2);
         }
     };
+
+    if args.auth_token.is_none() {
+        if let Ok(env_tok) = std::env::var("RETRONO_AUTH_TOKEN") {
+            let trimmed = env_tok.trim();
+            if !trimmed.is_empty() {
+                args.auth_token = Some(trimmed.to_string());
+            }
+        }
+    }
 
     if args.show_help {
         print_usage();
@@ -187,6 +219,11 @@ async fn main() {
             }
         }
         return;
+    }
+
+    if let Err(err) = validate_bind_auth(args.bind, args.auth_token.as_deref()) {
+        eprintln!("retrono-bridge: {err}");
+        std::process::exit(2);
     }
 
     if let Some(ref requested) = args.device {
@@ -219,6 +256,7 @@ async fn main() {
         max_jitter_packets: 512,
         device_id: args.device,
         output_mode: args.mode,
+        auth_token: args.auth_token,
     };
 
     match OratEndpointServer::start(cfg, Arc::new(retrono_audio::output::default_backend)).await {
@@ -246,6 +284,8 @@ mod tests {
     fn parse_defaults_and_flags() {
         let def = BridgeArgs::parse_from(Vec::<&str>::new()).unwrap();
         assert_eq!(def.name, "Retrono Bridge");
+        assert_eq!(def.bind, "127.0.0.1".parse::<IpAddr>().unwrap());
+        assert_eq!(def.auth_token, None);
         assert_eq!(def.device, None);
         assert_eq!(def.mode, OutputMode::Exclusive);
         assert!(!def.list_devices);
@@ -259,6 +299,8 @@ mod tests {
             "shared",
             "--clock-priority",
             "90",
+            "--auth-token",
+            "bridge-secret",
             "--no-mdns",
         ])
         .unwrap();
@@ -266,6 +308,7 @@ mod tests {
         assert_eq!(parsed.device.as_deref(), Some("hw:1,0"));
         assert_eq!(parsed.mode, OutputMode::Shared);
         assert_eq!(parsed.clock_priority, 90);
+        assert_eq!(parsed.auth_token.as_deref(), Some("bridge-secret"));
         assert!(!parsed.enable_mdns);
 
         let list = BridgeArgs::parse_from(["--list-devices"]).unwrap();
@@ -273,10 +316,22 @@ mod tests {
     }
 
     #[test]
+    fn non_loopback_bind_requires_auth_token() {
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+        let any_v4: IpAddr = "0.0.0.0".parse().unwrap();
+        assert!(validate_bind_auth(loopback, None).is_ok());
+        assert!(validate_bind_auth(any_v4, None).is_err());
+        assert!(validate_bind_auth(any_v4, Some("   ")).is_err());
+        assert!(validate_bind_auth(any_v4, Some("secret")).is_ok());
+    }
+
+    #[test]
     fn parse_rejects_invalid_values() {
         assert!(BridgeArgs::parse_from(["--mode", "invalid"]).is_err());
         assert!(BridgeArgs::parse_from(["--device"]).is_err());
         assert!(BridgeArgs::parse_from(["--device", "   "]).is_err());
+        assert!(BridgeArgs::parse_from(["--auth-token"]).is_err());
+        assert!(BridgeArgs::parse_from(["--auth-token", "   "]).is_err());
         assert!(BridgeArgs::parse_from(["--bogus"]).is_err());
     }
 

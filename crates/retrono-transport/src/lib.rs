@@ -9,7 +9,7 @@ pub use discovery::{MDNS_CORE_SERVICE, MDNS_ENDPOINT_SERVICE, MdnsHandle};
 pub use orat::{
     ClockSyncEstimator, DriftCompensator, EndpointSyncStats, OratAudioPacket, OratControlMsg,
     OratEndpointConfig, OratEndpointServer, OratOutputBackend, OratRemoteMsg, OratRemoteServer,
-    OratTransport, connect_remote, monotonic_ns,
+    OratTransport, connect_remote, connect_remote_with_auth, constant_time_eq, monotonic_ns,
 };
 pub use slimproto::{
     SLIMPROTO_DEFAULT_PORT, SLIMPROTO_HTTP_DEFAULT_PORT, SlimPlayerInfo, SlimProtoOutputBackend,

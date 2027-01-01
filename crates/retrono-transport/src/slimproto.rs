@@ -1,3 +1,4 @@
+use crate::orat::protocol::constant_time_eq;
 use retrono_core::{
     AudioFormat, CoreError, CoreResult, DeviceInfo, EndpointCapabilities, EndpointKind,
     NetworkEndpoint, NetworkTransport, OutputBackend, OutputConfig, SampleEncoding, SignalQuality,
@@ -5,7 +6,7 @@ use retrono_core::{
 };
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -14,6 +15,8 @@ use tokio::sync::mpsc;
 
 pub const SLIMPROTO_DEFAULT_PORT: u16 = 3483;
 pub const SLIMPROTO_HTTP_DEFAULT_PORT: u16 = 9000;
+const SLIM_IO_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_HTTP_HEADER_BYTES: usize = 4096;
 
 pub struct SlimProtoTransport;
 
@@ -35,10 +38,33 @@ pub struct SlimPlayerInfo {
 
 struct PlayerSession {
     info: SlimPlayerInfo,
+    peer_ip: IpAddr,
+    stream_token: String,
     cmd_tx: mpsc::Sender<Vec<u8>>,
     stream_tx: Option<flume::Sender<Vec<u8>>>,
     active_ext: String,
     underrun_notify: Arc<AtomicBool>,
+}
+
+fn generate_stream_token() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut out = String::with_capacity(32);
+    for salt in 0..2u64 {
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_u64(seq);
+        hasher.write_u128(nanos);
+        hasher.write_u64(salt);
+        out.push_str(&format!("{:016x}", hasher.finish()));
+    }
+    out
 }
 
 pub struct SlimProtoServer {
@@ -80,11 +106,11 @@ impl SlimProtoServer {
                     break;
                 }
                 match ctrl_listener.accept().await {
-                    Ok((stream, _)) => {
+                    Ok((stream, peer)) => {
                         let pm = p_ctrl.clone();
                         let cb = cb_ctrl.clone();
                         tokio::spawn(async move {
-                            let _ = handle_slim_player(stream, pm, cb).await;
+                            let _ = handle_slim_player(stream, peer.ip(), pm, cb).await;
                         });
                     }
                     Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
@@ -100,10 +126,10 @@ impl SlimProtoServer {
                     break;
                 }
                 match http_listener.accept().await {
-                    Ok((stream, _)) => {
+                    Ok((stream, peer)) => {
                         let pm = p_http.clone();
                         tokio::spawn(async move {
-                            let _ = handle_http_stream(stream, pm).await;
+                            let _ = handle_http_stream(stream, peer.ip(), pm).await;
                         });
                     }
                     Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
@@ -348,10 +374,12 @@ fn parse_helo(payload: &[u8]) -> Option<SlimPlayerInfo> {
 
 async fn handle_slim_player(
     stream: TcpStream,
+    peer_ip: IpAddr,
     players: Arc<Mutex<HashMap<String, PlayerSession>>>,
     on_players_changed: Arc<dyn Fn() + Send + Sync>,
 ) -> CoreResult<()> {
     let _ = stream.set_nodelay(true);
+    let peer_ip = peer_ip.to_canonical();
     let (mut reader, mut writer) = stream.into_split();
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<Vec<u8>>(64);
 
@@ -367,7 +395,15 @@ async fn handle_slim_player(
     let mut registered_mac: Option<String> = None;
     let mut hdr = [0u8; 8];
     loop {
-        if reader.read_exact(&mut hdr).await.is_err() {
+        let read_hdr = if registered_mac.is_none() {
+            match tokio::time::timeout(SLIM_IO_TIMEOUT, reader.read_exact(&mut hdr)).await {
+                Ok(res) => res,
+                Err(_) => break,
+            }
+        } else {
+            reader.read_exact(&mut hdr).await
+        };
+        if read_hdr.is_err() {
             break;
         }
         let op = &hdr[0..4];
@@ -376,25 +412,48 @@ async fn handle_slim_player(
             break;
         }
         let mut payload = vec![0u8; len];
-        if len > 0 && reader.read_exact(&mut payload).await.is_err() {
-            break;
+        if len > 0 {
+            let read_payload = if registered_mac.is_none() {
+                match tokio::time::timeout(SLIM_IO_TIMEOUT, reader.read_exact(&mut payload)).await {
+                    Ok(res) => res,
+                    Err(_) => break,
+                }
+            } else {
+                reader.read_exact(&mut payload).await
+            };
+            if read_payload.is_err() {
+                break;
+            }
         }
         match op {
             b"HELO" => {
                 if let Some(info) = parse_helo(&payload) {
                     let mac = info.mac.clone();
-                    players.lock().unwrap().insert(
+                    let mut map = players.lock().unwrap();
+                    if let Some(existing) = map.get(&mac) {
+                        if !existing.cmd_tx.is_closed() && existing.peer_ip != peer_ip {
+                            // Reject MAC spoofing / hijacking from a different peer IP.
+                            break;
+                        }
+                    }
+                    let stream_token = generate_stream_token();
+                    map.insert(
                         mac.clone(),
                         PlayerSession {
                             info,
+                            peer_ip,
+                            stream_token,
                             cmd_tx: cmd_tx.clone(),
                             stream_tx: None,
                             active_ext: "pcm".into(),
                             underrun_notify: Arc::new(AtomicBool::new(false)),
                         },
                     );
+                    drop(map);
                     registered_mac = Some(mac);
                     on_players_changed();
+                } else if registered_mac.is_none() {
+                    break;
                 }
             }
             b"STAT" => {
@@ -416,49 +475,143 @@ async fn handle_slim_player(
                 }
             }
             b"BYE!" => break,
-            _ => {}
+            _ => {
+                if registered_mac.is_none() {
+                    break;
+                }
+            }
         }
     }
 
     if let Some(mac) = registered_mac {
-        players.lock().unwrap().remove(&mac);
-        on_players_changed();
+        let mut map = players.lock().unwrap();
+        let should_remove = map
+            .get(&mac)
+            .is_some_and(|sess| sess.cmd_tx.same_channel(&cmd_tx));
+        if should_remove {
+            map.remove(&mac);
+            drop(map);
+            on_players_changed();
+        }
     }
     drop(cmd_tx);
     let _ = writer_task.await;
     Ok(())
 }
 
+enum HttpStreamAuth {
+    Allowed(flume::Receiver<Vec<u8>>),
+    Forbidden,
+    NotFound,
+}
+
+fn authorize_http_stream(
+    players: &mut HashMap<String, PlayerSession>,
+    path: &str,
+    http_peer_ip: IpAddr,
+) -> HttpStreamAuth {
+    let http_peer_ip = http_peer_ip.to_canonical();
+    let Some(rest) = path.strip_prefix("/stream/") else {
+        return HttpStreamAuth::NotFound;
+    };
+    let Some((mac, file_part)) = rest.split_once('/') else {
+        // Legacy /stream/<mac>.<ext> without per-session token is rejected.
+        let mac_only = rest.split('.').next().unwrap_or("");
+        return if players.contains_key(mac_only) {
+            HttpStreamAuth::Forbidden
+        } else {
+            HttpStreamAuth::NotFound
+        };
+    };
+    let Some((provided_token, ext)) = file_part.rsplit_once('.') else {
+        return HttpStreamAuth::NotFound;
+    };
+    let Some(sess) = players.get_mut(mac) else {
+        return HttpStreamAuth::NotFound;
+    };
+    if sess.peer_ip != http_peer_ip
+        || provided_token.is_empty()
+        || !constant_time_eq(provided_token.as_bytes(), sess.stream_token.as_bytes())
+        || ext != sess.active_ext
+    {
+        return HttpStreamAuth::Forbidden;
+    }
+    let (tx, rx) = flume::bounded::<Vec<u8>>(128);
+    sess.stream_tx = Some(tx);
+    HttpStreamAuth::Allowed(rx)
+}
+
 async fn handle_http_stream(
-    mut stream: TcpStream,
+    stream: TcpStream,
+    peer_ip: IpAddr,
     players: Arc<Mutex<HashMap<String, PlayerSession>>>,
 ) -> CoreResult<()> {
-    let mut req_buf = [0u8; 1024];
-    let n = stream.read(&mut req_buf).await?;
-    if n == 0 {
-        return Ok(());
+    handle_http_stream_with_timeout(stream, peer_ip, players, SLIM_IO_TIMEOUT).await
+}
+
+async fn handle_http_stream_with_timeout(
+    mut stream: TcpStream,
+    peer_ip: IpAddr,
+    players: Arc<Mutex<HashMap<String, PlayerSession>>>,
+    io_timeout: Duration,
+) -> CoreResult<()> {
+    let mut req_buf = Vec::with_capacity(512);
+    let mut tmp = [0u8; 512];
+    let read_res = tokio::time::timeout(io_timeout, async {
+        loop {
+            let n = stream.read(&mut tmp).await?;
+            if n == 0 {
+                return Ok::<bool, std::io::Error>(false);
+            }
+            req_buf.extend_from_slice(&tmp[..n]);
+            if req_buf.windows(4).any(|w| w == b"\r\n\r\n")
+                || req_buf.windows(2).any(|w| w == b"\n\n")
+            {
+                return Ok(true);
+            }
+            if req_buf.len() > MAX_HTTP_HEADER_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "http header too large",
+                ));
+            }
+        }
+    })
+    .await;
+    match read_res {
+        Ok(Ok(true)) => {}
+        Ok(Ok(false)) => return Ok(()),
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::InvalidData => {
+            let _ = stream
+                .write_all(b"HTTP/1.0 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+                .await;
+            return Ok(());
+        }
+        _ => return Ok(()),
     }
-    let req = String::from_utf8_lossy(&req_buf[..n]);
+
+    let req = String::from_utf8_lossy(&req_buf);
     let first_line = req.lines().next().unwrap_or("");
     let path = first_line.split_whitespace().nth(1).unwrap_or("");
-    let mac = path
-        .strip_prefix("/stream/")
-        .and_then(|s| s.split('.').next())
-        .unwrap_or("");
 
-    let rx = {
+    let auth = {
         let mut map = players.lock().unwrap();
-        map.get_mut(mac).map(|sess| {
-            let (tx, rx) = flume::bounded::<Vec<u8>>(128);
-            sess.stream_tx = Some(tx);
-            rx
-        })
+        authorize_http_stream(&mut map, path, peer_ip)
     };
-    let Some(rx) = rx else {
-        let _ = stream
-            .write_all(b"HTTP/1.0 404 Not Found\r\nContent-Length: 0\r\n\r\n")
-            .await;
-        return Ok(());
+    let rx = match auth {
+        HttpStreamAuth::Allowed(rx) => rx,
+        HttpStreamAuth::Forbidden => {
+            let _ = stream
+                .write_all(b"HTTP/1.0 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                .await;
+            return Ok(());
+        }
+        HttpStreamAuth::NotFound => {
+            let _ = stream
+                .write_all(b"HTTP/1.0 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                .await;
+            return Ok(());
+        }
     };
 
     let content_type = if path.ends_with(".dsf") {
@@ -563,19 +716,21 @@ impl OutputBackend for SlimProtoOutputBackend {
             _ => 32,
         };
         let ext = if self.is_dsd { "dsf" } else { "pcm" };
-        {
+        let stream_token = {
             let mut map = self.players.lock().unwrap();
             let sess = map
                 .get_mut(&self.mac)
                 .ok_or_else(|| CoreError::Backend("SlimProto player not connected".into()))?;
             sess.stream_tx = None;
             sess.active_ext = ext.into();
+            sess.stream_token = generate_stream_token();
             sess.underrun_notify.store(false, Ordering::Release);
-        }
+            sess.stream_token.clone()
+        };
         self.stream_tx = None;
 
         let _ = self.send_cmd(encode_strm_cmd(b'q', b'p', b'0', b'0', b'2', b'1', 0, ""));
-        let http_req = format!("GET /stream/{}.{ext} HTTP/1.0\r\n\r\n", self.mac);
+        let http_req = format!("GET /stream/{}/{stream_token}.{ext} HTTP/1.0\r\n\r\n", self.mac);
         let fmt_byte = if self.is_dsd { b'd' } else { b'p' };
         let start = encode_strm_cmd(
             b's',
@@ -726,5 +881,180 @@ impl OutputBackend for SlimProtoOutputBackend {
             sess.stream_tx = None;
         }
         let _ = self.send_cmd(encode_strm_cmd(b'q', b'p', b'0', b'0', b'2', b'1', 0, ""));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_session(mac: &str, ip: &str, token: &str) -> (PlayerSession, mpsc::Receiver<Vec<u8>>) {
+        let (tx, rx) = mpsc::channel(4);
+        (
+            PlayerSession {
+                info: SlimPlayerInfo {
+                    mac: mac.into(),
+                    name: "Test Player".into(),
+                    device_id: 12,
+                    max_sample_rate: 192_000,
+                    supports_dsd: false,
+                    supports_dop: false,
+                },
+                peer_ip: ip.parse::<IpAddr>().unwrap().to_canonical(),
+                stream_token: token.into(),
+                cmd_tx: tx,
+                stream_tx: None,
+                active_ext: "pcm".into(),
+                underrun_notify: Arc::new(AtomicBool::new(false)),
+            },
+            rx,
+        )
+    }
+
+    #[test]
+    fn http_stream_auth_checks_ip_token_and_extension() {
+        let mut map = HashMap::new();
+        let (sess, _rx) = make_session("aa:bb:cc:dd:ee:01", "192.0.2.10", "tok123");
+        map.insert("aa:bb:cc:dd:ee:01".into(), sess);
+
+        let good_ip: IpAddr = "192.0.2.10".parse().unwrap();
+        let bad_ip: IpAddr = "192.0.2.99".parse().unwrap();
+
+        assert!(matches!(
+            authorize_http_stream(&mut map, "/stream/aa:bb:cc:dd:ee:01.pcm", good_ip),
+            HttpStreamAuth::Forbidden
+        ));
+        assert!(matches!(
+            authorize_http_stream(&mut map, "/stream/aa:bb:cc:dd:ee:01/wrong.pcm", good_ip),
+            HttpStreamAuth::Forbidden
+        ));
+        assert!(matches!(
+            authorize_http_stream(&mut map, "/stream/aa:bb:cc:dd:ee:01/tok123.pcm", bad_ip),
+            HttpStreamAuth::Forbidden
+        ));
+        assert!(matches!(
+            authorize_http_stream(&mut map, "/stream/aa:bb:cc:dd:ee:01/tok123.dsf", good_ip),
+            HttpStreamAuth::Forbidden
+        ));
+        assert!(matches!(
+            authorize_http_stream(&mut map, "/stream/00:00:00:00:00:00/tok123.pcm", good_ip),
+            HttpStreamAuth::NotFound
+        ));
+        assert!(matches!(
+            authorize_http_stream(&mut map, "/stream/aa:bb:cc:dd:ee:01/tok123.pcm", good_ip),
+            HttpStreamAuth::Allowed(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn http_stream_slowloris_times_out() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let players: Arc<Mutex<HashMap<String, PlayerSession>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let p_c = players.clone();
+        let server_task = tokio::spawn(async move {
+            let (sock, peer) = listener.accept().await.unwrap();
+            let _ = handle_http_stream_with_timeout(
+                sock,
+                peer.ip(),
+                p_c,
+                Duration::from_millis(150),
+            )
+            .await;
+        });
+
+        let mut cli = TcpStream::connect(addr).await.unwrap();
+        cli.write_all(b"GET /stream/aa:bb").await.unwrap();
+        let started = std::time::Instant::now();
+        let mut buf = [0u8; 64];
+        let n = cli.read(&mut buf).await.unwrap();
+        assert_eq!(n, 0, "server must close Slowloris connection on timeout");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn handle_slim_player_rejects_mac_spoofing_from_different_ip() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let players: Arc<Mutex<HashMap<String, PlayerSession>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let cb: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+
+        let ip_a: IpAddr = "192.0.2.10".parse().unwrap();
+        let ip_b: IpAddr = "192.0.2.20".parse().unwrap();
+
+        let make_helo = || {
+            let mut payload = vec![12u8, 0u8];
+            payload.extend_from_slice(&[0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x77]);
+            payload.resize(36, 0);
+            payload.extend_from_slice(b"Name=Real Player");
+            let mut frame = Vec::with_capacity(8 + payload.len());
+            frame.extend_from_slice(b"HELO");
+            frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            frame.extend_from_slice(&payload);
+            frame
+        };
+
+        let p1 = players.clone();
+        let cb1 = cb.clone();
+        let s1_task = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let _ = handle_slim_player(sock, ip_a, p1, cb1).await;
+        });
+        let mut real_cli = TcpStream::connect(addr).await.unwrap();
+        real_cli.write_all(&make_helo()).await.unwrap();
+        real_cli.flush().await.unwrap();
+
+        // Wait until real player registers.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while players.lock().unwrap().is_empty() {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let orig_token = players
+            .lock()
+            .unwrap()
+            .get("aa:bb:cc:dd:ee:77")
+            .unwrap()
+            .stream_token
+            .clone();
+
+        // Attacker from different IP tries to hijack the same MAC.
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let p2 = players.clone();
+        let cb2 = cb.clone();
+        let s2_task = tokio::spawn(async move {
+            let (sock, _) = listener2.accept().await.unwrap();
+            let _ = handle_slim_player(sock, ip_b, p2, cb2).await;
+        });
+        let mut spoof_cli = TcpStream::connect(addr2).await.unwrap();
+        spoof_cli.write_all(&make_helo()).await.unwrap();
+        spoof_cli.flush().await.unwrap();
+
+        let mut buf = [0u8; 16];
+        let n = tokio::time::timeout(Duration::from_secs(2), spoof_cli.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(n, 0, "spoofed HELO connection must be closed");
+        s2_task.await.unwrap();
+
+        // Original player must remain intact with unchanged peer_ip and stream_token.
+        {
+            let map = players.lock().unwrap();
+            let sess = map.get("aa:bb:cc:dd:ee:77").expect("real player must remain registered");
+            assert_eq!(sess.peer_ip, ip_a);
+            assert_eq!(sess.stream_token, orig_token);
+        }
+
+        // Clean disconnect removes the real player.
+        real_cli.write_all(b"BYE!").await.unwrap();
+        real_cli.write_all(&0u32.to_be_bytes()).await.unwrap();
+        real_cli.flush().await.unwrap();
+        s1_task.await.unwrap();
+        assert!(players.lock().unwrap().is_empty());
     }
 }
