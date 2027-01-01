@@ -42,7 +42,9 @@ impl AcoustIdProvider {
             .ok()?
             .error_for_status()
             .ok()?;
-        resp.text().await.ok()
+        crate::read_response_text_limited(resp, crate::MAX_METADATA_BODY_BYTES)
+            .await
+            .ok()
     }
 }
 

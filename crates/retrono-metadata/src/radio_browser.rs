@@ -59,7 +59,9 @@ impl RadioBrowserProvider {
         let Ok(resp) = resp.error_for_status() else {
             return filter_local();
         };
-        let Ok(body) = resp.text().await else {
+        let Ok(body) =
+            crate::read_response_text_limited(resp, crate::MAX_RADIO_BROWSER_BODY_BYTES).await
+        else {
             return filter_local();
         };
         let _ = self

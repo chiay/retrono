@@ -3,7 +3,7 @@ use realfft::{ComplexToReal, RealFftPlanner, RealToComplex, num_complex::Complex
 use retrono_core::{CoreError, CoreResult};
 use std::collections::VecDeque;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 const BLOCK_SIZE: usize = 1024;
@@ -91,7 +91,13 @@ const MAX_IR_ZIP_BYTES: u64 = 64 * 1024 * 1024;
 
 fn load_ir_cfg(path: &Path, target_rate: u32, true_stereo: bool) -> CoreResult<ImpulseResponse> {
     let text = std::fs::read_to_string(path)?;
-    let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let base_dir = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let canon_base = std::fs::canonicalize(base_dir).map_err(|e| {
+        CoreError::Unsupported(format!("cannot canonicalize REW .cfg base directory: {e}"))
+    })?;
     let mut wav_paths: Vec<PathBuf> = Vec::new();
     let mut gain_db = 0.0f64;
 
@@ -108,11 +114,30 @@ fn load_ir_cfg(path: &Path, target_rate: u32, true_stereo: bool) -> CoreResult<I
                 .unwrap_or(line)
                 .trim_matches('"');
             let p = Path::new(candidate);
-            wav_paths.push(if p.is_absolute() {
-                p.to_path_buf()
-            } else {
-                base_dir.join(p)
-            });
+            if p.is_absolute()
+                || p.components().any(|c| {
+                    matches!(
+                        c,
+                        Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                    )
+                })
+            {
+                return Err(CoreError::Unsupported(format!(
+                    "REW .cfg references disallowed .wav path: {candidate}"
+                )));
+            }
+            let joined = base_dir.join(p);
+            let canon_wav = std::fs::canonicalize(&joined).map_err(|e| {
+                CoreError::Unsupported(format!(
+                    "cannot resolve REW .cfg .wav path '{candidate}': {e}"
+                ))
+            })?;
+            if !canon_wav.starts_with(&canon_base) {
+                return Err(CoreError::Unsupported(format!(
+                    "REW .cfg .wav path escapes config directory: {candidate}"
+                )));
+            }
+            wav_paths.push(canon_wav);
         } else if let Some(rest) = lower.strip_prefix("gain") {
             if let Some(v) = rest.split_whitespace().next().and_then(|s| s.parse::<f64>().ok()) {
                 gain_db = v;
@@ -515,6 +540,137 @@ impl PartitionedConvolver {
             self.process(&mut block, ch);
             out.extend_from_slice(&block);
             flushed += BLOCK_SIZE;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "retrono_ir_cfg_{label}_{}_{}",
+                std::process::id(),
+                id
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_impulse_wav(path: &Path) {
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 48_000,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
+        let mut writer = hound::WavWriter::create(path, spec).unwrap();
+        writer.write_sample(1.0f32).unwrap();
+        writer.write_sample(0.0f32).unwrap();
+        writer.finalize().unwrap();
+    }
+
+    #[test]
+    fn load_ir_cfg_accepts_valid_relative_wav_and_subdir() {
+        let tmp = TempDirGuard::new("valid");
+        let sub = tmp.path().join("filters");
+        std::fs::create_dir_all(&sub).unwrap();
+        write_impulse_wav(&tmp.path().join("left.wav"));
+        write_impulse_wav(&sub.join("right.wav"));
+
+        let cfg = tmp.path().join("room.cfg");
+        std::fs::write(&cfg, "gain -3.5\nleft.wav\nfilters/right.wav\n").unwrap();
+
+        let ir = load_ir_cfg(&cfg, 48_000, false).unwrap();
+        assert_eq!(ir.sample_rate, 48_000);
+        assert_eq!(ir.channels, 2);
+        assert!((ir.gain_db - -3.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn load_ir_cfg_rejects_parent_dir_traversal() {
+        let tmp = TempDirGuard::new("traversal");
+        let sub = tmp.path().join("cfg_dir");
+        std::fs::create_dir_all(&sub).unwrap();
+        write_impulse_wav(&tmp.path().join("outside.wav"));
+        write_impulse_wav(&sub.join("inside.wav"));
+
+        let cfg_escape = sub.join("escape.cfg");
+        std::fs::write(&cfg_escape, "../outside.wav\n").unwrap();
+        let err = load_ir_cfg(&cfg_escape, 48_000, false).unwrap_err();
+        assert!(matches!(err, CoreError::Unsupported(_)), "unexpected err: {err:?}");
+
+        let cfg_bounce = sub.join("bounce.cfg");
+        std::fs::write(&cfg_bounce, "nested/../inside.wav\n").unwrap();
+        let err = load_ir_cfg(&cfg_bounce, 48_000, false).unwrap_err();
+        assert!(matches!(err, CoreError::Unsupported(_)), "unexpected err: {err:?}");
+    }
+
+    #[test]
+    fn load_ir_cfg_rejects_absolute_wav_path() {
+        let tmp = TempDirGuard::new("abs");
+        let wav = tmp.path().join("abs.wav");
+        write_impulse_wav(&wav);
+
+        let cfg = tmp.path().join("abs.cfg");
+        std::fs::write(&cfg, format!("{}\n", wav.display())).unwrap();
+        let err = load_ir_cfg(&cfg, 48_000, false).unwrap_err();
+        assert!(matches!(err, CoreError::Unsupported(_)), "unexpected err: {err:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn load_ir_cfg_rejects_rooted_and_drive_relative_paths() {
+        let tmp = TempDirGuard::new("winpaths");
+        let cfg_root = tmp.path().join("root.cfg");
+        std::fs::write(&cfg_root, "\\ir.wav\n").unwrap();
+        let err = load_ir_cfg(&cfg_root, 48_000, false).unwrap_err();
+        assert!(matches!(err, CoreError::Unsupported(_)), "unexpected err: {err:?}");
+
+        let cfg_drive = tmp.path().join("drive.cfg");
+        std::fs::write(&cfg_drive, "C:ir.wav\n").unwrap();
+        let err = load_ir_cfg(&cfg_drive, 48_000, false).unwrap_err();
+        assert!(matches!(err, CoreError::Unsupported(_)), "unexpected err: {err:?}");
+    }
+
+    #[test]
+    fn load_ir_cfg_rejects_symlink_escape_when_supported() {
+        let tmp = TempDirGuard::new("symlink");
+        let sub = tmp.path().join("cfg_dir");
+        std::fs::create_dir_all(&sub).unwrap();
+        let outside = tmp.path().join("outside.wav");
+        write_impulse_wav(&outside);
+        let link = sub.join("link.wav");
+
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&outside, &link);
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&outside, &link);
+
+        if linked.is_ok() {
+            let cfg = sub.join("link.cfg");
+            std::fs::write(&cfg, "link.wav\n").unwrap();
+            let err = load_ir_cfg(&cfg, 48_000, false).unwrap_err();
+            assert!(matches!(err, CoreError::Unsupported(_)), "unexpected err: {err:?}");
         }
     }
 }
