@@ -4,6 +4,8 @@ on:
   push:
     branches: [main, master]
   pull_request:
+  schedule:
+    - cron: "0 6 * * 1"
 
 permissions:
   contents: read
@@ -39,12 +41,13 @@ jobs:
           fi
           echo "Trademark scan passed (0 hits)."
 
-      - name: Check third-party licenses (cargo-deny)
+      - name: Check licenses and advisories (cargo-deny)
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
-          command: check licenses
+          command: check licenses advisories
 
   test-and-build:
+    if: github.event_name != 'schedule'
     strategy:
       fail-fast: false
       matrix:
