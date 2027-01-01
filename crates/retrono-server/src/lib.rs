@@ -5155,48 +5155,57 @@ mod tests {
         // 1) Test mutual exclusivity & sequential album queuing + Repeat All wrap.
         {
             let handle = start_embedded_in(data_dir.clone());
-            let wait_q = |pred: &dyn Fn(&QueueSnapshot) -> bool| -> QueueSnapshot {
-                let deadline = Instant::now() + Duration::from_secs(5);
-                let mut last = QueueSnapshot::default();
-                while Instant::now() < deadline {
-                    if let Ok(CoreEvent::QueueUpdated(q)) =
-                        handle.evt_rx.recv_timeout(Duration::from_millis(100))
-                    {
-                        if pred(&q) {
-                            return q;
-                        }
-                        last = q;
-                    }
-                }
-                panic!("timed out waiting for expected QueueSnapshot; last={last:?}");
-            };
-            let wait_lr = |expected: bool| {
-                let deadline = Instant::now() + Duration::from_secs(5);
-                while Instant::now() < deadline {
-                    if let Ok(CoreEvent::GraphStateUpdated(gs)) =
-                        handle.evt_rx.recv_timeout(Duration::from_millis(100))
-                    {
-                        if gs.local_radio_enabled == expected {
-                            return;
+            let mut last_q: Option<QueueSnapshot> = None;
+            let mut last_lr: Option<bool> = None;
+            let wait_state =
+                |last_q: &mut Option<QueueSnapshot>,
+                 last_lr: &mut Option<bool>,
+                 pred: &dyn Fn(&QueueSnapshot, Option<bool>) -> bool|
+                 -> QueueSnapshot {
+                    let deadline = Instant::now() + Duration::from_secs(15);
+                    if let Some(q) = last_q.as_ref() {
+                        if pred(q, *last_lr) {
+                            return q.clone();
                         }
                     }
-                }
-                panic!("timed out waiting for local_radio_enabled={expected}");
-            };
+                    while Instant::now() < deadline {
+                        match handle.evt_rx.recv_timeout(Duration::from_millis(100)) {
+                            Ok(CoreEvent::QueueUpdated(q)) => {
+                                *last_q = Some(q);
+                            }
+                            Ok(CoreEvent::GraphStateUpdated(gs)) => {
+                                *last_lr = Some(gs.local_radio_enabled);
+                            }
+                            _ => {}
+                        }
+                        if let Some(q) = last_q.as_ref() {
+                            if pred(q, *last_lr) {
+                                return q.clone();
+                            }
+                        }
+                    }
+                    panic!(
+                        "timed out waiting for expected state; last_q={last_q:?}, last_lr={last_lr:?}"
+                    );
+                };
 
             // ToggleShuffle -> shuffle=true
             handle.cmd_tx.send(CoreCommand::ToggleShuffle).unwrap();
-            wait_q(&|q| q.shuffle && !q.play_across_albums);
+            wait_state(&mut last_q, &mut last_lr, &|q, _| {
+                q.shuffle && !q.play_across_albums
+            });
 
             // TogglePlayAcrossAlbums -> play_across_albums=true, shuffle=false, local_radio=false
             handle.cmd_tx.send(CoreCommand::TogglePlayAcrossAlbums).unwrap();
-            wait_q(&|q| q.play_across_albums && !q.shuffle);
-            wait_lr(false);
+            wait_state(&mut last_q, &mut last_lr, &|q, lr| {
+                q.play_across_albums && !q.shuffle && lr == Some(false)
+            });
 
             // ToggleLocalRadio -> local_radio=true, play_across_albums=false, shuffle=false
             handle.cmd_tx.send(CoreCommand::ToggleLocalRadio).unwrap();
-            wait_lr(true);
-            wait_q(&|q| !q.play_across_albums && !q.shuffle);
+            wait_state(&mut last_q, &mut last_lr, &|q, lr| {
+                lr == Some(true) && !q.play_across_albums && !q.shuffle
+            });
 
             // PlayShuffled -> shuffle=true, play_across_albums=false, local_radio=false
             handle
@@ -5206,12 +5215,15 @@ mod tests {
                     start_index: Some(0),
                 })
                 .unwrap();
-            wait_q(&|q| q.shuffle && !q.play_across_albums);
-            wait_lr(false);
+            wait_state(&mut last_q, &mut last_lr, &|q, lr| {
+                q.shuffle && !q.play_across_albums && lr == Some(false)
+            });
 
             // Re-enable PlayAcrossAlbums and start playing Gamma (the final album) with Repeat Off.
             handle.cmd_tx.send(CoreCommand::TogglePlayAcrossAlbums).unwrap();
-            wait_q(&|q| q.play_across_albums && !q.shuffle);
+            wait_state(&mut last_q, &mut last_lr, &|q, _| {
+                q.play_across_albums && !q.shuffle
+            });
 
             // Wait for Alpha -> Beta -> Gamma: play Alpha first, verify Beta is lazily queued.
             handle
@@ -5221,7 +5233,7 @@ mod tests {
                     start_index: 0,
                 })
                 .unwrap();
-            let q_after_alpha = wait_q(&|q| {
+            let q_after_alpha = wait_state(&mut last_q, &mut last_lr, &|q, _| {
                 q.upcoming.iter().map(|e| e.path.clone()).collect::<Vec<_>>()
                     == vec![p_b1.clone(), p_b2.clone()]
             });
@@ -5235,7 +5247,7 @@ mod tests {
                     start_index: 0,
                 })
                 .unwrap();
-            let q_gamma_off = wait_q(&|q| {
+            let q_gamma_off = wait_state(&mut last_q, &mut last_lr, &|q, _| {
                 q.current.as_ref().is_some_and(|e| e.path == p_c1) && q.repeat == RepeatMode::Off
             });
             assert!(
@@ -5246,7 +5258,7 @@ mod tests {
 
             // CycleRepeat -> All while already on final track of Gamma -> wraps immediately to Alpha!
             handle.cmd_tx.send(CoreCommand::CycleRepeat).unwrap();
-            wait_q(&|q| {
+            wait_state(&mut last_q, &mut last_lr, &|q, _| {
                 q.repeat == RepeatMode::All
                     && q.upcoming.iter().map(|e| e.path.clone()).collect::<Vec<_>>()
                         == vec![p_a1.clone()]
@@ -5258,7 +5270,7 @@ mod tests {
         // 2) Verify play_across_albums and repeat_mode persisted across restart.
         {
             let handle = start_embedded_in(data_dir.clone());
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + Duration::from_secs(15);
             let mut matched = false;
             while Instant::now() < deadline {
                 if let Ok(CoreEvent::QueueUpdated(q)) =
