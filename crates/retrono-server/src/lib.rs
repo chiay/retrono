@@ -3010,9 +3010,7 @@ pub fn connect_remote(addr: &str) -> CoreResult<CoreHandle> {
 }
 
 pub fn connect_remote_with_auth(addr: &str, auth_token: Option<String>) -> CoreResult<CoreHandle> {
-    // TODO(swarm-wire): forward auth_token to retrono_transport::connect_remote_with_auth
-    let _ = auth_token;
-    let (cmd_tx, evt_rx) = retrono_transport::connect_remote(addr)?;
+    let (cmd_tx, evt_rx) = retrono_transport::connect_remote_with_auth(addr, auth_token)?;
     Ok(CoreHandle {
         cmd_tx,
         evt_rx,
@@ -3185,13 +3183,13 @@ fn start_with_config(cfg: ServerConfig) -> CoreResult<HeadlessServer> {
                         ]
                     });
                     let bind_orat = SocketAddr::new(cfg.bind_ip, cfg.network.orat_port);
-                    // TODO(swarm-wire): switch to OratRemoteServer::start_with_auth(..., auth_token.clone())
-                    if let Ok(srv) = OratRemoteServer::start(
+                    if let Ok(srv) = OratRemoteServer::start_with_auth(
                         bind_orat,
                         cmd_tx_c.clone(),
                         evt_bcast.clone(),
                         init_fn,
                         resync_fn,
+                        normalized_auth_token.clone(),
                     ) {
                         orat_addr = Some(srv.addr());
                         core.server_status.orat_listening = Some(srv.addr().to_string());
@@ -5502,5 +5500,132 @@ mod tests {
 
         let thirty = compute_sleep_timer_end(Some(30), now).unwrap();
         assert!(thirty.duration_since(now) == Duration::from_secs(30 * 60));
+    }
+
+    #[test]
+    fn headless_orat_remote_auth_end_to_end() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("retrono_orat_auth_{nanos}"));
+        let cfg = ServerConfig {
+            data_dir: dir.clone(),
+            is_portable: false,
+            bind_ip: "127.0.0.1".parse().unwrap(),
+            slimproto_http_port: 0,
+            network: NetworkSettings {
+                server_name: "Auth Test Headless".into(),
+                orat_port: 0,
+                slimproto_enabled: false,
+                slimproto_port: 0,
+                ws_rpc_enabled: false,
+                ws_rpc_port: 0,
+                mdns_enabled: false,
+                remote_core_addr: None,
+            },
+            enable_network_listeners: true,
+            mode_label: "Headless".into(),
+            // Padded token verifies start_with_config normalizes before passing to ORAT.
+            auth_token: Some("  super-secret-orat  ".into()),
+            allowed_origins: Vec::new(),
+        };
+        let srv = start_headless(cfg).unwrap();
+        let orat_addr = srv
+            .orat_addr
+            .expect("ORAT remote server should bind")
+            .to_string();
+
+        let expected_ui_prefs = UiPrefs {
+            theme_mode: retrono_core::ThemeMode::Light,
+            sidebar_collapsed: Some(true),
+        };
+        srv.core
+            .cmd_tx
+            .send(CoreCommand::SetUiPrefs(expected_ui_prefs))
+            .unwrap();
+        let pref_deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_server_pref = false;
+        while Instant::now() < pref_deadline {
+            if let Ok(CoreEvent::UiPrefsUpdated(p)) =
+                srv.core.evt_rx.recv_timeout(Duration::from_millis(100))
+            {
+                if p == expected_ui_prefs {
+                    saw_server_pref = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_server_pref, "server should apply SetUiPrefs");
+
+        // Unauthenticated client must be closed without receiving any initial events or applying commands.
+        let unauth = connect_remote(&orat_addr).unwrap();
+        let _ = unauth.cmd_tx.send(CoreCommand::SetVolume(0.11));
+        assert_eq!(
+            unauth.evt_rx.recv_timeout(Duration::from_secs(2)),
+            Err(flume::RecvTimeoutError::Disconnected),
+            "unauthenticated ORAT client must be disconnected with zero leaked events"
+        );
+
+        // Wrong-token client must also be closed without receiving any initial events or applying commands.
+        let wrong = connect_remote_with_auth(&orat_addr, Some("wrong-token".into())).unwrap();
+        let _ = wrong.cmd_tx.send(CoreCommand::SetVolume(0.19));
+        assert_eq!(
+            wrong.evt_rx.recv_timeout(Duration::from_secs(2)),
+            Err(flume::RecvTimeoutError::Disconnected),
+            "wrong-token ORAT client must be disconnected with zero leaked events"
+        );
+
+        // Matching token receives initial state (untouched by rejected commands) and can drive commands.
+        let authed =
+            connect_remote_with_auth(&orat_addr, Some("super-secret-orat".into())).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_initial_prefs = false;
+        let mut saw_initial_pb = false;
+        while Instant::now() < deadline && !(saw_initial_prefs && saw_initial_pb) {
+            match authed.evt_rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(CoreEvent::UiPrefsUpdated(p)) if p == expected_ui_prefs => {
+                    saw_initial_prefs = true;
+                }
+                Ok(CoreEvent::PlaybackUpdated(st)) => {
+                    assert!(
+                        (st.volume - 0.11).abs() > 0.01 && (st.volume - 0.19).abs() > 0.01,
+                        "rejected clients must not mutate volume, got {}",
+                        st.volume
+                    );
+                    saw_initial_pb = true;
+                }
+                Ok(_) => {}
+                Err(flume::RecvTimeoutError::Timeout) => {}
+                Err(flume::RecvTimeoutError::Disconnected) => {
+                    panic!("authenticated ORAT client disconnected unexpectedly");
+                }
+            }
+        }
+        assert!(
+            saw_initial_prefs && saw_initial_pb,
+            "authenticated ORAT client should receive initial UiPrefsUpdated and PlaybackUpdated"
+        );
+
+        authed.cmd_tx.send(CoreCommand::SetVolume(0.55)).unwrap();
+        let vol_deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_vol = false;
+        while Instant::now() < vol_deadline {
+            if let Ok(CoreEvent::PlaybackUpdated(st)) =
+                authed.evt_rx.recv_timeout(Duration::from_millis(100))
+            {
+                if (st.volume - 0.55).abs() < 0.01 {
+                    saw_vol = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            saw_vol,
+            "authenticated ORAT client should observe updated volume 0.55"
+        );
+
+        srv.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
