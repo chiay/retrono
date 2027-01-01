@@ -6,7 +6,7 @@ use gpui_kit::{
     prelude::FluentBuilder,
     *,
 };
-use retrono_core::{NowPlayingEnrichment, PlaybackState};
+use retrono_core::{LyricLine, NowPlayingEnrichment, PlaybackState};
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -42,6 +42,31 @@ impl NowPlayingTab {
     }
 }
 
+pub fn active_lyric_index(synced: &[LyricLine], position_secs: f64) -> Option<usize> {
+    if synced.is_empty() {
+        return None;
+    }
+    let pos_ms = (position_secs.max(0.0) * 1000.0) as u64;
+    Some(synced.iter().rposition(|l| l.time_ms <= pos_ms).unwrap_or(0))
+}
+
+/// Vertical scroll offset (`<= 0.0`) that centers `item` inside `viewport`,
+/// clamped to `[-max_offset_y, 0.0]`.
+pub fn centered_lyric_offset_y(
+    viewport_top: f32,
+    viewport_height: f32,
+    item_top: f32,
+    item_height: f32,
+    max_offset_y: f32,
+) -> f32 {
+    if viewport_height <= 0.0 || max_offset_y <= 0.0 {
+        return 0.0;
+    }
+    let viewport_center = viewport_top + viewport_height * 0.5;
+    let item_center = item_top + item_height * 0.5;
+    (viewport_center - item_center).clamp(-max_offset_y, 0.0)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn render_now_playing(
     playback: &PlaybackState,
@@ -49,6 +74,7 @@ pub fn render_now_playing(
     tab: NowPlayingTab,
     hover_ratio: Option<f32>,
     scrub_ratio: Option<f32>,
+    lyrics_scroll: &ScrollHandle,
     layout: LayoutMetrics,
     palette: Palette,
     on_tab: impl Fn(NowPlayingTab, &mut Window, &mut App) + Clone + 'static,
@@ -56,6 +82,7 @@ pub fn render_now_playing(
     on_seek: impl Fn(f64, &mut Window, &mut App) + Clone + 'static,
     on_scrub: impl Fn(Option<f32>, &mut Window, &mut App) + Clone + 'static,
     on_hover: impl Fn(Option<f32>, &mut Window, &mut App) + Clone + 'static,
+    on_lyrics_scroll: impl Fn(&mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let Some(track) = playback.current_track.as_ref() else {
         return div()
@@ -200,19 +227,19 @@ pub fn render_now_playing(
         )
         .into_any_element(),
         NowPlayingTab::Lyrics => {
-            let pos_ms = (playback.position_secs * 1000.0) as u64;
             match enrichment.and_then(|e| e.lyrics.as_ref()) {
                 Some(lyr) if !lyr.synced.is_empty() => {
-                    let active_idx = lyr
-                        .synced
-                        .iter()
-                        .rposition(|l| l.time_ms <= pos_ms)
-                        .unwrap_or(0);
+                    let active_idx =
+                        active_lyric_index(&lyr.synced, playback.position_secs).unwrap_or(0);
                     let mut col = div()
+                        .id("np-lyrics-scroll")
                         .flex()
                         .flex_col()
-                        .flex_1()
-                        .min_h_0()
+                        .w_full()
+                        .max_h(px(340.0))
+                        .overflow_y_scroll()
+                        .track_scroll(lyrics_scroll)
+                        .on_scroll(move |_, w, cx| on_lyrics_scroll(w, cx))
                         .p_5()
                         .gap_2();
                     for (li, line) in lyr.synced.iter().enumerate() {
@@ -236,6 +263,7 @@ pub fn render_now_playing(
                         );
                     }
                     div()
+                        .relative()
                         .flex()
                         .flex_col()
                         .w_full()
@@ -246,7 +274,8 @@ pub fn render_now_playing(
                         .bg(palette.bg_surface)
                         .border_1()
                         .border_color(palette.border_subtle)
-                        .child(col.overflow_y_scrollbar().id("np-lyrics-scroll"))
+                        .child(col)
+                        .vertical_scrollbar(lyrics_scroll)
                         .into_any_element()
                 }
                 Some(lyr) if lyr.plain.as_deref().is_some_and(|s| !s.trim().is_empty()) => {
@@ -823,4 +852,57 @@ fn info_panel(
                 .child(title.to_string()),
         )
         .child(div().text_sm().text_color(palette.text_secondary).child(note))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{active_lyric_index, centered_lyric_offset_y};
+    use retrono_core::LyricLine;
+
+    fn sample_lyrics() -> Vec<LyricLine> {
+        vec![
+            LyricLine {
+                time_ms: 5_000,
+                text: "First".into(),
+            },
+            LyricLine {
+                time_ms: 12_500,
+                text: "Second".into(),
+            },
+            LyricLine {
+                time_ms: 20_000,
+                text: "Third".into(),
+            },
+        ]
+    }
+
+    #[test]
+    fn active_lyric_index_handles_boundaries() {
+        assert_eq!(active_lyric_index(&[], 10.0), None);
+        let lines = sample_lyrics();
+        assert_eq!(active_lyric_index(&lines, -1.0), Some(0));
+        assert_eq!(active_lyric_index(&lines, 0.0), Some(0));
+        assert_eq!(active_lyric_index(&lines, 4.999), Some(0));
+        assert_eq!(active_lyric_index(&lines, 5.0), Some(0));
+        assert_eq!(active_lyric_index(&lines, 12.5), Some(1));
+        assert_eq!(active_lyric_index(&lines, 19.9), Some(1));
+        assert_eq!(active_lyric_index(&lines, 20.0), Some(2));
+        assert_eq!(active_lyric_index(&lines, 99.0), Some(2));
+    }
+
+    #[test]
+    fn centered_lyric_offset_clamps_to_bounds() {
+        // viewport: top=100, height=300 (center=250), max_offset=500
+        assert_eq!(centered_lyric_offset_y(100.0, 300.0, 120.0, 20.0, 500.0), 0.0);
+        assert_eq!(
+            centered_lyric_offset_y(100.0, 300.0, 440.0, 20.0, 500.0),
+            -200.0
+        );
+        assert_eq!(
+            centered_lyric_offset_y(100.0, 300.0, 900.0, 20.0, 500.0),
+            -500.0
+        );
+        assert_eq!(centered_lyric_offset_y(100.0, 300.0, 400.0, 20.0, 0.0), 0.0);
+        assert_eq!(centered_lyric_offset_y(100.0, 0.0, 400.0, 20.0, 500.0), 0.0);
+    }
 }

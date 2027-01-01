@@ -24,7 +24,10 @@ use crate::{
         home::render_home,
         listen_later::render_listen_later,
         live_radio::render_live_radio,
-        now_playing::{NowPlayingTab, render_display_mode, render_now_playing},
+        now_playing::{
+            NowPlayingTab, active_lyric_index, centered_lyric_offset_y, render_display_mode,
+            render_now_playing,
+        },
         playlists::render_playlists,
         search::render_search_results,
         settings::{next_default_profile_name, render_settings},
@@ -49,7 +52,8 @@ use retrono_core::{
     ComposerSummary, CoreCommand, CoreEvent, DeviceInfo, DspConfig, DspPreset, DspStageKind,
     FocusFacet, FocusLogic, FocusQuery, FocusResult, FolderEntry, GenreSummary,
     GraphStateSnapshot, HistoryEntry, KeyBinding, LibraryCleanupReport, LibrarySnapshot,
-    NetworkSettings, NowPlayingEnrichment, OpraProfile, PlayAction, PlayActionPrefs, PlaybackState,
+    LyricLine, NetworkSettings, NowPlayingEnrichment, OpraProfile, PlayAction, PlayActionPrefs,
+    PlaybackState,
     QueueSnapshot, RadioStation, RepeatMode, Route, SearchResults, ServerStatus, ShortcutAction,
     ShortcutBinding, ThemeMode, TrackRow, TrackTagEdit, UiPrefs, UserStateSnapshot,
     VolumeLevelingConfig, WorkDetail, WorkSummary, ZonesSnapshot, default_shortcuts,
@@ -301,6 +305,8 @@ impl Render for DspLiveBadgeEntity {
     }
 }
 
+const LYRICS_MANUAL_SCROLL_PAUSE: Duration = Duration::from_secs(4);
+
 struct NowPlayingEntity {
     shell: WeakEntity<ShellView>,
     cmd_tx: flume::Sender<CoreCommand>,
@@ -312,6 +318,138 @@ struct NowPlayingEntity {
     display_mode: bool,
     sidebar_override: Option<bool>,
     theme_mode: ThemeMode,
+    lyrics_scroll: ScrollHandle,
+    lyrics_key: Option<(PathBuf, usize)>,
+    lyrics_last_active_idx: Option<usize>,
+    lyrics_layout_ready: bool,
+    lyrics_center_scheduled: bool,
+    lyrics_expected_offset_y: Option<f32>,
+    lyrics_manual_scroll_until: Option<Instant>,
+}
+
+impl NowPlayingEntity {
+    fn reset_lyrics_scroll_tracking(&mut self) {
+        self.lyrics_last_active_idx = None;
+        self.lyrics_layout_ready = false;
+        self.lyrics_center_scheduled = false;
+        self.lyrics_expected_offset_y = None;
+        self.lyrics_manual_scroll_until = None;
+    }
+
+    fn current_synced_lyrics(&self) -> Option<(&PathBuf, &[LyricLine])> {
+        let enr = self.enrichment.as_ref()?;
+        let lyr = enr.lyrics.as_ref()?;
+        if lyr.synced.is_empty() {
+            return None;
+        }
+        Some((&enr.track_path, lyr.synced.as_slice()))
+    }
+
+    fn try_center_lyric(&mut self, active_idx: usize, line_count: usize) -> bool {
+        if !self.lyrics_layout_ready || self.lyrics_scroll.children_count() != line_count {
+            return false;
+        }
+        let viewport = self.lyrics_scroll.bounds();
+        if viewport.size.height <= px(0.0) {
+            return false;
+        }
+        let Some(item) = self.lyrics_scroll.bounds_for_item(active_idx) else {
+            return false;
+        };
+        let target_y = centered_lyric_offset_y(
+            f32::from(viewport.top()),
+            f32::from(viewport.size.height),
+            f32::from(item.top()),
+            f32::from(item.size.height),
+            f32::from(self.lyrics_scroll.max_offset().y).max(0.0),
+        );
+        self.lyrics_scroll.set_offset(point(px(0.0), px(target_y)));
+        self.lyrics_expected_offset_y = Some(target_y);
+        self.lyrics_last_active_idx = Some(active_idx);
+        true
+    }
+
+    fn sync_lyrics_scroll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.display_mode || self.tab != NowPlayingTab::Lyrics {
+            self.lyrics_layout_ready = false;
+            return;
+        }
+        let Some((track_path, line_count, active_idx)) =
+            self.current_synced_lyrics().and_then(|(path, synced)| {
+                let idx = active_lyric_index(synced, self.playback.position_secs)?;
+                Some((path.clone(), synced.len(), idx))
+            })
+        else {
+            return;
+        };
+
+        let key = (track_path, line_count);
+        if self.lyrics_key.as_ref() != Some(&key) {
+            self.lyrics_key = Some(key);
+            self.lyrics_scroll.set_offset(point(px(0.0), px(0.0)));
+            self.reset_lyrics_scroll_tracking();
+        }
+
+        let cur_y = f32::from(self.lyrics_scroll.offset().y);
+        if let Some(expected_y) = self.lyrics_expected_offset_y {
+            if (cur_y - expected_y).abs() > 2.0 {
+                self.lyrics_manual_scroll_until = Some(Instant::now() + LYRICS_MANUAL_SCROLL_PAUSE);
+                self.lyrics_expected_offset_y = Some(cur_y);
+            }
+        } else if self.lyrics_layout_ready {
+            self.lyrics_expected_offset_y = Some(cur_y);
+        }
+
+        if self
+            .lyrics_manual_scroll_until
+            .is_some_and(|until| Instant::now() < until)
+        {
+            return;
+        }
+        self.lyrics_manual_scroll_until = None;
+
+        if self.lyrics_last_active_idx == Some(active_idx) {
+            return;
+        }
+
+        if self.try_center_lyric(active_idx, line_count) {
+            return;
+        }
+
+        self.lyrics_scroll.scroll_to_item(active_idx);
+        self.lyrics_expected_offset_y = None;
+        self.lyrics_last_active_idx = Some(active_idx);
+        if !self.lyrics_center_scheduled {
+            self.lyrics_center_scheduled = true;
+            let weak = cx.entity().downgrade();
+            window.on_next_frame(move |_, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.lyrics_center_scheduled = false;
+                    if this.display_mode || this.tab != NowPlayingTab::Lyrics {
+                        return;
+                    }
+                    let Some((line_count, active_idx)) =
+                        this.current_synced_lyrics().and_then(|(_, synced)| {
+                            let idx = active_lyric_index(synced, this.playback.position_secs)?;
+                            Some((synced.len(), idx))
+                        })
+                    else {
+                        return;
+                    };
+                    this.lyrics_layout_ready = true;
+                    if this
+                        .lyrics_manual_scroll_until
+                        .is_some_and(|until| Instant::now() < until)
+                    {
+                        return;
+                    }
+                    if this.try_center_lyric(active_idx, line_count) {
+                        cx.notify();
+                    }
+                });
+            });
+        }
+    }
 }
 
 impl Render for NowPlayingEntity {
@@ -375,26 +513,38 @@ impl Render for NowPlayingEntity {
             .into_any_element();
         }
 
+        self.sync_lyrics_scroll(window, cx);
         let self_tab = cx.entity().downgrade();
+        let self_seek = cx.entity().downgrade();
+        let self_scroll = cx.entity().downgrade();
         render_now_playing(
             &self.playback,
             self.enrichment.as_ref(),
             self.tab,
             self.hover_ratio,
             self.scrub_ratio,
+            &self.lyrics_scroll,
             layout,
             palette,
             move |tab, _, cx| {
                 let _ = self_tab.update(cx, |this, cx| {
-                    this.tab = tab;
-                    cx.notify();
+                    if this.tab != tab {
+                        this.tab = tab;
+                        this.reset_lyrics_scroll_tracking();
+                        cx.notify();
+                    }
                 });
             },
             move |_, cx| {
                 let _ = sh_nav.update(cx, |this, cx| this.navigate(Route::DisplayMode, cx));
             },
-            move |secs, _, _| {
+            move |secs, _, cx| {
                 let _ = cmd_seek.send(CoreCommand::Seek(secs));
+                let _ = self_seek.update(cx, |this, cx| {
+                    this.lyrics_manual_scroll_until = None;
+                    this.lyrics_last_active_idx = None;
+                    cx.notify();
+                });
             },
             move |ratio, _, cx| {
                 let _ = self_scrub.update(cx, |this, cx| {
@@ -410,6 +560,13 @@ impl Render for NowPlayingEntity {
                         this.hover_ratio = ratio;
                         cx.notify();
                     }
+                });
+            },
+            move |_, cx| {
+                let _ = self_scroll.update(cx, |this, _| {
+                    this.lyrics_manual_scroll_until =
+                        Some(Instant::now() + LYRICS_MANUAL_SCROLL_PAUSE);
+                    this.lyrics_expected_offset_y = None;
                 });
             },
         )
@@ -654,6 +811,13 @@ impl ShellView {
             display_mode: false,
             sidebar_override,
             theme_mode,
+            lyrics_scroll: ScrollHandle::new(),
+            lyrics_key: None,
+            lyrics_last_active_idx: None,
+            lyrics_layout_ready: false,
+            lyrics_center_scheduled: false,
+            lyrics_expected_offset_y: None,
+            lyrics_manual_scroll_until: None,
         });
         let volume_entity = cx.new(|_| VolumePopoverEntity {
             shell: shell_weak,
@@ -833,6 +997,9 @@ impl ShellView {
                                     view.now_playing_entity.update(cx, |np, cx| {
                                         if track_changed {
                                             np.scrub_ratio = None;
+                                            np.lyrics_key = None;
+                                            np.lyrics_scroll.set_offset(point(px(0.0), px(0.0)));
+                                            np.reset_lyrics_scroll_tracking();
                                         }
                                         np.playback = state.clone();
                                         np.display_mode = view.route == Route::DisplayMode;
@@ -842,6 +1009,9 @@ impl ShellView {
                                     view.now_playing_entity.update(cx, |np, _| {
                                         if track_changed {
                                             np.scrub_ratio = None;
+                                            np.lyrics_key = None;
+                                            np.lyrics_scroll.set_offset(point(px(0.0), px(0.0)));
+                                            np.reset_lyrics_scroll_tracking();
                                         }
                                         np.playback = state.clone();
                                     });
@@ -1031,6 +1201,14 @@ impl ShellView {
                             }
                             CoreEvent::NowPlayingEnriched(enr) => {
                                 view.now_playing_entity.update(cx, |np, cx| {
+                                    if np
+                                        .lyrics_key
+                                        .as_ref()
+                                        .is_some_and(|(p, _)| p != &enr.track_path)
+                                    {
+                                        np.lyrics_scroll.set_offset(point(px(0.0), px(0.0)));
+                                    }
+                                    np.reset_lyrics_scroll_tracking();
                                     np.enrichment = Some(enr);
                                     if view.route == Route::NowPlaying {
                                         cx.notify();
@@ -1402,10 +1580,20 @@ impl ShellView {
         self.back_stack.push(self.route);
         self.forward_stack.clear();
         self.route = next;
+        let pos_secs = self.playback.position_secs;
         self.now_playing_entity.update(cx, |np, cx| {
             let dm = next == Route::DisplayMode;
+            let mut changed = false;
             if np.display_mode != dm {
                 np.display_mode = dm;
+                changed = true;
+            }
+            if next == Route::NowPlaying {
+                np.playback.position_secs = pos_secs;
+                np.reset_lyrics_scroll_tracking();
+                changed = true;
+            }
+            if changed {
                 cx.notify();
             }
         });
@@ -1426,10 +1614,20 @@ impl ShellView {
             }
             self.forward_stack.push(self.route);
             self.route = prev;
+            let pos_secs = self.playback.position_secs;
             self.now_playing_entity.update(cx, |np, cx| {
                 let dm = prev == Route::DisplayMode;
+                let mut changed = false;
                 if np.display_mode != dm {
                     np.display_mode = dm;
+                    changed = true;
+                }
+                if prev == Route::NowPlaying {
+                    np.playback.position_secs = pos_secs;
+                    np.reset_lyrics_scroll_tracking();
+                    changed = true;
+                }
+                if changed {
                     cx.notify();
                 }
             });
@@ -1451,10 +1649,20 @@ impl ShellView {
             }
             self.back_stack.push(self.route);
             self.route = next;
+            let pos_secs = self.playback.position_secs;
             self.now_playing_entity.update(cx, |np, cx| {
                 let dm = next == Route::DisplayMode;
+                let mut changed = false;
                 if np.display_mode != dm {
                     np.display_mode = dm;
+                    changed = true;
+                }
+                if next == Route::NowPlaying {
+                    np.playback.position_secs = pos_secs;
+                    np.reset_lyrics_scroll_tracking();
+                    changed = true;
+                }
+                if changed {
                     cx.notify();
                 }
             });
