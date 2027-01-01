@@ -1268,4 +1268,60 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    #[test]
+    fn append_continuation_survives_failing_backend_open() {
+        struct FailingOpenBackend;
+        impl OutputBackend for FailingOpenBackend {
+            fn name(&self) -> &'static str {
+                "Failing"
+            }
+            fn list_devices(&self) -> retrono_core::CoreResult<Vec<DeviceInfo>> {
+                Ok(Vec::new())
+            }
+            fn open(
+                &mut self,
+                _format: AudioFormat,
+                _config: &OutputConfig,
+            ) -> retrono_core::CoreResult<retrono_core::SignalStage> {
+                Err(retrono_core::CoreError::Backend("no audio device".into()))
+            }
+            fn write_i32(&mut self, _samples: &[i32], _channels: usize) -> retrono_core::CoreResult<usize> {
+                Ok(0)
+            }
+            fn pause(&mut self) {}
+            fn resume(&mut self) {}
+            fn drain(&mut self) {}
+            fn close(&mut self) {}
+        }
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("retrono_fail_open_cont_{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let t1 = dir.join("01.wav");
+        let t2 = dir.join("02.wav");
+        let t3 = dir.join("03.wav");
+        write_test_wav(&t1, 4410, 100);
+        write_test_wav(&t2, 4410, 200);
+        write_test_wav(&t3, 4410, 300);
+
+        for _ in 0..20 {
+            let factory: BackendFactory = Arc::new(|| Box::new(FailingOpenBackend));
+            let mut engine = AudioEngine::with_backend_factory(factory, Arc::new(|_| {}));
+            engine.open_tracks_at(std::slice::from_ref(&t1), 0);
+            engine.append_continuation(vec![t2.clone(), t3.clone()]);
+            let _ = wait_until(Duration::from_secs(2), || {
+                engine.pipeline.as_ref().is_some_and(|p| p.is_finished())
+            });
+            let (_, cur, up) = engine.queue_paths();
+            engine.stop();
+            assert_eq!(cur.as_ref(), Some(&t1));
+            assert_eq!(up, vec![t2.clone(), t3.clone()]);
+        }
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

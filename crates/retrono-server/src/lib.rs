@@ -189,6 +189,8 @@ pub struct ServerConfig {
     pub mode_label: String,
     pub auth_token: Option<String>,
     pub allowed_origins: Vec<String>,
+    #[cfg(test)]
+    pub(crate) backend_factory: Option<retrono_audio::BackendFactory>,
 }
 
 impl Default for ServerConfig {
@@ -204,6 +206,8 @@ impl Default for ServerConfig {
             mode_label: "Headless".into(),
             auth_token: None,
             allowed_origins: Vec::new(),
+            #[cfg(test)]
+            backend_factory: None,
         }
     }
 }
@@ -3052,6 +3056,22 @@ pub fn start_embedded_in(data_dir: PathBuf) -> CoreHandle {
     start_with_config(cfg).expect("embedded core failed").core
 }
 
+#[cfg(test)]
+fn start_embedded_in_with_backend(
+    data_dir: PathBuf,
+    backend_factory: retrono_audio::BackendFactory,
+) -> CoreHandle {
+    let cfg = ServerConfig {
+        data_dir,
+        is_portable: false,
+        enable_network_listeners: false,
+        mode_label: "Embedded".into(),
+        backend_factory: Some(backend_factory),
+        ..Default::default()
+    };
+    start_with_config(cfg).expect("embedded core failed").core
+}
+
 pub fn start_headless(cfg: ServerConfig) -> CoreResult<HeadlessServer> {
     start_with_config(cfg)
 }
@@ -3118,6 +3138,10 @@ fn start_with_config(cfg: ServerConfig) -> CoreResult<HeadlessServer> {
                     evt_bcast.clone(),
                     restore_done_tx,
                 );
+                #[cfg(test)]
+                if let Some(factory) = cfg.backend_factory {
+                    core.audio.set_backend_factory(factory);
+                }
 
                 if core
                     .library
@@ -4271,6 +4295,7 @@ mod tests {
             mode_label: "Headless".into(),
             auth_token: None,
             allowed_origins: Vec::new(),
+            backend_factory: None,
         };
         let srv = start_headless(cfg).unwrap();
         let orat_addr = srv.orat_addr.expect("ORAT remote server should bind");
@@ -5152,13 +5177,47 @@ mod tests {
         let _ = db.flush();
         drop(db);
 
+        struct PacedMockBackend;
+        impl retrono_core::OutputBackend for PacedMockBackend {
+            fn name(&self) -> &'static str {
+                "Mock"
+            }
+            fn list_devices(&self) -> CoreResult<Vec<retrono_core::DeviceInfo>> {
+                Ok(Vec::new())
+            }
+            fn open(
+                &mut self,
+                _format: retrono_core::AudioFormat,
+                _config: &OutputConfig,
+            ) -> CoreResult<retrono_core::SignalStage> {
+                Ok(retrono_core::SignalStage {
+                    name: "Mock".into(),
+                    detail: "Paced".into(),
+                    quality: retrono_core::SignalQuality::Lossless,
+                })
+            }
+            fn write_i32(&mut self, samples: &[i32], channels: usize) -> CoreResult<usize> {
+                let frames = (samples.len() / channels.max(1)).min(441);
+                std::thread::sleep(Duration::from_millis(10));
+                Ok(frames)
+            }
+            fn pause(&mut self) {}
+            fn resume(&mut self) {}
+            fn drain(&mut self) {}
+            fn close(&mut self) {}
+        }
+
         // 1) Test mutual exclusivity & sequential album queuing + Repeat All wrap.
         {
-            let handle = start_embedded_in(data_dir.clone());
+            let handle = start_embedded_in_with_backend(
+                data_dir.clone(),
+                Arc::new(|| Box::new(PacedMockBackend)),
+            );
             let mut last_q: Option<QueueSnapshot> = None;
             let mut last_lr: Option<bool> = None;
             let wait_state =
-                |last_q: &mut Option<QueueSnapshot>,
+                |label: &str,
+                 last_q: &mut Option<QueueSnapshot>,
                  last_lr: &mut Option<bool>,
                  pred: &dyn Fn(&QueueSnapshot, Option<bool>) -> bool|
                  -> QueueSnapshot {
@@ -5185,25 +5244,25 @@ mod tests {
                         }
                     }
                     panic!(
-                        "timed out waiting for expected state; last_q={last_q:?}, last_lr={last_lr:?}"
+                        "timed out waiting for [{label}]; last_q={last_q:?}, last_lr={last_lr:?}"
                     );
                 };
 
             // ToggleShuffle -> shuffle=true
             handle.cmd_tx.send(CoreCommand::ToggleShuffle).unwrap();
-            wait_state(&mut last_q, &mut last_lr, &|q, _| {
+            wait_state("ToggleShuffle", &mut last_q, &mut last_lr, &|q, _| {
                 q.shuffle && !q.play_across_albums
             });
 
             // TogglePlayAcrossAlbums -> play_across_albums=true, shuffle=false, local_radio=false
             handle.cmd_tx.send(CoreCommand::TogglePlayAcrossAlbums).unwrap();
-            wait_state(&mut last_q, &mut last_lr, &|q, lr| {
+            wait_state("TogglePlayAcrossAlbums", &mut last_q, &mut last_lr, &|q, lr| {
                 q.play_across_albums && !q.shuffle && lr == Some(false)
             });
 
             // ToggleLocalRadio -> local_radio=true, play_across_albums=false, shuffle=false
             handle.cmd_tx.send(CoreCommand::ToggleLocalRadio).unwrap();
-            wait_state(&mut last_q, &mut last_lr, &|q, lr| {
+            wait_state("ToggleLocalRadio", &mut last_q, &mut last_lr, &|q, lr| {
                 lr == Some(true) && !q.play_across_albums && !q.shuffle
             });
 
@@ -5215,13 +5274,13 @@ mod tests {
                     start_index: Some(0),
                 })
                 .unwrap();
-            wait_state(&mut last_q, &mut last_lr, &|q, lr| {
+            wait_state("PlayShuffled", &mut last_q, &mut last_lr, &|q, lr| {
                 q.shuffle && !q.play_across_albums && lr == Some(false)
             });
 
             // Re-enable PlayAcrossAlbums and start playing Gamma (the final album) with Repeat Off.
             handle.cmd_tx.send(CoreCommand::TogglePlayAcrossAlbums).unwrap();
-            wait_state(&mut last_q, &mut last_lr, &|q, _| {
+            wait_state("ReenablePlayAcrossAlbums", &mut last_q, &mut last_lr, &|q, _| {
                 q.play_across_albums && !q.shuffle
             });
 
@@ -5233,7 +5292,7 @@ mod tests {
                     start_index: 0,
                 })
                 .unwrap();
-            let q_after_alpha = wait_state(&mut last_q, &mut last_lr, &|q, _| {
+            let q_after_alpha = wait_state("PlayAlphaQueuesBeta", &mut last_q, &mut last_lr, &|q, _| {
                 q.upcoming.iter().map(|e| e.path.clone()).collect::<Vec<_>>()
                     == vec![p_b1.clone(), p_b2.clone()]
             });
@@ -5247,7 +5306,7 @@ mod tests {
                     start_index: 0,
                 })
                 .unwrap();
-            let q_gamma_off = wait_state(&mut last_q, &mut last_lr, &|q, _| {
+            let q_gamma_off = wait_state("PlayGammaRepeatOff", &mut last_q, &mut last_lr, &|q, _| {
                 q.current.as_ref().is_some_and(|e| e.path == p_c1) && q.repeat == RepeatMode::Off
             });
             assert!(
@@ -5258,7 +5317,7 @@ mod tests {
 
             // CycleRepeat -> All while already on final track of Gamma -> wraps immediately to Alpha!
             handle.cmd_tx.send(CoreCommand::CycleRepeat).unwrap();
-            wait_state(&mut last_q, &mut last_lr, &|q, _| {
+            wait_state("CycleRepeatWrapsToAlpha", &mut last_q, &mut last_lr, &|q, _| {
                 q.repeat == RepeatMode::All
                     && q.upcoming.iter().map(|e| e.path.clone()).collect::<Vec<_>>()
                         == vec![p_a1.clone()]
@@ -5269,7 +5328,10 @@ mod tests {
 
         // 2) Verify play_across_albums and repeat_mode persisted across restart.
         {
-            let handle = start_embedded_in(data_dir.clone());
+            let handle = start_embedded_in_with_backend(
+                data_dir.clone(),
+                Arc::new(|| Box::new(PacedMockBackend)),
+            );
             let deadline = Instant::now() + Duration::from_secs(15);
             let mut matched = false;
             while Instant::now() < deadline {
@@ -5541,6 +5603,7 @@ mod tests {
             // Padded token verifies start_with_config normalizes before passing to ORAT.
             auth_token: Some("  super-secret-orat  ".into()),
             allowed_origins: Vec::new(),
+            backend_factory: None,
         };
         let srv = start_headless(cfg).unwrap();
         let orat_addr = srv
