@@ -2,11 +2,11 @@ mod ws_rpc;
 
 use retrono_audio::{AudioEngine, BackendFactory};
 use retrono_core::{
-    AlbumIdentificationCandidate, BackupInfo, CoreCommand, CoreEvent, CoreResult, DspConfig,
-    DspPreset, EndpointKind, GraphStateSnapshot, MetadataSettings, NetworkSettings, OpraProfile,
-    OutputConfig, PlayActionPrefs, PlaybackState, QueueEntry, QueueSnapshot, RadioStation,
-    RepeatMode, ServerStatus, ShortcutBinding, UiPrefs, VolumeLevelingConfig, VolumeLevelingMode,
-    ZoneSummary, ZonesSnapshot, default_shortcuts,
+    AlbumIdentificationCandidate, BackupInfo, CoreCommand, CoreError, CoreEvent, CoreResult,
+    DspConfig, DspPreset, EndpointKind, GraphStateSnapshot, MetadataSettings, NetworkSettings,
+    OpraProfile, OutputConfig, PlayActionPrefs, PlaybackState, QueueEntry, QueueSnapshot,
+    RadioStation, RepeatMode, ServerStatus, ShortcutBinding, UiPrefs, VolumeLevelingConfig,
+    VolumeLevelingMode, ZoneSummary, ZonesSnapshot, default_shortcuts,
 };
 use retrono_db::SqliteStore;
 use retrono_dsp::opra::{OPRA_DATABASE_URL, builtin_opra_profiles, parse_opra_jsonl, search_opra};
@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
-use ws_rpc::{RpcStateProvider, WsRpcServer};
+use ws_rpc::{RpcStateProvider, WsRpcConfig, WsRpcServer};
 
 #[derive(Clone)]
 struct ResolvedTrack {
@@ -187,6 +187,8 @@ pub struct ServerConfig {
     pub network: NetworkSettings,
     pub enable_network_listeners: bool,
     pub mode_label: String,
+    pub auth_token: Option<String>,
+    pub allowed_origins: Vec<String>,
 }
 
 impl Default for ServerConfig {
@@ -195,11 +197,13 @@ impl Default for ServerConfig {
         Self {
             data_dir,
             is_portable,
-            bind_ip: "0.0.0.0".parse().unwrap(),
+            bind_ip: "127.0.0.1".parse().unwrap(),
             slimproto_http_port: retrono_transport::SLIMPROTO_HTTP_DEFAULT_PORT,
             network: NetworkSettings::default(),
             enable_network_listeners: true,
             mode_label: "Headless".into(),
+            auth_token: None,
+            allowed_origins: Vec::new(),
         }
     }
 }
@@ -393,6 +397,7 @@ impl CoreRuntime {
             .user_agent("retrono/0.1 (https://github.com/chiay/retrono)")
             .connect_timeout(Duration::from_secs(10))
             .read_timeout(Duration::from_secs(15))
+            .redirect(radio_redirect_policy())
             .build()
             .unwrap_or_default();
         {
@@ -1507,7 +1512,7 @@ impl CoreRuntime {
                 self.emit_queue();
             }
             CoreCommand::SetSleepTimer(mins) => {
-                self.sleep_timer_end = mins.map(|m| Instant::now() + Duration::from_secs(m * 60));
+                self.sleep_timer_end = compute_sleep_timer_end(mins, Instant::now());
                 self.emit_queue();
             }
             CoreCommand::AnalyzeLibrary => self.spawn_analysis(),
@@ -1973,9 +1978,9 @@ impl CoreRuntime {
             }
             CoreCommand::PlayRadioStation(station) => {
                 let url = station.stream_url.trim().to_string();
-                if !(url.starts_with("http://") || url.starts_with("https://")) {
+                if let Err(reason) = validate_public_http_url_syntax_and_host(&url) {
                     self.emit(CoreEvent::Error(format!(
-                        "Unsupported radio stream URL: {url}"
+                        "Unsupported radio stream URL: {reason}"
                     )));
                     return;
                 }
@@ -2141,13 +2146,20 @@ impl CoreRuntime {
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_secs();
-                let dest = match custom_dest {
-                    Some(p) if p.is_dir() => p.join(format!("retrono-backup-{ts}.db")),
-                    Some(p) => p,
-                    None => self
-                        .data_dir
-                        .join("backups")
-                        .join(format!("retrono-backup-{ts}.db")),
+                if let Some(ref p) = custom_dest {
+                    if same_file_path(p, &self.data_dir.join("library.db")) {
+                        self.emit(CoreEvent::Error(
+                            "Cannot overwrite the currently active library.db file.".into(),
+                        ));
+                        return;
+                    }
+                }
+                let dest = match resolve_safe_backup_dest(&self.data_dir, custom_dest, ts) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        self.emit(CoreEvent::Error(format!("backup rejected: {e}")));
+                        return;
+                    }
                 };
                 if same_file_path(&dest, &self.data_dir.join("library.db")) {
                     self.emit(CoreEvent::Error(
@@ -2173,13 +2185,20 @@ impl CoreRuntime {
                     ));
                     return;
                 }
+                let safe_src = match resolve_safe_restore_src(&self.data_dir, &src) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        self.emit(CoreEvent::Error(format!("restore rejected: {e}")));
+                        return;
+                    }
+                };
                 self.dsp_dirty_at = None;
                 let db = self.library.db().clone();
                 let done_tx = self.restore_done_tx.clone();
                 tokio::task::spawn_blocking(move || {
                     let outcome = db
-                        .restore_from(src.clone())
-                        .map(|()| src)
+                        .restore_from(safe_src.clone())
+                        .map(|()| safe_src)
                         .map_err(|e| format!("restore failed: {e}"));
                     let _ = done_tx.send(outcome);
                 });
@@ -2219,8 +2238,41 @@ impl CoreRuntime {
                 });
             }
             CoreCommand::SaveTrackTags(edit) => {
+                let db_path = match self.library.db().track_by_id(edit.track_id) {
+                    Ok(Some(row)) => row.path,
+                    Ok(None) => {
+                        self.emit(CoreEvent::Error(format!(
+                            "tag update rejected: unknown track_id {}",
+                            edit.track_id
+                        )));
+                        return;
+                    }
+                    Err(e) => {
+                        self.emit(CoreEvent::Error(format!("tag update failed: {e}")));
+                        return;
+                    }
+                };
+                let storage_roots: Vec<PathBuf> = match self.library.db().list_roots() {
+                    Ok(roots) => roots.into_iter().map(|r| r.path).collect(),
+                    Err(e) => {
+                        self.emit(CoreEvent::Error(format!("tag update failed: {e}")));
+                        return;
+                    }
+                };
+                if let Err(e) = retrono_library::tag_editor::validate_tag_edit_path(
+                    &edit.path,
+                    &db_path,
+                    &storage_roots,
+                ) {
+                    self.emit(CoreEvent::Error(format!("tag update rejected: {e}")));
+                    return;
+                }
                 if edit.write_to_file {
-                    if let Err(e) = retrono_library::tag_editor::write_tags_to_file(&edit) {
+                    if let Err(e) = retrono_library::tag_editor::write_tags_to_file_checked(
+                        &edit,
+                        &db_path,
+                        &storage_roots,
+                    ) {
                         self.emit(CoreEvent::Error(format!("file tag write failed: {e}")));
                         return;
                     }
@@ -2230,6 +2282,7 @@ impl CoreRuntime {
                 match self.library.db().apply_track_tag_edit(edit) {
                     Ok(()) => {
                         self.meta_resolver.invalidate(&path);
+                        self.meta_resolver.invalidate(&db_path);
                         if let Ok(Some(row)) = self.library.db().track_by_id(track_id) {
                             let aid = row.album_id;
                             let _ = self.evt_tx.send(CoreEvent::TrackUpdated(row));
@@ -2330,6 +2383,154 @@ fn playback_key(state: &PlaybackState) -> (Option<PathBuf>, bool, usize, u32, bo
         state.active_device.clone(),
         state.signal_path.stages.len(),
     )
+}
+
+const MAX_SLEEP_TIMER_MINS: u64 = 24 * 60;
+
+fn compute_sleep_timer_end(mins: Option<u64>, now: Instant) -> Option<Instant> {
+    let m = mins?;
+    if m == 0 {
+        return None;
+    }
+    let secs = m.min(MAX_SLEEP_TIMER_MINS).saturating_mul(60);
+    now.checked_add(Duration::from_secs(secs))
+}
+
+fn has_parent_dir(path: &Path) -> bool {
+    path.components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+}
+
+fn resolve_safe_backup_dest(
+    data_dir: &Path,
+    custom_dest: Option<PathBuf>,
+    ts: u64,
+) -> CoreResult<PathBuf> {
+    let backups_dir = data_dir.join("backups");
+    std::fs::create_dir_all(&backups_dir)?;
+    let canon_backups = std::fs::canonicalize(&backups_dir)?;
+
+    let Some(raw) = custom_dest else {
+        return Ok(canon_backups.join(format!("retrono-backup-{ts}.db")));
+    };
+    if has_parent_dir(&raw) {
+        return Err(CoreError::Unsupported(
+            "backup destination must not contain parent directory traversal ('..')".into(),
+        ));
+    }
+
+    let candidate = if raw.is_absolute() {
+        raw
+    } else {
+        canon_backups.join(raw)
+    };
+
+    if let Ok(meta) = std::fs::symlink_metadata(&candidate) {
+        let canon_existing = std::fs::canonicalize(&candidate).map_err(|e| {
+            CoreError::Unsupported(format!("invalid backup destination: {e}"))
+        })?;
+        if !canon_existing.starts_with(&canon_backups) {
+            return Err(CoreError::Unsupported(
+                "backup destination must reside strictly inside the backups directory".into(),
+            ));
+        }
+        if meta.file_type().is_symlink() {
+            return Err(CoreError::Unsupported(
+                "backup destination must not be a symlink".into(),
+            ));
+        }
+        if canon_existing.is_dir() {
+            return Ok(canon_existing.join(format!("retrono-backup-{ts}.db")));
+        }
+        if canon_existing == canon_backups {
+            return Ok(canon_backups.join(format!("retrono-backup-{ts}.db")));
+        }
+        return Ok(canon_existing);
+    }
+
+    let Some(parent) = candidate.parent() else {
+        return Err(CoreError::Unsupported(
+            "backup destination has no parent directory".into(),
+        ));
+    };
+    let Some(file_name) = candidate.file_name() else {
+        return Err(CoreError::Unsupported(
+            "backup destination must specify a file name".into(),
+        ));
+    };
+    if file_name.is_empty() || file_name == "." || file_name == ".." {
+        return Err(CoreError::Unsupported(
+            "backup destination has an invalid file name".into(),
+        ));
+    }
+
+    // Walk up to the deepest existing ancestor to validate containment without following external paths.
+    let mut existing = parent;
+    let mut tail_components = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            return Err(CoreError::Unsupported(
+                "backup destination must reside strictly inside the backups directory".into(),
+            ));
+        };
+        tail_components.push(name.to_os_string());
+        let Some(next) = existing.parent() else {
+            return Err(CoreError::Unsupported(
+                "backup destination must reside strictly inside the backups directory".into(),
+            ));
+        };
+        existing = next;
+    }
+    let canon_ancestor = std::fs::canonicalize(existing).map_err(|e| {
+        CoreError::Unsupported(format!("invalid backup destination parent: {e}"))
+    })?;
+    if !canon_ancestor.starts_with(&canon_backups) {
+        return Err(CoreError::Unsupported(
+            "backup destination must reside strictly inside the backups directory".into(),
+        ));
+    }
+    let mut resolved = canon_ancestor;
+    for comp in tail_components.into_iter().rev() {
+        resolved.push(comp);
+    }
+    resolved.push(file_name);
+    if !resolved.starts_with(&canon_backups) || resolved == canon_backups {
+        return Err(CoreError::Unsupported(
+            "backup destination must reside strictly inside the backups directory".into(),
+        ));
+    }
+    Ok(resolved)
+}
+
+fn resolve_safe_restore_src(data_dir: &Path, src: &Path) -> CoreResult<PathBuf> {
+    if has_parent_dir(src) {
+        return Err(CoreError::Unsupported(
+            "restore path must not contain parent directory traversal ('..')".into(),
+        ));
+    }
+    let backups_dir = data_dir.join("backups");
+    let canon_backups = std::fs::canonicalize(&backups_dir).map_err(|_| {
+        CoreError::Unsupported("backups directory does not exist".into())
+    })?;
+    let candidate = if src.is_absolute() {
+        src.to_path_buf()
+    } else {
+        canon_backups.join(src)
+    };
+    let canon_src = std::fs::canonicalize(&candidate).map_err(|e| {
+        CoreError::Unsupported(format!("cannot access backup file: {e}"))
+    })?;
+    if !canon_src.starts_with(&canon_backups) || canon_src == canon_backups {
+        return Err(CoreError::Unsupported(
+            "restore source must reside strictly inside the backups directory".into(),
+        ));
+    }
+    if !std::fs::metadata(&canon_src).is_ok_and(|m| m.is_file()) {
+        return Err(CoreError::Unsupported(
+            "restore source must be a regular file".into(),
+        ));
+    }
+    Ok(canon_src)
 }
 
 fn same_file_path(a: &Path, b: &Path) -> bool {
@@ -2805,6 +3006,12 @@ fn ensure_portable_subdirs(base: &Path) -> std::io::Result<()> {
 }
 
 pub fn connect_remote(addr: &str) -> CoreResult<CoreHandle> {
+    connect_remote_with_auth(addr, None)
+}
+
+pub fn connect_remote_with_auth(addr: &str, auth_token: Option<String>) -> CoreResult<CoreHandle> {
+    // TODO(swarm-wire): forward auth_token to retrono_transport::connect_remote_with_auth
+    let _ = auth_token;
     let (cmd_tx, evt_rx) = retrono_transport::connect_remote(addr)?;
     Ok(CoreHandle {
         cmd_tx,
@@ -2852,6 +3059,26 @@ pub fn start_headless(cfg: ServerConfig) -> CoreResult<HeadlessServer> {
 }
 
 fn start_with_config(cfg: ServerConfig) -> CoreResult<HeadlessServer> {
+    if cfg.enable_network_listeners
+        && !cfg.bind_ip.is_loopback()
+        && cfg
+            .auth_token
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty()
+    {
+        return Err(CoreError::Backend(
+            "binding network listeners to a non-loopback address requires an auth token (--auth-token or RETRONO_AUTH_TOKEN)"
+                .into(),
+        ));
+    }
+    let normalized_auth_token = cfg
+        .auth_token
+        .clone()
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty());
+    let allowed_origins = cfg.allowed_origins.clone();
     let (cmd_tx, cmd_rx) = flume::unbounded();
     let (evt_tx, evt_rx) = flume::unbounded();
     let (shutdown_tx, shutdown_rx) = flume::bounded::<flume::Sender<()>>(1);
@@ -2958,6 +3185,7 @@ fn start_with_config(cfg: ServerConfig) -> CoreResult<HeadlessServer> {
                         ]
                     });
                     let bind_orat = SocketAddr::new(cfg.bind_ip, cfg.network.orat_port);
+                    // TODO(swarm-wire): switch to OratRemoteServer::start_with_auth(..., auth_token.clone())
                     if let Ok(srv) = OratRemoteServer::start(
                         bind_orat,
                         cmd_tx_c.clone(),
@@ -2992,8 +3220,14 @@ fn start_with_config(cfg: ServerConfig) -> CoreResult<HeadlessServer> {
                             search: Arc::new(move |q| s_sr.db.search(q, 20).ok()),
                         };
                         let bind_ws = SocketAddr::new(cfg.bind_ip, cfg.network.ws_rpc_port);
-                        if let Ok(srv) = WsRpcServer::start(
-                            bind_ws,
+                        let ws_cfg = WsRpcConfig {
+                            bind_addr: bind_ws,
+                            auth_token: normalized_auth_token.clone(),
+                            allowed_origins: allowed_origins.clone(),
+                            max_connections: ws_rpc::DEFAULT_MAX_CONNECTIONS,
+                        };
+                        if let Ok(srv) = WsRpcServer::start_with_config(
+                            ws_cfg,
                             cmd_tx_c.clone(),
                             provider,
                             evt_bcast.clone(),
@@ -3170,6 +3404,147 @@ fn start_with_config(cfg: ServerConfig) -> CoreResult<HeadlessServer> {
 }
 
 const MAX_RADIO_BUF_BYTES: usize = 4 * 1024 * 1024;
+const MAX_PLAYLIST_BYTES: usize = 1024 * 1024;
+const MAX_RADIO_REDIRECTS: usize = 5;
+
+fn is_forbidden_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            let is_this_net = o[0] == 0;
+            let is_cgnat = o[0] == 100 && (64..=127).contains(&o[1]);
+            let is_benchmark = o[0] == 198 && (o[1] == 18 || o[1] == 19);
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || is_this_net
+                || is_cgnat
+                || is_benchmark
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_forbidden_ip(IpAddr::V4(mapped));
+            }
+            let segs = v6.segments();
+            let is_ula = (segs[0] & 0xfe00) == 0xfc00;
+            let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || is_ula
+                || is_link_local
+        }
+    }
+}
+
+fn validate_public_http_url_syntax_and_host(
+    raw: &str,
+) -> Result<(reqwest::Url, String, u16, bool), String> {
+    let url = reqwest::Url::parse(raw.trim())
+        .map_err(|e| format!("invalid stream URL: {e}"))?;
+    match url.scheme() {
+        "http" | "https" => {}
+        other => return Err(format!("disallowed URL scheme: {other}")),
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("stream URL must not contain credentials".into());
+    }
+    let Some(raw_host) = url.host_str() else {
+        return Err("stream URL is missing a host".into());
+    };
+    let host_unbracketed = raw_host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    let host_trimmed = host_unbracketed.trim_end_matches('.');
+    if host_trimmed.is_empty() {
+        return Err("stream URL has an empty host".into());
+    }
+    if host_trimmed == "localhost"
+        || host_trimmed.ends_with(".localhost")
+        || host_trimmed.ends_with(".local")
+        || host_trimmed.ends_with(".internal")
+    {
+        return Err(format!("blocked private/local hostname: {host_trimmed}"));
+    }
+    let port = url
+        .port_or_known_default()
+        .ok_or_else(|| "stream URL has no known port".to_string())?;
+    if let Ok(ip) = host_trimmed.parse::<IpAddr>() {
+        if is_forbidden_ip(ip) {
+            return Err(format!("blocked non-public IP address: {ip}"));
+        }
+        return Ok((url, host_trimmed.to_string(), port, true));
+    }
+    Ok((url, host_trimmed.to_string(), port, false))
+}
+
+#[allow(dead_code)]
+fn validate_public_http_url(raw: &str) -> Result<reqwest::Url, String> {
+    use std::net::ToSocketAddrs;
+    let (url, host, port, is_ip_literal) = validate_public_http_url_syntax_and_host(raw)?;
+    if is_ip_literal {
+        return Ok(url);
+    }
+    let addrs = (host.as_str(), port)
+        .to_socket_addrs()
+        .map_err(|e| format!("failed to resolve host '{host}': {e}"))?;
+    let mut saw_any = false;
+    for addr in addrs {
+        saw_any = true;
+        if is_forbidden_ip(addr.ip()) {
+            return Err(format!(
+                "host '{host}' resolved to non-public IP address: {}",
+                addr.ip()
+            ));
+        }
+    }
+    if !saw_any {
+        return Err(format!("host '{host}' did not resolve to any IP address"));
+    }
+    Ok(url)
+}
+
+async fn validate_public_http_url_async(raw: &str) -> Result<reqwest::Url, String> {
+    let (url, host, port, is_ip_literal) = validate_public_http_url_syntax_and_host(raw)?;
+    if is_ip_literal {
+        return Ok(url);
+    }
+    let addrs = tokio::net::lookup_host((host.as_str(), port))
+        .await
+        .map_err(|e| format!("failed to resolve host '{host}': {e}"))?;
+    let mut saw_any = false;
+    for addr in addrs {
+        saw_any = true;
+        if is_forbidden_ip(addr.ip()) {
+            return Err(format!(
+                "host '{host}' resolved to non-public IP address: {}",
+                addr.ip()
+            ));
+        }
+    }
+    if !saw_any {
+        return Err(format!("host '{host}' did not resolve to any IP address"));
+    }
+    Ok(url)
+}
+
+fn radio_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= MAX_RADIO_REDIRECTS {
+            return attempt.error(format!(
+                "too many radio stream redirects (max {MAX_RADIO_REDIRECTS})"
+            ));
+        }
+        if let Err(reason) = validate_public_http_url(attempt.url().as_str()) {
+            return attempt.error(format!("blocked radio redirect: {reason}"));
+        }
+        attempt.follow()
+    })
+}
 
 struct ChannelReader {
     rx: flume::Receiver<Result<Vec<u8>, String>>,
@@ -3225,6 +3600,14 @@ fn extract_playlist_url(body: &str) -> Option<String> {
             if rest.starts_with("http://") || rest.starts_with("https://") {
                 return Some(rest.to_string());
             }
+        } else if let Some(loc_start) = line.to_ascii_lowercase().find("<location>") {
+            let after = &line[loc_start + "<location>".len()..];
+            if let Some(loc_end) = after.to_ascii_lowercase().find("</location>") {
+                let candidate = after[..loc_end].trim();
+                if candidate.starts_with("http://") || candidate.starts_with("https://") {
+                    return Some(candidate.to_string());
+                }
+            }
         } else if line.starts_with("http://") || line.starts_with("https://") {
             return Some(line.to_string());
         }
@@ -3234,12 +3617,15 @@ fn extract_playlist_url(body: &str) -> Option<String> {
 
 fn is_playlist_content_type(ct: &str) -> bool {
     let lower = ct.to_ascii_lowercase();
-    lower.contains("mpegurl") || lower.contains("x-scpls")
+    lower.contains("mpegurl") || lower.contains("x-scpls") || lower.contains("xspf")
 }
 
 fn is_playlist_url(url: &str) -> bool {
     let path = url.split('?').next().unwrap_or(url).to_ascii_lowercase();
-    path.ends_with(".m3u") || path.ends_with(".m3u8") || path.ends_with(".pls")
+    path.ends_with(".m3u")
+        || path.ends_with(".m3u8")
+        || path.ends_with(".pls")
+        || path.ends_with(".xspf")
 }
 
 fn ext_hint_from_codec(codec: &str, ct: &str) -> Option<&'static str> {
@@ -3271,9 +3657,10 @@ async fn start_radio_stream(
         return Ok(());
     }
 
-    let mut url = station.stream_url.trim().to_string();
+    let initial_url = validate_public_http_url_async(&station.stream_url).await?;
+    let mut url = initial_url.as_str().to_string();
     let mut resp = client
-        .get(&url)
+        .get(initial_url)
         .send()
         .await
         .map_err(|e| e.to_string())?
@@ -3292,21 +3679,30 @@ async fn start_radio_stream(
         .to_string();
 
     if is_playlist_url(&url) || is_playlist_content_type(&ct) {
+        if resp
+            .content_length()
+            .is_some_and(|len| len > MAX_PLAYLIST_BYTES as u64)
+        {
+            return Err("playlist response exceeded maximum allowed size (1 MiB)".into());
+        }
         let mut body = Vec::new();
         while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
             if cancel.load(Ordering::Acquire) {
                 return Ok(());
             }
-            body.extend_from_slice(&chunk);
-            if body.len() >= 64 * 1024 {
-                break;
+            if body.len().saturating_add(chunk.len()) > MAX_PLAYLIST_BYTES {
+                return Err("playlist response exceeded maximum allowed size (1 MiB)".into());
             }
+            body.extend_from_slice(&chunk);
         }
         let text = String::from_utf8_lossy(&body);
         url = extract_playlist_url(&text)
             .ok_or_else(|| "playlist contained no playable HTTP stream URL".to_string())?;
+        let next_url = validate_public_http_url_async(&url)
+            .await
+            .map_err(|e| format!("blocked playlist stream URL: {e}"))?;
         resp = client
-            .get(&url)
+            .get(next_url)
             .send()
             .await
             .map_err(|e| e.to_string())?
@@ -3875,6 +4271,8 @@ mod tests {
             },
             enable_network_listeners: true,
             mode_label: "Headless".into(),
+            auth_token: None,
+            allowed_origins: Vec::new(),
         };
         let srv = start_headless(cfg).unwrap();
         let orat_addr = srv.orat_addr.expect("ORAT remote server should bind");
@@ -3998,7 +4396,9 @@ mod tests {
             }
         }
         let bkp = bkp_path.expect("backup should complete inside portable folder");
-        assert!(bkp.starts_with(&portable_dir), "backup escaped portable folder: {bkp:?}");
+        let canon_bkp = std::fs::canonicalize(&bkp).unwrap();
+        let canon_portable = std::fs::canonicalize(&portable_dir).unwrap();
+        assert!(canon_bkp.starts_with(&canon_portable), "backup escaped portable folder: {bkp:?}");
         assert!(data_dir.join("library.db").is_file());
 
         drop(handle);
@@ -4405,6 +4805,8 @@ mod tests {
         let dir_a = root.join("portable_a");
         let dir_b = root.join("portable_b");
         let external_backup = root.join("exported").join("portable-a-copy.sqlite.db");
+        let custom_backup_in_a = dir_a.join("backups").join("portable-a-copy.sqlite.db");
+        let restore_backup_in_b = dir_b.join("backups").join("portable-a-copy.sqlite.db");
 
         let expected_ui = UiPrefs {
             theme_mode: retrono_core::ThemeMode::Light,
@@ -4414,7 +4816,7 @@ mod tests {
         expected_dsp.enabled = true;
         expected_dsp.headroom.gain_db = -4.5;
 
-        // 1) Populate portable_a, create both an internal backup and an external custom-path backup.
+        // 1) Populate portable_a, verify external backup is rejected, and create backups inside backups/.
         let expected_profile_id;
         {
             let handle = start_embedded_in(dir_a.clone());
@@ -4459,29 +4861,47 @@ mod tests {
             // Let commands apply before issuing backups (BackupDatabase flushes dirty DSP).
             std::thread::sleep(Duration::from_millis(150));
 
-            handle.cmd_tx.send(CoreCommand::BackupDatabase(None)).unwrap();
             handle
                 .cmd_tx
                 .send(CoreCommand::BackupDatabase(Some(external_backup.clone())))
                 .unwrap();
+            handle.cmd_tx.send(CoreCommand::BackupDatabase(None)).unwrap();
+            handle
+                .cmd_tx
+                .send(CoreCommand::BackupDatabase(Some(custom_backup_in_a.clone())))
+                .unwrap();
 
             let d_bkp = Instant::now() + Duration::from_secs(5);
             let mut saw_internal = false;
-            let mut saw_external = false;
-            while Instant::now() < d_bkp && !(saw_internal && saw_external) {
-                if let Ok(CoreEvent::BackupCompleted(info)) =
-                    handle.evt_rx.recv_timeout(Duration::from_millis(100))
-                {
-                    if info.path.starts_with(dir_a.join("backups")) {
-                        saw_internal = true;
-                    } else if info.path == external_backup {
-                        saw_external = true;
+            let mut saw_custom = false;
+            let mut saw_external_rejected = false;
+            while Instant::now() < d_bkp
+                && !(saw_internal && saw_custom && saw_external_rejected)
+            {
+                match handle.evt_rx.recv_timeout(Duration::from_millis(100)) {
+                    Ok(CoreEvent::BackupCompleted(info)) => {
+                        if info.path.file_name() == custom_backup_in_a.file_name() {
+                            saw_custom = true;
+                        } else if info
+                            .path
+                            .parent()
+                            .and_then(|p| p.file_name())
+                            .is_some_and(|n| n == "backups")
+                        {
+                            saw_internal = true;
+                        }
                     }
+                    Ok(CoreEvent::Error(msg)) if msg.contains("backup rejected") => {
+                        saw_external_rejected = true;
+                    }
+                    _ => {}
                 }
             }
             assert!(saw_internal, "internal backup should complete inside backups/");
-            assert!(saw_external, "external custom-path backup should complete");
-            assert!(external_backup.is_file());
+            assert!(saw_custom, "custom backup inside backups/ should complete");
+            assert!(saw_external_rejected, "external backup outside backups/ must be rejected");
+            assert!(!external_backup.exists(), "external backup file must not be created");
+            assert!(custom_backup_in_a.is_file());
             handle.shutdown_and_flush();
         }
 
@@ -4504,10 +4924,12 @@ mod tests {
             handle.shutdown_and_flush();
         }
 
-        // 3) Start fresh portable_b, test active library.db guards, then restore from external_backup.
+        // 3) Start fresh portable_b, test active library.db & external restore guards, then restore from backups/.
         {
             let handle = start_embedded_in(dir_b.clone());
             let live_db = dir_b.join("library.db");
+            std::fs::create_dir_all(dir_b.join("backups")).unwrap();
+            std::fs::copy(&custom_backup_in_a, &restore_backup_in_b).unwrap();
 
             handle
                 .cmd_tx
@@ -4545,10 +4967,33 @@ mod tests {
             }
             assert!(saw_backup_guard, "backing up over active library.db must fail");
 
+            // Restoring from outside dir_b/backups must be rejected.
             handle
                 .cmd_tx
-                .send(CoreCommand::RestoreDatabase(external_backup.clone()))
+                .send(CoreCommand::RestoreDatabase(custom_backup_in_a.clone()))
                 .unwrap();
+            let d_err3 = Instant::now() + Duration::from_secs(5);
+            let mut saw_ext_restore_guard = false;
+            while Instant::now() < d_err3 {
+                if let Ok(CoreEvent::Error(msg)) =
+                    handle.evt_rx.recv_timeout(Duration::from_millis(100))
+                {
+                    if msg.contains("restore rejected") {
+                        saw_ext_restore_guard = true;
+                        break;
+                    }
+                }
+            }
+            assert!(
+                saw_ext_restore_guard,
+                "restoring from outside backups/ must be rejected"
+            );
+
+            handle
+                .cmd_tx
+                .send(CoreCommand::RestoreDatabase(restore_backup_in_b.clone()))
+                .unwrap();
+            let canon_restore = std::fs::canonicalize(&restore_backup_in_b).unwrap();
             let d_rst = Instant::now() + Duration::from_secs(5);
             let mut saw_done = false;
             let mut saw_ui = false;
@@ -4557,7 +5002,7 @@ mod tests {
             let mut saw_xfade = false;
             while Instant::now() < d_rst {
                 match handle.evt_rx.recv_timeout(Duration::from_millis(100)) {
-                    Ok(CoreEvent::RestoreCompleted(p)) if p == external_backup => {
+                    Ok(CoreEvent::RestoreCompleted(p)) if p == canon_restore => {
                         saw_done = true;
                         break;
                     }
@@ -4832,5 +5277,230 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn default_server_config_binds_loopback_and_rejects_unauth_non_loopback() {
+        let def = ServerConfig::default();
+        assert!(def.bind_ip.is_loopback(), "default bind_ip must be loopback");
+        assert!(def.auth_token.is_none());
+        assert!(def.allowed_origins.is_empty());
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("retrono_unauth_bind_{nanos}"));
+        let cfg = ServerConfig {
+            data_dir: dir.clone(),
+            bind_ip: "0.0.0.0".parse().unwrap(),
+            enable_network_listeners: true,
+            auth_token: None,
+            ..Default::default()
+        };
+        let err = start_headless(cfg).err().expect("non-loopback without token must fail");
+        assert!(err.to_string().contains("auth token"), "unexpected error: {err}");
+
+        let cfg_blank = ServerConfig {
+            data_dir: dir.clone(),
+            bind_ip: "0.0.0.0".parse().unwrap(),
+            enable_network_listeners: true,
+            auth_token: Some("   ".into()),
+            ..Default::default()
+        };
+        assert!(start_headless(cfg_blank).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backup_and_restore_path_traversal_rejected() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("retrono_bkp_trav_{nanos}"));
+        let data_dir = root.join("data");
+        let backups_dir = data_dir.join("backups");
+        let outside = root.join("outside.db");
+        std::fs::create_dir_all(&backups_dir).unwrap();
+        std::fs::write(&outside, b"not a db").unwrap();
+
+        assert!(resolve_safe_backup_dest(&data_dir, Some(PathBuf::from("../evil.db")), 1).is_err());
+        assert!(resolve_safe_backup_dest(&data_dir, Some(outside.clone()), 1).is_err());
+        assert!(resolve_safe_backup_dest(&data_dir, None, 1).is_ok());
+        assert!(resolve_safe_backup_dest(&data_dir, Some(PathBuf::from("ok.db")), 1).is_ok());
+
+        assert!(resolve_safe_restore_src(&data_dir, Path::new("../outside.db")).is_err());
+        assert!(resolve_safe_restore_src(&data_dir, &outside).is_err());
+        let inside = backups_dir.join("inside.db");
+        std::fs::write(&inside, b"placeholder").unwrap();
+        assert!(resolve_safe_restore_src(&data_dir, &inside).is_ok());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn save_track_tags_rejects_unknown_track_and_mismatch() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("retrono_tag_srv_{nanos}"));
+        let data_dir = root.join("data");
+        let music_dir = root.join("music");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&music_dir).unwrap();
+
+        let track_a = music_dir.join("a.wav");
+        let track_b = music_dir.join("b.wav");
+        std::fs::write(&track_a, b"fake").unwrap();
+        std::fs::write(&track_b, b"fake").unwrap();
+
+        let db = SqliteStore::open(data_dir.join("library.db")).unwrap();
+        let st_root = db.add_root(music_dir.clone()).unwrap();
+        db.upsert_batch(vec![retrono_core::ScannedFile {
+            root_id: st_root.id,
+            path: track_a.clone(),
+            dir_path: music_dir.clone(),
+            mtime_secs: 0,
+            size_bytes: 4,
+            codec: "WAV".into(),
+            sample_rate: 44100,
+            bit_depth: 16,
+            channels: 2,
+            format_badge: "WAV".into(),
+            bitrate_kbps: None,
+            duration_secs: 1.0,
+            title: "A".into(),
+            artist: "Art".into(),
+            album_artist: "Art".into(),
+            album: "Alb".into(),
+            disc_no: 1,
+            track_no: 1,
+            year: None,
+            genre: None,
+            artwork_sm: None,
+            artwork_lg: None,
+            artwork_hash: None,
+            dominant_rgb: None,
+            composer: None,
+            work_title: None,
+            movement_no: None,
+            movement_title: None,
+            conductor: None,
+            ensemble: None,
+            label: None,
+            credits: Vec::new(),
+        }])
+        .unwrap();
+        let tid = db.track_ids_by_paths(&[track_a]).unwrap().values().copied().next().unwrap();
+        let _ = db.flush();
+        drop(db);
+
+        let handle = start_embedded_in(data_dir.clone());
+        let make_edit = |track_id: i64, path: PathBuf| retrono_core::TrackTagEdit {
+            track_id,
+            path,
+            title: "Hacked".into(),
+            artist: "Art".into(),
+            album_artist: "Art".into(),
+            album: "Alb".into(),
+            genre: None,
+            year: None,
+            track_no: None,
+            disc_no: None,
+            composer: None,
+            label: None,
+            write_to_file: true,
+        };
+
+        // Unknown track_id
+        handle
+            .cmd_tx
+            .send(CoreCommand::SaveTrackTags(make_edit(999_999, track_b.clone())))
+            .unwrap();
+        // Mismatched path for valid track_id
+        handle
+            .cmd_tx
+            .send(CoreCommand::SaveTrackTags(make_edit(tid, track_b.clone())))
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut unknown_err = false;
+        let mut mismatch_err = false;
+        while Instant::now() < deadline && !(unknown_err && mismatch_err) {
+            if let Ok(CoreEvent::Error(msg)) = handle.evt_rx.recv_timeout(Duration::from_millis(100))
+            {
+                if msg.contains("unknown track_id") {
+                    unknown_err = true;
+                } else if msg.contains("does not match") {
+                    mismatch_err = true;
+                }
+            }
+        }
+        assert!(unknown_err, "expected error for unknown track_id");
+        assert!(mismatch_err, "expected error for mismatched track path");
+
+        handle.shutdown_and_flush();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ssrf_validator_blocks_private_and_non_http_urls() {
+        let blocked = [
+            "file:///etc/passwd",
+            "ftp://1.1.1.1/file",
+            "javascript:alert(1)",
+            "http://user:pass@1.1.1.1/stream",
+            "http://localhost/stream",
+            "http://radio.local/stream",
+            "http://meta.internal/stream",
+            "http://127.0.0.1:8000/stream",
+            "http://10.0.0.1/stream",
+            "http://172.16.0.1/stream",
+            "http://192.168.1.1/stream",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://100.64.0.1/stream",
+            "http://0.0.0.0/stream",
+            "http://224.0.0.1/stream",
+            "http://[::1]/stream",
+            "http://[::]/stream",
+            "http://[fc00::1]/stream",
+            "http://[fd00::1]/stream",
+            "http://[fe80::1]/stream",
+            "http://[ff02::1]/stream",
+            "http://[::ffff:127.0.0.1]/stream",
+            "http://[::ffff:169.254.169.254]/latest/meta-data/",
+        ];
+        for raw in blocked {
+            assert!(
+                validate_public_http_url(raw).is_err(),
+                "expected SSRF validator to block: {raw}"
+            );
+        }
+
+        assert!(validate_public_http_url("https://1.1.1.1/stream.mp3").is_ok());
+        assert!(validate_public_http_url("http://8.8.8.8:8000/radio").is_ok());
+
+        let xspf = r#"<trackList><track><location>https://1.1.1.1/live.ogg</location></track></trackList>"#;
+        assert_eq!(
+            extract_playlist_url(xspf).as_deref(),
+            Some("https://1.1.1.1/live.ogg")
+        );
+        assert!(is_playlist_url("https://example.com/list.xspf?foo=bar"));
+        assert!(is_playlist_content_type("application/xspf+xml"));
+    }
+
+    #[test]
+    fn sleep_timer_guards_overflow_and_zero() {
+        let now = Instant::now();
+        assert!(compute_sleep_timer_end(None, now).is_none());
+        assert!(compute_sleep_timer_end(Some(0), now).is_none());
+
+        let max_end = compute_sleep_timer_end(Some(u64::MAX), now).expect("must not overflow");
+        assert!(max_end.duration_since(now) == Duration::from_secs(MAX_SLEEP_TIMER_MINS * 60));
+
+        let thirty = compute_sleep_timer_end(Some(30), now).unwrap();
+        assert!(thirty.duration_since(now) == Duration::from_secs(30 * 60));
     }
 }

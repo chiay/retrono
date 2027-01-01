@@ -1351,6 +1351,26 @@ fn set_pref(conn: &mut Connection, key: &str, value: &str) -> CoreResult<()> {
 }
 
 fn backup_to(conn: &mut Connection, dest: &Path) -> CoreResult<BackupInfo> {
+    if dest
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(CoreError::Unsupported(
+            "backup destination must not contain parent directory traversal ('..')".into(),
+        ));
+    }
+    if dest.file_name().is_none() {
+        return Err(CoreError::Unsupported(
+            "backup destination must include a file name".into(),
+        ));
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(dest) {
+        if meta.file_type().is_symlink() {
+            return Err(CoreError::Unsupported(
+                "backup destination must not be a symlink".into(),
+            ));
+        }
+    }
     if let Some(parent) = dest.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
@@ -1359,6 +1379,13 @@ fn backup_to(conn: &mut Connection, dest: &Path) -> CoreResult<BackupInfo> {
     let mut tmp_os = dest.as_os_str().to_os_string();
     tmp_os.push(".tmp");
     let tmp = PathBuf::from(tmp_os);
+    if let Ok(meta) = std::fs::symlink_metadata(&tmp) {
+        if meta.file_type().is_symlink() {
+            return Err(CoreError::Unsupported(
+                "backup temporary file must not be a symlink".into(),
+            ));
+        }
+    }
     let _ = std::fs::remove_file(&tmp);
     let tmp_str = tmp.to_string_lossy().to_string();
     conn.execute("VACUUM INTO ?1", params![tmp_str])
@@ -1717,4 +1744,18 @@ fn apply_album_identification(
     .map_err(db_err)?;
     tx.commit().map_err(db_err)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backup_to_rejects_parent_dir_traversal() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::schema::configure_connection(&conn).unwrap();
+        crate::schema::migrate(&conn).unwrap();
+        let err = backup_to(&mut conn, Path::new("backups/../escape.db")).unwrap_err();
+        assert!(err.to_string().contains(".."), "unexpected error: {err}");
+    }
 }

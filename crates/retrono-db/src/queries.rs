@@ -737,15 +737,38 @@ pub fn folder_entries(conn: &Connection, current: Option<&Path>) -> CoreResult<V
             .collect());
     };
 
+    let canon_dir = std::fs::canonicalize(dir).map_err(|e| {
+        CoreError::Unsupported(format!(
+            "cannot access folder '{}': {e}",
+            dir.display()
+        ))
+    })?;
+    if !canon_dir.is_dir() {
+        return Err(CoreError::Unsupported(format!(
+            "path is not a directory: {}",
+            dir.display()
+        )));
+    }
+    let allowed = list_roots(conn)?.into_iter().any(|r| {
+        std::fs::canonicalize(&r.path).is_ok_and(|canon_root| canon_dir.starts_with(&canon_root))
+    });
+    if !allowed {
+        return Err(CoreError::Unsupported(format!(
+            "folder is outside configured storage roots: {}",
+            dir.display()
+        )));
+    }
+
     let mut entries = Vec::new();
     let dir_str = dir.to_string_lossy().to_string();
+    let canon_dir_str = canon_dir.to_string_lossy().to_string();
     let mut file_stmt = conn
         .prepare(
-            "SELECT path, format_badge, duration_secs FROM files WHERE dir_path = ?1 ORDER BY path ASC",
+            "SELECT path, format_badge, duration_secs FROM files WHERE dir_path = ?1 OR dir_path = ?2 ORDER BY path ASC",
         )
         .map_err(db_err)?;
     let indexed: HashMap<String, (String, f64)> = file_stmt
-        .query_map(params![dir_str], |r| {
+        .query_map(params![dir_str, canon_dir_str], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -754,10 +777,16 @@ pub fn folder_entries(conn: &Connection, current: Option<&Path>) -> CoreResult<V
         })
         .map_err(db_err)?
         .filter_map(Result::ok)
-        .map(|(p, b, d)| (p, (b, d)))
+        .flat_map(|(p, b, d)| {
+            let mut pairs = vec![(p.clone(), (b.clone(), d))];
+            if let Ok(cp) = std::fs::canonicalize(&p) {
+                pairs.push((cp.to_string_lossy().to_string(), (b, d)));
+            }
+            pairs
+        })
         .collect();
 
-    if let Ok(read_dir) = std::fs::read_dir(dir) {
+    if let Ok(read_dir) = std::fs::read_dir(&canon_dir) {
         let mut dirs = Vec::new();
         let mut files = Vec::new();
         for item in read_dir.flatten() {
@@ -1367,4 +1396,49 @@ pub fn user_state_snapshot(
         playlists,
         play_actions,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn folder_entries_restricts_access_to_configured_roots() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("retrono_folder_sec_{nanos}"));
+        let root = base.join("music");
+        let sub = root.join("jazz");
+        let outside = base.join("secret");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let conn = Connection::open_in_memory().unwrap();
+        crate::schema::configure_connection(&conn).unwrap();
+        crate::schema::migrate(&conn).unwrap();
+
+        // No roots configured -> outside folder rejected.
+        assert!(folder_entries(&conn, Some(&outside)).is_err());
+
+        conn.execute(
+            "INSERT INTO storage_roots (path, added_at) VALUES (?1, 0)",
+            params![root.to_string_lossy().to_string()],
+        )
+        .unwrap();
+
+        // Root and subdirectory succeed.
+        assert!(folder_entries(&conn, Some(&root)).is_ok());
+        assert!(folder_entries(&conn, Some(&sub)).is_ok());
+        assert_eq!(folder_entries(&conn, None).unwrap().len(), 1);
+
+        // Outside directory and traversal escaping root are rejected.
+        assert!(folder_entries(&conn, Some(&outside)).is_err());
+        let traversal = root.join("..").join("secret");
+        assert!(folder_entries(&conn, Some(&traversal)).is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
