@@ -449,6 +449,8 @@ impl ActivePipeline {
 
     pub fn stop(mut self) {
         self.stopped.store(true, Ordering::Release);
+        self.wake.notify_data();
+        self.wake.notify_space();
         let _ = self.ctrl_tx.send(EngineCtrl::Stop);
         if let Some(join) = self.join.take() {
             let _ = join.join();
@@ -459,6 +461,8 @@ impl ActivePipeline {
 impl Drop for ActivePipeline {
     fn drop(&mut self) {
         self.stopped.store(true, Ordering::Release);
+        self.wake.notify_data();
+        self.wake.notify_space();
         let _ = self.ctrl_tx.send(EngineCtrl::Stop);
         if let Some(join) = self.join.take() {
             let _ = join.join();
@@ -574,6 +578,20 @@ fn leveling_opt(bits: &AtomicU32) -> Option<f32> {
         Some(g)
     } else {
         None
+    }
+}
+
+fn recv_out_ack<T>(ack_rx: &flume::Receiver<T>, out_tx: &flume::Sender<OutCtrl>) -> Option<T> {
+    loop {
+        match ack_rx.recv_timeout(Duration::from_millis(20)) {
+            Ok(val) => return Some(val),
+            Err(flume::RecvTimeoutError::Timeout) => {
+                if out_tx.is_disconnected() {
+                    return None;
+                }
+            }
+            Err(flume::RecvTimeoutError::Disconnected) => return None,
+        }
     }
 }
 
@@ -1033,6 +1051,8 @@ fn run_pipeline(
     let mut dsd_dec = DsdToPcmDecimator::new();
     let mut dsd_src = SrcStage::new();
     let mut dop_toggle = false;
+    let mut first_track = true;
+    let mut output_dead = false;
 
     loop {
         if stopped.load(Ordering::Acquire) {
@@ -1064,10 +1084,20 @@ fn run_pipeline(
         }
         {
             let mut qs = queue_state.lock().unwrap();
-            qs.current_path = current_path.clone();
-            qs.queue = queue.clone();
-            if qs.history.last() != Some(&current_path) {
-                qs.history.push(current_path.clone());
+            if first_track {
+                // `spawn_full` already seeded `queue_state`, and callers may have sent
+                // `ReplaceQueue` / `QueueNext` before this thread reached the first track.
+                // Never clobber `qs.queue` with the stale `initial_queue` snapshot.
+                first_track = false;
+                if qs.queue != queue {
+                    queue = qs.queue.clone();
+                }
+            } else {
+                qs.current_path = current_path.clone();
+                qs.queue = queue.clone();
+                if qs.history.last() != Some(&current_path) {
+                    qs.history.push(current_path.clone());
+                }
             }
         }
 
@@ -1136,11 +1166,13 @@ fn run_pipeline(
                     ack: ack_tx,
                 })
             {
+                output_dead = true;
                 break;
             }
             let Some((out_stage, actual_fmt, native_dsd, actual_dop, neg_bits, max_sr)) =
-                ack_rx.recv().ok().flatten()
+                recv_out_ack(&ack_rx, &out_tx).flatten()
             else {
+                output_dead = true;
                 break;
             };
             active_native_dsd = native_dsd;
@@ -1306,11 +1338,16 @@ fn run_pipeline(
                             let div = active_out_rate.load(Ordering::Relaxed).max(1) as f64;
                             let target_frame = (pos.max(0.0) * div) as u64;
                             let (ack_tx, ack_rx) = flume::bounded(1);
-                            let _ = send_out(OutCtrl::ClearRing {
+                            if send_out(OutCtrl::ClearRing {
                                 reset_frame: target_frame,
                                 ack: ack_tx,
-                            });
-                            let _ = ack_rx.recv();
+                            }) {
+                                if recv_out_ack(&ack_rx, &out_tx).is_none() {
+                                    output_dead = true;
+                                }
+                            } else {
+                                output_dead = true;
+                            }
                             pending_pcm.clear();
                             pending_pcm_pos = 0;
                             pending_dsd.clear();
@@ -1434,7 +1471,7 @@ fn run_pipeline(
                                     ack: ack_tx,
                                 }) {
                                     if let Some((out_stage, actual_fmt, native_dsd, actual_dop, neg_bits, max_sr)) =
-                                        ack_rx.recv().ok().flatten()
+                                        recv_out_ack(&ack_rx, &out_tx).flatten()
                                     {
                                         active_native_dsd = native_dsd;
                                         active_is_dop = actual_dop;
@@ -1511,7 +1548,7 @@ fn run_pipeline(
                                 ack: ack_tx,
                             }) {
                                 if let Some((out_stage, actual_fmt, native_dsd, actual_dop, neg_bits, max_sr)) =
-                                    ack_rx.recv().ok().flatten()
+                                    recv_out_ack(&ack_rx, &out_tx).flatten()
                                 {
                                     active_native_dsd = native_dsd;
                                     active_is_dop = actual_dop;
@@ -1634,7 +1671,7 @@ fn run_pipeline(
                                 ack: ack_tx,
                             }) {
                                 if let Some((out_stage, actual_fmt, native_dsd, actual_dop, neg_bits, max_sr)) =
-                                    ack_rx.recv().ok().flatten()
+                                    recv_out_ack(&ack_rx, &out_tx).flatten()
                                 {
                                     active_native_dsd = native_dsd;
                                     active_is_dop = actual_dop;
@@ -2119,14 +2156,17 @@ fn run_pipeline(
         }
     }
 
-    if stopped.load(Ordering::Acquire) {
-        let _ = send_out(OutCtrl::Stop);
-    } else {
-        let (ack_tx, ack_rx) = flume::bounded(1);
-        if send_out(OutCtrl::DrainAndStop(ack_tx)) {
-            let _ = ack_rx.recv();
+    if !output_dead {
+        if stopped.load(Ordering::Acquire) {
+            let _ = send_out(OutCtrl::Stop);
+        } else {
+            let (ack_tx, ack_rx) = flume::bounded(1);
+            if send_out(OutCtrl::DrainAndStop(ack_tx)) {
+                let _ = recv_out_ack(&ack_rx, &out_tx);
+            }
         }
     }
+    drop(out_tx);
     let _ = out_handle.join();
 
     finished.store(true, Ordering::Release);

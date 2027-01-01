@@ -920,3 +920,508 @@ fn group_output_backend_isolates_failing_member_and_negotiates_min_caps() {
     expected.extend_from_slice(&chunk2);
     assert_eq!(*cap_a.lock().unwrap(), expected);
 }
+
+#[tokio::test]
+async fn framing_incremental_reads_oversized_and_timeout() {
+    use retrono_transport::framing::{
+        MAX_CONTROL_FRAME_LEN, MAX_FRAME_LEN, read_frame_limited, read_frame_sync,
+        read_frame_sync_limited, read_frame_with_timeout,
+    };
+
+    // 1. Valid frame streamed incrementally across small chunks (async).
+    let (mut writer, mut reader) = tokio::io::duplex(128);
+    let msg = CoreCommand::TogglePlayPause;
+    let payload = postcard::to_stdvec(&msg).unwrap();
+    let mut raw = Vec::with_capacity(4 + payload.len());
+    raw.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    raw.extend_from_slice(&payload);
+    let raw_c = raw.clone();
+    let send_task = tokio::spawn(async move {
+        for chunk in raw_c.chunks(1) {
+            writer.write_all(chunk).await.unwrap();
+            tokio::task::yield_now().await;
+        }
+    });
+    let got: CoreCommand = read_frame_limited(&mut reader, MAX_CONTROL_FRAME_LEN)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got, msg);
+    send_task.await.unwrap();
+
+    // 2. Sync incremental read.
+    let mut cursor = std::io::Cursor::new(raw);
+    let got_sync: CoreCommand = read_frame_sync(&mut cursor).unwrap().unwrap();
+    assert_eq!(got_sync, msg);
+
+    // 3. Spoofed oversized length headers rejected immediately without OOM.
+    for bad_len in [0u32, (MAX_CONTROL_FRAME_LEN + 1) as u32, (MAX_FRAME_LEN + 1) as u32, u32::MAX] {
+        let mut bad_async = std::io::Cursor::new(bad_len.to_be_bytes());
+        assert!(
+            read_frame_limited::<_, CoreCommand>(&mut bad_async, MAX_CONTROL_FRAME_LEN)
+                .await
+                .is_err(),
+            "expected async rejection for frame len {bad_len}"
+        );
+        let mut bad_sync = std::io::Cursor::new(bad_len.to_be_bytes());
+        assert!(
+            read_frame_sync_limited::<_, CoreCommand>(&mut bad_sync, MAX_CONTROL_FRAME_LEN).is_err(),
+            "expected sync rejection for frame len {bad_len}"
+        );
+    }
+
+    // 4. Stalled huge-looking (but under limit) frame times out without OOM or hang.
+    let (mut writer_stall, mut reader_stall) = tokio::io::duplex(64);
+    let stall_len = (200 * 1024u32).to_be_bytes();
+    writer_stall.write_all(&stall_len).await.unwrap();
+    writer_stall.write_all(&[1, 2, 3, 4]).await.unwrap();
+    let res = read_frame_with_timeout::<_, CoreCommand>(
+        &mut reader_stall,
+        MAX_CONTROL_FRAME_LEN,
+        Duration::from_millis(120),
+    )
+    .await;
+    assert!(res.is_err(), "expected timeout on stalled frame payload");
+    drop(writer_stall);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn orat_remote_auth_accept_reject_and_no_preauth_leak() {
+    use retrono_transport::{OratRemoteMsg, OratRemoteServer, connect_remote_with_auth, constant_time_eq};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    assert!(constant_time_eq(b"secret", b"secret"));
+    assert!(!constant_time_eq(b"secret", b"secreu"));
+    assert!(!constant_time_eq(b"secret", b"secret2"));
+    assert!(constant_time_eq(b"", b""));
+
+    let init_calls = Arc::new(AtomicUsize::new(0));
+    let init_calls_c = init_calls.clone();
+    let (cmd_tx, cmd_rx) = flume::unbounded();
+    let (evt_tx, _) = tokio::sync::broadcast::channel(16);
+    let srv = OratRemoteServer::start_with_auth(
+        "127.0.0.1:0".parse().unwrap(),
+        cmd_tx,
+        evt_tx,
+        Arc::new(move || {
+            init_calls_c.fetch_add(1, Ordering::SeqCst);
+            vec![CoreEvent::Error("sentinel-init-event".into())]
+        }),
+        Arc::new(Vec::new),
+        Some("top-secret-token".into()),
+    )
+    .unwrap();
+    let addr = srv.addr();
+
+    // 1. Sending Command before ClientHello must be rejected with no initial events leaked.
+    {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        write_frame(&mut s, &OratRemoteMsg::Command(CoreCommand::TogglePlayPause))
+            .await
+            .unwrap();
+        let reply: Option<OratRemoteMsg> =
+            tokio::time::timeout(Duration::from_secs(2), read_frame(&mut s))
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(reply.is_none(), "unauthenticated client must not receive initial_events");
+    }
+
+    // 2. ClientHello with missing or wrong token must be rejected with no initial events leaked.
+    for tok in [None, Some("wrong-token".to_string())] {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        write_frame(
+            &mut s,
+            &OratRemoteMsg::ClientHello {
+                client_name: "Attacker".into(),
+                auth_token: tok,
+            },
+        )
+        .await
+        .unwrap();
+        let reply: Option<OratRemoteMsg> =
+            tokio::time::timeout(Duration::from_secs(2), read_frame(&mut s))
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(reply.is_none(), "invalid token must not receive initial_events");
+    }
+
+    assert_eq!(init_calls.load(Ordering::SeqCst), 0, "initial_events must not be generated before auth");
+    assert!(cmd_rx.try_recv().is_err(), "unauthenticated commands must not be forwarded");
+
+    // 3. connect_remote_with_auth with wrong token receives nothing and cannot send commands.
+    let (bad_tx, bad_rx) =
+        connect_remote_with_auth(&addr.to_string(), Some("bad-token".into())).unwrap();
+    let _ = bad_tx.send(CoreCommand::TogglePlayPause);
+    assert!(bad_rx.recv_timeout(Duration::from_millis(200)).is_err());
+    assert!(cmd_rx.recv_timeout(Duration::from_millis(200)).is_err());
+    assert_eq!(init_calls.load(Ordering::SeqCst), 0);
+
+    // 4. connect_remote_with_auth with matching token receives initial event and forwards commands.
+    let (good_tx, good_rx) =
+        connect_remote_with_auth(&addr.to_string(), Some("top-secret-token".into())).unwrap();
+    let ev = good_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(ev, CoreEvent::Error("sentinel-init-event".into()));
+    assert_eq!(init_calls.load(Ordering::SeqCst), 1);
+
+    good_tx.send(CoreCommand::TogglePlayPause).unwrap();
+    let cmd = cmd_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(cmd, CoreCommand::TogglePlayPause);
+
+    drop(good_tx);
+    drop(good_rx);
+    drop(srv);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn orat_endpoint_auth_and_udp_peer_filtering() {
+    use retrono_core::{DeviceInfo, SignalQuality, SignalStage};
+    use retrono_transport::orat::{FLAG_PCM_I32, OratAudioPacket, OratControlMsg};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingSink {
+        open_calls: Arc<AtomicUsize>,
+    }
+    impl OutputBackend for CountingSink {
+        fn name(&self) -> &'static str {
+            "Counting"
+        }
+        fn list_devices(&self) -> retrono_core::CoreResult<Vec<DeviceInfo>> {
+            Ok(vec![DeviceInfo {
+                id: "real-dac".into(),
+                name: "Real Bridge DAC".into(),
+                is_default: true,
+                backend: "Mock".into(),
+                supports_exclusive: true,
+                supports_control_panel: false,
+            }])
+        }
+        fn open(
+            &mut self,
+            format: AudioFormat,
+            _config: &OutputConfig,
+        ) -> retrono_core::CoreResult<SignalStage> {
+            self.open_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(SignalStage {
+                name: "Counting".into(),
+                detail: format.display_badge(),
+                quality: SignalQuality::Lossless,
+            })
+        }
+        fn write_i32(&mut self, samples: &[i32], channels: usize) -> retrono_core::CoreResult<usize> {
+            Ok(samples.len() / channels.max(1))
+        }
+        fn drain(&mut self) {}
+        fn close(&mut self) {}
+    }
+
+    let open_calls = Arc::new(AtomicUsize::new(0));
+    let oc_f = open_calls.clone();
+    let ep = OratEndpointServer::start(
+        OratEndpointConfig {
+            id: "ep-auth".into(),
+            name: "Auth Room".into(),
+            control_bind: "127.0.0.1:0".parse().unwrap(),
+            audio_bind: "127.0.0.1:0".parse().unwrap(),
+            enable_mdns: false,
+            jitter_target_ms: 40,
+            auth_token: Some("bridge-secret".into()),
+            ..Default::default()
+        },
+        Arc::new(move || {
+            Box::new(CountingSink {
+                open_calls: oc_f.clone(),
+            })
+        }),
+    )
+    .await
+    .unwrap();
+    let ctrl_addr = ep.control_addr();
+    let audio_addr = ep.audio_addr();
+    let stats = ep.sync_stats();
+
+    // 1. Sending OpenStream without Hello is rejected before audio device access.
+    {
+        let mut s = TcpStream::connect(ctrl_addr).await.unwrap();
+        write_frame(
+            &mut s,
+            &OratControlMsg::OpenStream {
+                stream_id: 1,
+                format: pcm_format(48_000, 24),
+                is_dsd: false,
+                is_dop: false,
+                play_at_ns: None,
+                is_group_slave: false,
+                jitter_target_ms: 40,
+                device_id: None,
+                mode: retrono_core::OutputMode::Exclusive,
+            },
+        )
+        .await
+        .unwrap();
+        let reply: Option<OratControlMsg> =
+            tokio::time::timeout(Duration::from_secs(2), read_frame(&mut s))
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(reply.is_none());
+    }
+
+    // 2. Wrong Hello token is rejected without HelloAck.
+    {
+        let mut s = TcpStream::connect(ctrl_addr).await.unwrap();
+        write_frame(
+            &mut s,
+            &OratControlMsg::Hello {
+                client_name: "Attacker".into(),
+                auth_token: Some("wrong".into()),
+            },
+        )
+        .await
+        .unwrap();
+        let reply: Option<OratControlMsg> =
+            tokio::time::timeout(Duration::from_secs(2), read_frame(&mut s))
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(reply.is_none());
+    }
+
+    // 3. OratOutputBackend with wrong token fails to open and never touches device.
+    let bad_addr = ctrl_addr.to_string();
+    let bad_open = tokio::task::spawn_blocking(move || {
+        let mut c = OratOutputBackend::connect_with_auth(
+            "ep-auth".into(),
+            "Auth Room".into(),
+            bad_addr,
+            Some("wrong".into()),
+        );
+        c.open(pcm_format(48_000, 24), &OutputConfig::default())
+    })
+    .await
+    .unwrap();
+    assert!(bad_open.is_err());
+    assert_eq!(open_calls.load(Ordering::SeqCst), 0);
+
+    // 4. UDP packet sent when no stream is active must be dropped.
+    let send_pkt = move |bind: &str, stream_id: u32| {
+        let pkt = OratAudioPacket {
+            flags: FLAG_PCM_I32,
+            channels: 2,
+            stream_id,
+            seq: 0,
+            frame_offset: 0,
+            payload: vec![0u8; 32],
+        };
+        let mut buf = Vec::new();
+        pkt.encode_into(&mut buf);
+        if let Ok(sock) = std::net::UdpSocket::bind(bind) {
+            let _ = sock.send_to(&buf, audio_addr);
+            true
+        } else {
+            false
+        }
+    };
+    assert!(send_pkt("127.0.0.1:0", 1));
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(stats.packets_received.load(Ordering::Relaxed), 0);
+
+    // 5. Authenticated client succeeds, rejects spoofed stream_id / IP UDP packets, accepts real audio.
+    let good_addr = ctrl_addr.to_string();
+    let stats_c = stats.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut c = OratOutputBackend::connect_with_auth(
+            "ep-auth".into(),
+            "Auth Room".into(),
+            good_addr,
+            Some("bridge-secret".into()),
+        );
+        let devices = c.list_devices().unwrap();
+        assert!(devices.iter().any(|d| d.id == "real-dac"));
+        c.open(pcm_format(48_000, 24), &OutputConfig::default())
+            .unwrap();
+
+        // Wrong stream_id packet dropped.
+        assert!(send_pkt("127.0.0.1:0", 999));
+        // Wrong source IP packet dropped (when OS allows binding 127.0.0.2).
+        let _ = send_pkt("127.0.0.2:0", 1);
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(
+            stats_c.packets_received.load(Ordering::Relaxed),
+            0,
+            "spoofed stream_id or peer IP packets must be dropped"
+        );
+
+        let samples = vec![1000i32; 256];
+        c.write_i32(&samples, 2).unwrap();
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(stats_c.packets_received.load(Ordering::Relaxed) >= 1);
+        c.close();
+    })
+    .await
+    .unwrap();
+    assert_eq!(open_calls.load(Ordering::SeqCst), 1);
+
+    ep.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn slimproto_mac_spoof_http_hijack_and_slowloris() {
+    let bind: IpAddr = "127.0.0.1".parse().unwrap();
+    let server = SlimProtoServer::start(bind, 0, 0, Arc::new(|| {})).unwrap();
+    let ctrl_addr = server.control_addr();
+    let http_addr = server.http_addr();
+
+    let send_helo = |mac: [u8; 6], name: &str| {
+        let mut payload = vec![12u8, 0u8];
+        payload.extend_from_slice(&mac);
+        payload.resize(36, 0);
+        payload.extend_from_slice(format!("Name={name},MaxSampleRate=192000,pcm").as_bytes());
+        let mut frame = Vec::with_capacity(8 + payload.len());
+        frame.extend_from_slice(b"HELO");
+        frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&payload);
+        frame
+    };
+
+    // 1. Register real player from 127.0.0.1.
+    let mac = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x02];
+    let mac_str = "aa:bb:cc:dd:ee:02";
+    let mut client = TcpStream::connect(ctrl_addr).await.unwrap();
+    client.write_all(&send_helo(mac, "Real Room")).await.unwrap();
+    client.flush().await.unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if server.endpoints().iter().any(|e| e.id == format!("slim:{mac_str}")) {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // 2. MAC spoofing attempt from 127.0.0.2 (when OS allows binding 127.0.0.2).
+    if let Ok(sock) = tokio::net::TcpSocket::new_v4() {
+        if sock.bind("127.0.0.2:0".parse().unwrap()).is_ok() {
+            if let Ok(mut spoofer) = sock.connect(ctrl_addr).await {
+                let _ = spoofer.write_all(&send_helo(mac, "Spoof Room")).await;
+                let mut buf = [0u8; 16];
+                let n = tokio::time::timeout(Duration::from_secs(2), spoofer.read(&mut buf))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(n, 0, "spoofed HELO must be disconnected");
+                let eps = server.endpoints();
+                assert!(
+                    eps.iter().any(|e| e.id == format!("slim:{mac_str}") && e.name == "Real Room"),
+                    "spoofed HELO must not overwrite real player"
+                );
+            }
+        }
+    }
+
+    // 3. Open PCM stream and verify HTTP hijack attempts fail with 403.
+    let mut backend = server.create_backend(mac_str).unwrap();
+    let pcm_samples: Vec<i32> = (0..256).map(|i| (i * 4099) << 8).collect();
+    let mut expected_bytes = Vec::with_capacity(pcm_samples.len() * 3);
+    for &s in &pcm_samples {
+        expected_bytes.extend_from_slice(&(s >> 8).to_le_bytes()[0..3]);
+    }
+    let expected_sha = sha256_bytes(&expected_bytes);
+    let pcm_c = pcm_samples.clone();
+
+    let writer = tokio::task::spawn_blocking(move || {
+        backend.open(pcm_format(44_100, 24), &OutputConfig::default()).unwrap();
+        backend.write_i32(&pcm_c, 2).unwrap();
+        std::thread::sleep(Duration::from_millis(120));
+        backend.drain();
+        backend.close();
+    });
+
+    let req_path = loop {
+        let mut len_buf = [0u8; 2];
+        client.read_exact(&mut len_buf).await.unwrap();
+        let flen = u16::from_be_bytes(len_buf) as usize;
+        let mut frame = vec![0u8; flen];
+        client.read_exact(&mut frame).await.unwrap();
+        if &frame[0..4] == b"strm" && frame[4] == b's' {
+            let http = String::from_utf8_lossy(&frame[28..]).to_string();
+            let first = http.lines().next().unwrap_or("");
+            break first.split_whitespace().nth(1).unwrap().to_string();
+        }
+    };
+
+    // Missing token -> 403.
+    let mut bad1 = TcpStream::connect(http_addr).await.unwrap();
+    bad1.write_all(format!("GET /stream/{mac_str}.pcm HTTP/1.0\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut r1 = Vec::new();
+    bad1.read_to_end(&mut r1).await.unwrap();
+    assert!(String::from_utf8_lossy(&r1).starts_with("HTTP/1.0 403"));
+
+    // Wrong token -> 403.
+    let mut bad2 = TcpStream::connect(http_addr).await.unwrap();
+    bad2.write_all(format!("GET /stream/{mac_str}/deadbeef.pcm HTTP/1.0\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut r2 = Vec::new();
+    bad2.read_to_end(&mut r2).await.unwrap();
+    assert!(String::from_utf8_lossy(&r2).starts_with("HTTP/1.0 403"));
+
+    // Valid token from wrong IP -> 403 (when OS allows binding 127.0.0.2).
+    if let Ok(sock) = tokio::net::TcpSocket::new_v4() {
+        if sock.bind("127.0.0.2:0".parse().unwrap()).is_ok() {
+            if let Ok(mut bad3) = sock.connect(http_addr).await {
+                bad3.write_all(format!("GET {req_path} HTTP/1.0\r\n\r\n").as_bytes())
+                    .await
+                    .unwrap();
+                let mut r3 = Vec::new();
+                bad3.read_to_end(&mut r3).await.unwrap();
+                assert!(String::from_utf8_lossy(&r3).starts_with("HTTP/1.0 403"));
+            }
+        }
+    }
+
+    // Valid token from matching peer IP -> 200 OK and bit-exact PCM.
+    let mut good_http = TcpStream::connect(http_addr).await.unwrap();
+    good_http
+        .write_all(format!("GET {req_path} HTTP/1.0\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut resp = Vec::new();
+    good_http.read_to_end(&mut resp).await.unwrap();
+    let header_end = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    assert_eq!(sha256_bytes(&resp[header_end..]), expected_sha);
+
+    let mut stmu = b"STMu".to_vec();
+    stmu.resize(53, 0);
+    client.write_all(b"STAT").await.unwrap();
+    client.write_all(&(stmu.len() as u32).to_be_bytes()).await.unwrap();
+    client.write_all(&stmu).await.unwrap();
+    client.flush().await.unwrap();
+    writer.await.unwrap();
+
+    // 4. Slowloris partial HTTP request and idle control HELO both time out at ~10s.
+    let http_slow = async {
+        let mut s = TcpStream::connect(http_addr).await.unwrap();
+        s.write_all(b"GET /stream/aa").await.unwrap();
+        let mut buf = [0u8; 32];
+        let n = tokio::time::timeout(Duration::from_secs(13), s.read(&mut buf))
+            .await
+            .expect("Slowloris HTTP connection did not time out")
+            .unwrap();
+        assert_eq!(n, 0);
+    };
+    let helo_slow = async {
+        let mut s = TcpStream::connect(ctrl_addr).await.unwrap();
+        let mut buf = [0u8; 32];
+        let n = tokio::time::timeout(Duration::from_secs(13), s.read(&mut buf))
+            .await
+            .expect("Idle SlimProto HELO connection did not time out")
+            .unwrap();
+        assert_eq!(n, 0);
+    };
+    tokio::join!(http_slow, helo_slow);
+}

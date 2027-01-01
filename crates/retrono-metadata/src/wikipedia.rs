@@ -24,10 +24,12 @@ impl WikipediaProvider {
         if offline_mode {
             return None;
         }
-        let slug = trimmed.replace(' ', "_");
+        let slug = crate::percent_encode_path_segment(&trimmed.replace(' ', "_"));
         let url = format!("https://en.wikipedia.org/api/rest_v1/page/summary/{slug}");
         let resp = self.client.get(&url).send().await.ok()?.error_for_status().ok()?;
-        let body = resp.text().await.ok()?;
+        let body = crate::read_response_text_limited(resp, crate::MAX_METADATA_BODY_BYTES)
+            .await
+            .ok()?;
         let val: Value = serde_json::from_str(&body).ok()?;
         let extract = val.get("extract").and_then(Value::as_str)?.trim().to_string();
         if extract.is_empty() {

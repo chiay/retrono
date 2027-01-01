@@ -1,11 +1,18 @@
-use crate::framing::{read_frame, write_frame};
-use crate::orat::protocol::OratRemoteMsg;
+use crate::framing::{
+    MAX_COMMAND_FRAME_LEN, read_frame_limited, read_frame_with_timeout, write_frame,
+};
+use crate::orat::protocol::{OratRemoteMsg, constant_time_eq};
 use retrono_core::{CoreCommand, CoreError, CoreEvent, CoreResult};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast;
+
+const MAX_REMOTE_CLIENTS: usize = 32;
+const REMOTE_HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+const REMOTE_HELLO_MAX_LEN: usize = 64 * 1024;
 
 pub struct OratRemoteServer {
     addr: SocketAddr,
@@ -22,6 +29,24 @@ impl OratRemoteServer {
         initial_events: Arc<dyn Fn() -> Vec<CoreEvent> + Send + Sync>,
         resync_events: Arc<dyn Fn() -> Vec<CoreEvent> + Send + Sync>,
     ) -> CoreResult<Self> {
+        Self::start_with_auth(
+            bind_addr,
+            cmd_tx,
+            evt_tx,
+            initial_events,
+            resync_events,
+            None,
+        )
+    }
+
+    pub fn start_with_auth(
+        bind_addr: SocketAddr,
+        cmd_tx: flume::Sender<CoreCommand>,
+        evt_tx: broadcast::Sender<CoreEvent>,
+        initial_events: Arc<dyn Fn() -> Vec<CoreEvent> + Send + Sync>,
+        resync_events: Arc<dyn Fn() -> Vec<CoreEvent> + Send + Sync>,
+        auth_token: Option<String>,
+    ) -> CoreResult<Self> {
         let std_listener = std::net::TcpListener::bind(bind_addr)?;
         std_listener.set_nonblocking(true)?;
         let addr = std_listener.local_addr()?;
@@ -29,6 +54,7 @@ impl OratRemoteServer {
 
         let connected = Arc::new(AtomicUsize::new(0));
         let shutdown = Arc::new(AtomicBool::new(false));
+        let auth_token = auth_token.map(Arc::new);
         let conn_c = connected.clone();
         let stop_c = shutdown.clone();
 
@@ -39,19 +65,48 @@ impl OratRemoteServer {
                 }
                 match listener.accept().await {
                     Ok((stream, _)) => {
+                        let acquired = loop {
+                            let cur = conn_c.load(Ordering::Acquire);
+                            if cur >= MAX_REMOTE_CLIENTS {
+                                break false;
+                            }
+                            if conn_c
+                                .compare_exchange_weak(
+                                    cur,
+                                    cur + 1,
+                                    Ordering::AcqRel,
+                                    Ordering::Acquire,
+                                )
+                                .is_ok()
+                            {
+                                break true;
+                            }
+                        };
+                        if !acquired {
+                            drop(stream);
+                            continue;
+                        }
                         let c_tx = cmd_tx.clone();
-                        let e_rx = evt_tx.subscribe();
-                        let init = (initial_events)();
+                        let e_tx = evt_tx.clone();
+                        let init_fn = initial_events.clone();
                         let resync_fn = resync_events.clone();
+                        let token_c = auth_token.clone();
                         let cnt = conn_c.clone();
-                        cnt.fetch_add(1, Ordering::Relaxed);
                         tokio::spawn(async move {
-                            let _ = handle_remote_client(stream, c_tx, e_rx, init, resync_fn).await;
-                            cnt.fetch_sub(1, Ordering::Relaxed);
+                            let _ = handle_remote_client(
+                                stream,
+                                c_tx,
+                                e_tx,
+                                init_fn,
+                                resync_fn,
+                                token_c,
+                            )
+                            .await;
+                            cnt.fetch_sub(1, Ordering::Release);
                         });
                     }
                     Err(_) => {
-                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        tokio::time::sleep(Duration::from_millis(50)).await;
                     }
                 }
             }
@@ -90,14 +145,33 @@ impl Drop for OratRemoteServer {
 async fn handle_remote_client(
     stream: TcpStream,
     cmd_tx: flume::Sender<CoreCommand>,
-    mut evt_rx: broadcast::Receiver<CoreEvent>,
-    initial_events: Vec<CoreEvent>,
+    evt_tx: broadcast::Sender<CoreEvent>,
+    initial_events: Arc<dyn Fn() -> Vec<CoreEvent> + Send + Sync>,
     resync_events: Arc<dyn Fn() -> Vec<CoreEvent> + Send + Sync>,
+    auth_token: Option<Arc<String>>,
 ) -> CoreResult<()> {
     let _ = stream.set_nodelay(true);
     let (mut reader, mut writer) = stream.into_split();
 
-    for ev in initial_events {
+    if let Some(expected) = auth_token {
+        let hello = read_frame_with_timeout::<_, OratRemoteMsg>(
+            &mut reader,
+            REMOTE_HELLO_MAX_LEN,
+            REMOTE_HELLO_TIMEOUT,
+        )
+        .await;
+        match hello {
+            Ok(Some(OratRemoteMsg::ClientHello {
+                auth_token: Some(ref provided),
+                ..
+            })) if constant_time_eq(provided.as_bytes(), expected.as_bytes()) => {}
+            _ => return Ok(()),
+        }
+    }
+
+    let mut evt_rx = evt_tx.subscribe();
+    let init = (initial_events)();
+    for ev in init {
         write_frame(&mut writer, &OratRemoteMsg::Event(ev)).await?;
     }
 
@@ -127,7 +201,9 @@ async fn handle_remote_client(
         }
     });
 
-    while let Ok(Some(msg)) = read_frame::<_, OratRemoteMsg>(&mut reader).await {
+    while let Ok(Some(msg)) =
+        read_frame_limited::<_, OratRemoteMsg>(&mut reader, MAX_COMMAND_FRAME_LEN).await
+    {
         match msg {
             OratRemoteMsg::Command(cmd) => {
                 if cmd_tx.send(cmd).is_err() {
@@ -145,6 +221,14 @@ async fn handle_remote_client(
 /// Connect a `--remote` desktop client to a headless `retrono-server` over ORAT TCP control.
 pub fn connect_remote(
     addr: &str,
+) -> CoreResult<(flume::Sender<CoreCommand>, flume::Receiver<CoreEvent>)> {
+    connect_remote_with_auth(addr, None)
+}
+
+/// Connect a `--remote` desktop client with an optional authentication token.
+pub fn connect_remote_with_auth(
+    addr: &str,
+    auth_token: Option<String>,
 ) -> CoreResult<(flume::Sender<CoreCommand>, flume::Receiver<CoreEvent>)> {
     let addr = addr.to_string();
     let (cmd_tx, cmd_rx) = flume::unbounded::<CoreCommand>();
@@ -170,13 +254,18 @@ pub fn connect_remote(
                     return;
                 };
                 let (mut reader, mut writer) = stream.into_split();
-                let _ = write_frame(
+                if write_frame(
                     &mut writer,
                     &OratRemoteMsg::ClientHello {
                         client_name: "Retrono Desktop".into(),
+                        auth_token,
                     },
                 )
-                .await;
+                .await
+                .is_err()
+                {
+                    return;
+                }
 
                 let writer_task = tokio::spawn(async move {
                     while let Ok(cmd) = cmd_rx.recv_async().await {
@@ -189,7 +278,10 @@ pub fn connect_remote(
                     }
                 });
 
-                while let Ok(Some(msg)) = read_frame::<_, OratRemoteMsg>(&mut reader).await {
+                while let Ok(Some(msg)) =
+                    read_frame_limited::<_, OratRemoteMsg>(&mut reader, crate::framing::MAX_FRAME_LEN)
+                        .await
+                {
                     if let OratRemoteMsg::Event(ev) = msg {
                         if evt_tx.send(ev).is_err() {
                             break;

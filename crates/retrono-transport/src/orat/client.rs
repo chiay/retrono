@@ -1,4 +1,7 @@
-use crate::framing::{read_frame, read_frame_sync, write_frame, write_frame_sync};
+use crate::framing::{
+    MAX_CONTROL_FRAME_LEN, read_frame_limited, read_frame_sync_limited, read_frame_with_timeout,
+    write_frame, write_frame_sync,
+};
 use crate::orat::clock::{ClockSyncEstimator, monotonic_ns};
 use crate::orat::protocol::{
     FLAG_DOP, FLAG_DSD, FLAG_PCM_I32, FLAG_RETX, ORAT_MAX_PAYLOAD, OratAudioPacket, OratControlMsg,
@@ -40,6 +43,7 @@ pub struct OratOutputBackend {
     endpoint_id: String,
     endpoint_name: String,
     control_addr: String,
+    auth_token: Option<String>,
     audio_port_hint: u16,
     shared_play_at_ns: Option<Arc<AtomicU64>>,
     is_group_slave: bool,
@@ -62,10 +66,24 @@ pub struct OratOutputBackend {
 
 impl OratOutputBackend {
     pub fn new(endpoint_id: String, endpoint_name: String, control_addr: String) -> Self {
+        Self::connect_with_auth(endpoint_id, endpoint_name, control_addr, None)
+    }
+
+    pub fn connect(endpoint_id: String, endpoint_name: String, control_addr: String) -> Self {
+        Self::connect_with_auth(endpoint_id, endpoint_name, control_addr, None)
+    }
+
+    pub fn connect_with_auth(
+        endpoint_id: String,
+        endpoint_name: String,
+        control_addr: String,
+        auth_token: Option<String>,
+    ) -> Self {
         Self {
             endpoint_id,
             endpoint_name,
             control_addr,
+            auth_token,
             audio_port_hint: 0,
             shared_play_at_ns: None,
             is_group_slave: false,
@@ -100,6 +118,11 @@ impl OratOutputBackend {
     pub fn with_group_sync(mut self, play_at_ns: Arc<AtomicU64>, is_group_slave: bool) -> Self {
         self.shared_play_at_ns = Some(play_at_ns);
         self.is_group_slave = is_group_slave;
+        self
+    }
+
+    pub fn with_auth_token(mut self, auth_token: Option<String>) -> Self {
+        self.auth_token = auth_token;
         self
     }
 
@@ -191,6 +214,7 @@ impl OutputBackend for OratOutputBackend {
                         &mut tcp,
                         &OratControlMsg::Hello {
                             client_name: "Retrono Core".into(),
+                            auth_token: self.auth_token.clone(),
                         },
                     )
                     .is_ok()
@@ -199,7 +223,10 @@ impl OutputBackend for OratOutputBackend {
                             mut devices,
                             active_device_id,
                             ..
-                        })) = read_frame_sync::<_, OratControlMsg>(&mut tcp)
+                        })) = read_frame_sync_limited::<_, OratControlMsg>(
+                            &mut tcp,
+                            MAX_CONTROL_FRAME_LEN,
+                        )
                         {
                             if !devices.is_empty() {
                                 if let Some(active) = active_device_id.as_deref() {
@@ -280,6 +307,7 @@ impl OutputBackend for OratOutputBackend {
         let is_dop = self.is_dop;
         self.is_dsd = is_dsd;
         let audio_port_hint = self.audio_port_hint;
+        let auth_token = self.auth_token.clone();
 
         let worker = std::thread::Builder::new()
             .name("orat-ctrl".into())
@@ -304,6 +332,7 @@ impl OutputBackend for OratOutputBackend {
                         &mut tcp,
                         &OratControlMsg::Hello {
                             client_name: "Retrono Core".into(),
+                            auth_token,
                         },
                     )
                     .await
@@ -312,10 +341,22 @@ impl OutputBackend for OratOutputBackend {
                         let _ = open_ack_tx.send(Err(CoreError::Backend("ORAT Hello failed".into())));
                         return;
                     }
-                    let ack_audio_port = match read_frame::<_, OratControlMsg>(&mut tcp).await {
+                    let ack_audio_port = match read_frame_with_timeout::<_, OratControlMsg>(
+                        &mut tcp,
+                        MAX_CONTROL_FRAME_LEN,
+                        Duration::from_secs(3),
+                    )
+                    .await
+                    {
                         Ok(Some(OratControlMsg::HelloAck { audio_port, .. })) => audio_port,
-                        _ => audio_port_hint,
+                        _ => {
+                            let _ = open_ack_tx.send(Err(CoreError::Backend(
+                                "ORAT HelloAck failed or authentication rejected".into(),
+                            )));
+                            return;
+                        }
                     };
+                    let _ = audio_port_hint;
                     let udp_target = SocketAddr::new(peer_ip, ack_audio_port);
 
                     let (mut reader, mut writer) = tcp.into_split();
@@ -332,7 +373,12 @@ impl OutputBackend for OratOutputBackend {
                     ping_seq = ping_seq.wrapping_add(1);
                     let _ = write_frame(&mut writer, &init_ping).await;
                     if let Ok(Some(OratControlMsg::ClockPong { t1_ns, t2_ns, t3_ns, .. })) =
-                        read_frame::<_, OratControlMsg>(&mut reader).await
+                        read_frame_with_timeout::<_, OratControlMsg>(
+                            &mut reader,
+                            MAX_CONTROL_FRAME_LEN,
+                            Duration::from_secs(3),
+                        )
+                        .await
                     {
                         clock.record(t1_ns, t2_ns, t3_ns, monotonic_ns());
                         shared.offset_ns.store(clock.offset_ns(), Ordering::Relaxed);
@@ -359,7 +405,13 @@ impl OutputBackend for OratOutputBackend {
 
                     let (in_tx, mut in_rx) = mpsc::channel::<OratControlMsg>(128);
                     let reader_task = tokio::spawn(async move {
-                        while let Ok(Some(msg)) = read_frame::<_, OratControlMsg>(&mut reader).await {
+                        while let Ok(Some(msg)) =
+                            read_frame_limited::<_, OratControlMsg>(
+                                &mut reader,
+                                MAX_CONTROL_FRAME_LEN,
+                            )
+                            .await
+                        {
                             if in_tx.send(msg).await.is_err() {
                                 break;
                             }

@@ -19,7 +19,8 @@ impl CoverArtProvider {
         if offline_mode || release_mbid.trim().is_empty() {
             return None;
         }
-        let url = format!("https://coverartarchive.org/release/{release_mbid}/front-500");
+        let encoded_mbid = crate::percent_encode_path_segment(release_mbid.trim());
+        let url = format!("https://coverartarchive.org/release/{encoded_mbid}/front-500");
         let resp = self.client.head(&url).send().await.ok()?;
         if resp.status().is_success() {
             let final_url = resp.url().to_string();

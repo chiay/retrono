@@ -5,6 +5,10 @@ use std::path::PathBuf;
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mut cfg = ServerConfig::default();
+    cfg.auth_token = std::env::var("RETRONO_AUTH_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let mut explicit_dir: Option<PathBuf> = None;
     let mut force_portable = false;
 
@@ -19,6 +23,18 @@ async fn main() {
             "--bind" if i + 1 < args.len() => {
                 if let Ok(ip) = args[i + 1].parse() {
                     cfg.bind_ip = ip;
+                }
+                i += 1;
+            }
+            "--auth-token" if i + 1 < args.len() => {
+                let tok = args[i + 1].trim().to_string();
+                cfg.auth_token = (!tok.is_empty()).then_some(tok);
+                i += 1;
+            }
+            "--allowed-origin" if i + 1 < args.len() => {
+                let origin = args[i + 1].trim().to_string();
+                if !origin.is_empty() {
+                    cfg.allowed_origins.push(origin);
                 }
                 i += 1;
             }

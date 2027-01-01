@@ -18,6 +18,53 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use wikipedia::WikipediaProvider;
 
+pub(crate) const MAX_METADATA_BODY_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_RADIO_BROWSER_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+/// RFC 3986 path-segment percent-encoding (unreserved: `A-Z`, `a-z`, `0-9`, `-`, `.`, `_`, `~`).
+pub fn percent_encode_path_segment(segment: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(segment.len());
+    for &b in segment.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0F) as usize] as char);
+        }
+    }
+    out
+}
+
+/// Reads an HTTP response body as UTF-8 text while enforcing a strict byte cap.
+/// Checks `content_length()` upfront and streams chunks so oversized or chunked
+/// responses cannot exhaust memory.
+pub async fn read_response_text_limited(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<String, String> {
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes as u64 {
+            return Err(format!(
+                "response content-length {len} exceeds limit of {max_bytes} bytes"
+            ));
+        }
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("response stream error: {e}"))?
+    {
+        if chunk.len() > max_bytes.saturating_sub(buf.len()) {
+            return Err(format!("response body exceeds limit of {max_bytes} bytes"));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    String::from_utf8(buf).map_err(|e| format!("response body is not valid UTF-8: {e}"))
+}
+
 #[derive(Clone)]
 pub struct Enricher {
     db: SqliteStore,
@@ -203,5 +250,93 @@ mod tests {
         let (dur, fp) = res.unwrap();
         assert!(dur >= 3);
         assert!(!fp.is_empty());
+    }
+
+    #[test]
+    fn percent_encode_path_segment_encodes_reserved_and_unicode() {
+        assert_eq!(percent_encode_path_segment("Az09-._~"), "Az09-._~");
+        assert_eq!(
+            percent_encode_path_segment("a/b?c#d%e f"),
+            "a%2Fb%3Fc%23d%25e%20f"
+        );
+        assert_eq!(percent_encode_path_segment("../admin"), "..%2Fadmin");
+        assert_eq!(percent_encode_path_segment("Caf\u{00E9}"), "Caf%C3%A9");
+        assert_eq!(
+            percent_encode_path_segment("\u{65E5}\u{672C}\u{8A9E}"),
+            "%E6%97%A5%E6%9C%AC%E8%AA%9E"
+        );
+        assert_eq!(
+            percent_encode_path_segment("+:&=[]"),
+            "%2B%3A%26%3D%5B%5D"
+        );
+    }
+
+    async fn serve_raw_http_once(raw_response: Vec<u8>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 1024];
+                let _ = sock.read(&mut req_buf).await;
+                let _ = sock.write_all(&raw_response).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        format!("http://{addr}/test")
+    }
+
+    #[tokio::test]
+    async fn read_response_text_limited_enforces_content_length_and_streaming_caps() {
+        let client = reqwest::Client::new();
+
+        // Exact Content-Length at cap succeeds.
+        let url = serve_raw_http_once(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello".to_vec(),
+        )
+        .await;
+        let resp = client.get(&url).send().await.unwrap();
+        assert_eq!(read_response_text_limited(resp, 5).await.unwrap(), "hello");
+
+        // Content-Length over cap fails upfront.
+        let url = serve_raw_http_once(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\nConnection: close\r\n\r\n01234567890123456789"
+                .to_vec(),
+        )
+        .await;
+        let resp = client.get(&url).send().await.unwrap();
+        let err = read_response_text_limited(resp, 10).await.unwrap_err();
+        assert!(err.contains("exceeds limit"), "unexpected err: {err}");
+
+        // Chunked response (no Content-Length) within cap succeeds.
+        let url = serve_raw_http_once(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n5\r\nworld\r\n0\r\n\r\n"
+                .to_vec(),
+        )
+        .await;
+        let resp = client.get(&url).send().await.unwrap();
+        assert_eq!(
+            read_response_text_limited(resp, 10).await.unwrap(),
+            "helloworld"
+        );
+
+        // Chunked response (no Content-Length) exceeding cap fails while streaming.
+        let url = serve_raw_http_once(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n6\r\nabcdef\r\n6\r\nghijkl\r\n0\r\n\r\n"
+                .to_vec(),
+        )
+        .await;
+        let resp = client.get(&url).send().await.unwrap();
+        let err = read_response_text_limited(resp, 10).await.unwrap_err();
+        assert!(err.contains("exceeds limit"), "unexpected err: {err}");
+
+        // Invalid UTF-8 within cap fails cleanly.
+        let mut bad_utf8 =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n".to_vec();
+        bad_utf8.extend_from_slice(&[0xFF, 0xFE]);
+        let url = serve_raw_http_once(bad_utf8).await;
+        let resp = client.get(&url).send().await.unwrap();
+        let err = read_response_text_limited(resp, 10).await.unwrap_err();
+        assert!(err.contains("not valid UTF-8"), "unexpected err: {err}");
     }
 }

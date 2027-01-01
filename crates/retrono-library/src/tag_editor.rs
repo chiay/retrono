@@ -3,6 +3,60 @@ use lofty::file::TaggedFileExt;
 use lofty::probe::Probe;
 use lofty::tag::{Accessor, ItemKey, Tag, TagExt};
 use retrono_core::{CoreError, CoreResult, TrackTagEdit};
+use std::path::{Path, PathBuf};
+
+/// Verifies that `edit_path` canonicalizes to the exact canonical DB track path
+/// and resides within at least one canonicalized configured storage root.
+pub fn validate_tag_edit_path(
+    edit_path: &Path,
+    expected_db_path: &Path,
+    storage_roots: &[PathBuf],
+) -> CoreResult<PathBuf> {
+    let canon_expected = std::fs::canonicalize(expected_db_path).map_err(|e| {
+        CoreError::Unsupported(format!(
+            "cannot resolve track path '{}': {e}",
+            expected_db_path.display()
+        ))
+    })?;
+    let canon_edit = std::fs::canonicalize(edit_path).map_err(|e| {
+        CoreError::Unsupported(format!(
+            "cannot resolve tag edit path '{}': {e}",
+            edit_path.display()
+        ))
+    })?;
+    if canon_edit != canon_expected {
+        return Err(CoreError::Unsupported(
+            "tag edit path does not match the database track path".into(),
+        ));
+    }
+    let in_root = storage_roots.iter().any(|r| {
+        std::fs::canonicalize(r).is_ok_and(|canon_root| canon_edit.starts_with(&canon_root))
+    });
+    if !in_root {
+        return Err(CoreError::Unsupported(
+            "tag edit path is outside configured storage roots".into(),
+        ));
+    }
+    if !std::fs::metadata(&canon_edit).is_ok_and(|m| m.is_file()) {
+        return Err(CoreError::Unsupported(
+            "tag edit target is not a regular file".into(),
+        ));
+    }
+    Ok(canon_edit)
+}
+
+/// Validates `edit.path` against the authoritative DB path and configured storage roots
+/// before writing tags to disk.
+pub fn write_tags_to_file_checked(
+    edit: &TrackTagEdit,
+    expected_db_path: &Path,
+    storage_roots: &[PathBuf],
+) -> CoreResult<()> {
+    let canon_path = validate_tag_edit_path(&edit.path, expected_db_path, storage_roots)?;
+    let mut checked = edit.clone();
+    checked.path = canon_path;
+    write_tags_to_file(&checked)
+}
 
 pub fn write_tags_to_file(edit: &TrackTagEdit) -> CoreResult<()> {
     let mut tagged = Probe::open(&edit.path)
@@ -121,5 +175,33 @@ mod tests {
         assert_eq!(tag.disk(), Some(1));
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn validate_tag_edit_path_rejects_mismatch_and_outside_roots() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let base = std::env::temp_dir().join(format!("retrono_tag_sec_{nanos}"));
+        let root = base.join("music");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let track_a = root.join("a.wav");
+        let track_b = root.join("b.wav");
+        let outside_file = outside.join("c.wav");
+        write_minimal_wav(&track_a);
+        write_minimal_wav(&track_b);
+        write_minimal_wav(&outside_file);
+
+        // Exact match inside configured root succeeds.
+        assert!(validate_tag_edit_path(&track_a, &track_a, &[root.clone()]).is_ok());
+
+        // Mismatch between edit.path and expected DB path rejected.
+        assert!(validate_tag_edit_path(&track_b, &track_a, &[root.clone()]).is_err());
+
+        // File outside configured roots rejected even if matching expected DB path.
+        assert!(validate_tag_edit_path(&outside_file, &outside_file, &[root.clone()]).is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

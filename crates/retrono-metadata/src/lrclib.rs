@@ -46,7 +46,9 @@ impl LrclibProvider {
             .ok()?
             .error_for_status()
             .ok()?;
-        let body = resp.text().await.ok()?;
+        let body = crate::read_response_text_limited(resp, crate::MAX_METADATA_BODY_BYTES)
+            .await
+            .ok()?;
         let _ = self
             .db
             .set_metadata_cache(key, self.id().into(), body.clone());

@@ -1,7 +1,9 @@
 use crate::discovery::MdnsHandle;
-use crate::framing::{read_frame, write_frame};
+use crate::framing::{
+    MAX_CONTROL_FRAME_LEN, read_frame_limited, read_frame_with_timeout, write_frame,
+};
 use crate::orat::clock::{DriftCompensator, monotonic_ns};
-use crate::orat::protocol::{OratAudioPacket, OratControlMsg};
+use crate::orat::protocol::{OratAudioPacket, OratControlMsg, constant_time_eq};
 use retrono_audio::BackendFactory;
 use retrono_core::{
     AudioFormat, CoreError, CoreResult, EndpointCapabilities, OutputBackend, OutputConfig,
@@ -9,9 +11,9 @@ use retrono_core::{
 };
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::mpsc;
@@ -23,6 +25,7 @@ const EP_CONSUME_DSD: usize = 16_384;
 const NACK_RETRY_NS: u64 = 20_000_000;
 const NACK_MAX_RETRIES: u32 = 15;
 const DRAIN_GRACE_MS: u64 = 400;
+const ENDPOINT_HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone)]
 pub struct OratEndpointConfig {
@@ -36,6 +39,7 @@ pub struct OratEndpointConfig {
     pub max_jitter_packets: usize,
     pub device_id: Option<String>,
     pub output_mode: OutputMode,
+    pub auth_token: Option<String>,
 }
 
 impl Default for OratEndpointConfig {
@@ -43,16 +47,36 @@ impl Default for OratEndpointConfig {
         Self {
             id: "orat-bridge-1".into(),
             name: "Retrono Bridge".into(),
-            control_bind: "0.0.0.0:9410".parse().unwrap(),
-            audio_bind: "0.0.0.0:9411".parse().unwrap(),
+            control_bind: "127.0.0.1:9410".parse().unwrap(),
+            audio_bind: "127.0.0.1:9411".parse().unwrap(),
             clock_priority: 50,
             enable_mdns: true,
             jitter_target_ms: 80,
             max_jitter_packets: 512,
             device_id: None,
             output_mode: OutputMode::Exclusive,
+            auth_token: None,
         }
     }
+}
+
+pub fn validate_volume(volume: f32) -> Option<f32> {
+    if volume.is_finite() && (0.0..=1.0).contains(&volume) {
+        Some(volume)
+    } else {
+        None
+    }
+}
+
+fn is_authorized_udp_packet(
+    active_peer: Option<(IpAddr, u32)>,
+    client_ip: IpAddr,
+    src_ip: IpAddr,
+    pkt_stream_id: u32,
+) -> bool {
+    let client_ip = client_ip.to_canonical();
+    let src_ip = src_ip.to_canonical();
+    active_peer == Some((client_ip, pkt_stream_id)) && src_ip == client_ip
 }
 
 pub fn resolve_endpoint_device(requested: Option<&str>, configured: Option<&str>) -> Option<String> {
@@ -110,6 +134,7 @@ impl OratEndpointServer {
 
         let stats = Arc::new(EndpointSyncStats::default());
         let shutdown = Arc::new(AtomicBool::new(false));
+        let active_udp_peer: Arc<Mutex<Option<(IpAddr, u32)>>> = Arc::new(Mutex::new(None));
         let stop_flag = shutdown.clone();
         let stats_c = stats.clone();
 
@@ -120,7 +145,7 @@ impl OratEndpointServer {
                 }
                 tokio::select! {
                     res = tcp.accept() => {
-                        let Ok((stream, _peer)) = res else {
+                        let Ok((stream, peer)) = res else {
                             continue;
                         };
                         let cfg_c = cfg.clone();
@@ -128,8 +153,9 @@ impl OratEndpointServer {
                         let bf = backend_factory.clone();
                         let st = stats_c.clone();
                         let sf = stop_flag.clone();
+                        let aup = active_udp_peer.clone();
                         tokio::spawn(async move {
-                            let _ = handle_client(stream, udp_c, cfg_c, bf, st, sf).await;
+                            let _ = handle_client(stream, peer.ip(), udp_c, cfg_c, bf, st, sf, aup).await;
                         });
                     }
                     _ = tokio::time::sleep(Duration::from_millis(100)) => {}
@@ -661,19 +687,74 @@ impl ActiveStream {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_client(
     stream: TcpStream,
+    peer_ip: IpAddr,
     udp: Arc<UdpSocket>,
     cfg: OratEndpointConfig,
     backend_factory: BackendFactory,
     stats: Arc<EndpointSyncStats>,
     shutdown: Arc<AtomicBool>,
+    active_udp_peer: Arc<Mutex<Option<(IpAddr, u32)>>>,
 ) -> CoreResult<()> {
     let _ = stream.set_nodelay(true);
+    let client_ip = peer_ip.to_canonical();
     let (mut reader, mut writer) = stream.into_split();
+
+    let caps = EndpointCapabilities {
+        max_sample_rate: 384_000,
+        max_bit_depth: 32,
+        supports_native_dsd: true,
+        supports_dop: true,
+        supports_hardware_volume: false,
+        hardware_delay_ms: 0,
+        clock_priority: cfg.clock_priority,
+    };
+
+    // Require Hello as the very first message before allowing any control command or device access.
+    let hello = read_frame_with_timeout::<_, OratControlMsg>(
+        &mut reader,
+        MAX_CONTROL_FRAME_LEN,
+        ENDPOINT_HELLO_TIMEOUT,
+    )
+    .await;
+    let provided_token = match hello {
+        Ok(Some(OratControlMsg::Hello { auth_token, .. })) => auth_token,
+        _ => return Ok(()),
+    };
+    if let Some(ref expected) = cfg.auth_token {
+        let valid = provided_token
+            .as_deref()
+            .is_some_and(|p| constant_time_eq(p.as_bytes(), expected.as_bytes()));
+        if !valid {
+            return Ok(());
+        }
+    }
+
+    let devices = (backend_factory)().list_devices().unwrap_or_default();
+    if write_frame(
+        &mut writer,
+        &OratControlMsg::HelloAck {
+            endpoint_id: cfg.id.clone(),
+            endpoint_name: cfg.name.clone(),
+            audio_port: udp.local_addr()?.port(),
+            capabilities: caps.clone(),
+            devices,
+            active_device_id: cfg.device_id.clone(),
+        },
+    )
+    .await
+    .is_err()
+    {
+        return Ok(());
+    }
+
     let (in_tx, mut in_rx) = mpsc::channel::<OratControlMsg>(128);
     let reader_task = tokio::spawn(async move {
-        while let Ok(Some(msg)) = read_frame::<_, OratControlMsg>(&mut reader).await {
+        while let Ok(Some(msg)) =
+            read_frame_limited::<_, OratControlMsg>(&mut reader, MAX_CONTROL_FRAME_LEN).await
+        {
             if in_tx.send(msg).await.is_err() {
                 break;
             }
@@ -693,15 +774,6 @@ async fn handle_client(
     let mut udp_buf = vec![0u8; 2048];
     let mut tick = tokio::time::interval(Duration::from_millis(2));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let caps = EndpointCapabilities {
-        max_sample_rate: 384_000,
-        max_bit_depth: 32,
-        supports_native_dsd: true,
-        supports_dop: true,
-        supports_hardware_volume: false,
-        hardware_delay_ms: 0,
-        clock_priority: cfg.clock_priority,
-    };
 
     loop {
         if shutdown.load(Ordering::Acquire) {
@@ -746,6 +818,10 @@ async fn handle_client(
                         mode,
                     } => {
                         if let Some(mut prev) = active.take() {
+                            let mut guard = active_udp_peer.lock().unwrap();
+                            if *guard == Some((client_ip, prev.stream_id)) {
+                                *guard = None;
+                            }
                             prev.audio_out.close_immediate();
                         }
                         let mut backend = (backend_factory)();
@@ -812,6 +888,7 @@ async fn handle_client(
                                     drain_wait: None,
                                     drain_started: false,
                                 });
+                                *active_udp_peer.lock().unwrap() = Some((client_ip, stream_id));
                                 let _ = ctrl_tx.send(OratControlMsg::StreamOpened {
                                     stream_id,
                                     audio_port: udp.local_addr()?.port(),
@@ -848,8 +925,19 @@ async fn handle_client(
                             let _ = s.drain_ready(&stats);
                         }
                     }
+                    OratControlMsg::SetVolume { volume, muted } => {
+                        if let Some(validated) = validate_volume(volume) {
+                            let _ = (validated, muted);
+                        }
+                    }
                     OratControlMsg::CloseStream { .. } => {
                         if let Some(mut s) = active.take() {
+                            {
+                                let mut guard = active_udp_peer.lock().unwrap();
+                                if *guard == Some((client_ip, s.stream_id)) {
+                                    *guard = None;
+                                }
+                            }
                             s.started_playout = true;
                             s.play_at_ns = None;
                             let _ = s.drain_ready(&stats);
@@ -866,35 +954,41 @@ async fn handle_client(
                 }
             }
             udp_res = udp.recv_from(&mut udp_buf) => {
-                let Ok((n, _src)) = udp_res else {
+                let Ok((n, src)) = udp_res else {
                     continue;
                 };
                 if let Some(pkt) = OratAudioPacket::decode(&udp_buf[..n]) {
+                    let Some(s) = active.as_mut() else {
+                        continue;
+                    };
+                    let authorized_peer = *active_udp_peer.lock().unwrap();
+                    if !is_authorized_udp_packet(authorized_peer, client_ip, src.ip(), pkt.stream_id)
+                        || pkt.stream_id != s.stream_id
+                    {
+                        continue;
+                    }
                     stats.packets_received.fetch_add(1, Ordering::Relaxed);
-                    if let Some(s) = active.as_mut() {
-                        if pkt.stream_id == s.stream_id
-                            && pkt.seq >= s.next_seq
-                            && s.reorder.len() < cfg.max_jitter_packets
-                            && !s.reorder.contains_key(&pkt.seq)
-                        {
-                            let ch = s.format.channels.max(1) as u64;
-                            let frames = if pkt.is_dsd() {
-                                pkt.payload.len() as u64 / (ch * 2)
-                            } else {
-                                pkt.payload.len() as u64 / (ch * 4)
-                            };
-                            s.buffered_frames += frames;
-                            s.reorder.insert(pkt.seq, pkt);
-                            let missing = s.drain_ready(&stats);
-                            if !missing.is_empty() {
-                                stats.nacks_sent.fetch_add(missing.len() as u64, Ordering::Relaxed);
-                                let _ = ctrl_tx.try_send(OratControlMsg::Nack {
-                                    stream_id: s.stream_id,
-                                    missing_seqs: missing,
-                                });
-                            }
-                            let _ = s.is_dsd;
+                    if pkt.seq >= s.next_seq
+                        && s.reorder.len() < cfg.max_jitter_packets
+                        && !s.reorder.contains_key(&pkt.seq)
+                    {
+                        let ch = s.format.channels.max(1) as u64;
+                        let frames = if pkt.is_dsd() {
+                            pkt.payload.len() as u64 / (ch * 2)
+                        } else {
+                            pkt.payload.len() as u64 / (ch * 4)
+                        };
+                        s.buffered_frames += frames;
+                        s.reorder.insert(pkt.seq, pkt);
+                        let missing = s.drain_ready(&stats);
+                        if !missing.is_empty() {
+                            stats.nacks_sent.fetch_add(missing.len() as u64, Ordering::Relaxed);
+                            let _ = ctrl_tx.try_send(OratControlMsg::Nack {
+                                stream_id: s.stream_id,
+                                missing_seqs: missing,
+                            });
                         }
+                        let _ = s.is_dsd;
                     }
                 }
             }
@@ -948,6 +1042,11 @@ async fn handle_client(
     }
 
     if let Some(mut s) = active.take() {
+        let mut guard = active_udp_peer.lock().unwrap();
+        if *guard == Some((client_ip, s.stream_id)) {
+            *guard = None;
+        }
+        drop(guard);
         s.audio_out.close_immediate();
     }
     reader_task.abort();
@@ -1072,5 +1171,37 @@ mod tests {
         let _ = s.drain_ready(&stats);
         assert!(s.pending_drift.is_empty(), "pending_drift should flush once ring frees");
         s.audio_out.close_immediate();
+    }
+
+    #[test]
+    fn default_endpoint_binds_loopback_without_auth() {
+        let cfg = OratEndpointConfig::default();
+        assert!(cfg.control_bind.ip().is_loopback());
+        assert!(cfg.audio_bind.ip().is_loopback());
+        assert!(cfg.auth_token.is_none());
+    }
+
+    #[test]
+    fn udp_peer_verification_filters_mismatched_ip_and_stream() {
+        let ip_a: IpAddr = "192.0.2.10".parse().unwrap();
+        let ip_b: IpAddr = "192.0.2.20".parse().unwrap();
+        assert!(!is_authorized_udp_packet(None, ip_a, ip_a, 1));
+        assert!(is_authorized_udp_packet(Some((ip_a, 1)), ip_a, ip_a, 1));
+        assert!(!is_authorized_udp_packet(Some((ip_a, 1)), ip_a, ip_b, 1));
+        assert!(!is_authorized_udp_packet(Some((ip_a, 1)), ip_a, ip_a, 2));
+        let v4_mapped: IpAddr = "::ffff:192.0.2.10".parse().unwrap();
+        assert!(is_authorized_udp_packet(Some((ip_a, 1)), ip_a, v4_mapped, 1));
+    }
+
+    #[test]
+    fn validate_volume_rejects_non_finite_and_out_of_range() {
+        assert_eq!(validate_volume(0.0), Some(0.0));
+        assert_eq!(validate_volume(0.5), Some(0.5));
+        assert_eq!(validate_volume(1.0), Some(1.0));
+        assert_eq!(validate_volume(-0.01), None);
+        assert_eq!(validate_volume(1.01), None);
+        assert_eq!(validate_volume(f32::NAN), None);
+        assert_eq!(validate_volume(f32::INFINITY), None);
+        assert_eq!(validate_volume(f32::NEG_INFINITY), None);
     }
 }
